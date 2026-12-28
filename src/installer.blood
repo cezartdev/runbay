@@ -11,6 +11,7 @@
 /// - Folders are found by the main thread because worker threads cannot read environment variables.
 /// - Without Docker Desktop, the `docker` CLI, Compose and Buildx are installed too, and saved registry
 ///   passwords move from its credential helper to `wincred`, which keeps them in the same place in Windows.
+/// - `cli.txt` lists the Docker plugins that Runbay installed, so that uninstalling does not delete others.
 /// - Docker Desktop is left as it was after an import. Its `desktop stop` command sometimes never returns, so
 ///   it is enough that its pipes are gone.
 ///
@@ -327,13 +328,21 @@ priv fn install_cli(session: runbay.DockerSession, outcomes: std.sync.Channel<ru
         delete_file(zip)
         if !ok { delete_file("$bin\\docker.exe"); fail SetupFailed { why: .NoDownload("docker") } }
     }
-    download(session, outcomes, folders, "Compose", compose(), "$plugins\\docker-compose.exe")?
-    download(session, outcomes, folders, "Buildx", buildx(), "$plugins\\docker-buildx.exe")?
+    install_plugin(session, outcomes, folders, "Compose", compose(), "$plugins\\docker-compose.exe")?
+    install_plugin(session, outcomes, folders, "Buildx", buildx(), "$plugins\\docker-buildx.exe")?
     download(session, outcomes, folders, "docker-credential-wincred", wincred(), "$bin\\docker-credential-wincred.exe")?
     if !file_exists("$bin\\docker-compose.exe") { let _ = runbay.proc.run("cmd.exe /c mklink /H \"$bin\\docker-compose.exe\" \"$plugins\\docker-compose.exe\"", "", "", MINUTE_MS) }
     let config = "${folders.docker}\\config.json"
     if without_desktop_credentials(read_text(config)) is .Some(new) { let _ = write_text(config, new) }
     let _ = runbay.sys.add_to_path(bin)
+}
+
+priv fn plugin_list(folders: Folders) -> str { "${folders.data}\\cli.txt" }
+
+priv fn install_plugin(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, what: str, p: Download, to: str) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    if file_exists(to) { return }
+    download(session, outcomes, folders, what, p, to)?
+    let _ = write_text(plugin_list(folders), "${read_text(plugin_list(folders))}$to\n")
 }
 
 fn without_desktop_credentials(config: str) -> Option<str> {
@@ -420,6 +429,28 @@ priv fn remove_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<
     delete_file(installed_version_path(folders))
     delete_engine_exe(folders)
     if has_desktop(folders) { select_docker_context(folders, .Desktop) }
+}
+
+pub fn uninstall(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, delete_engine: bool) -> bool needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    try {
+        if delete_engine { remove_engine(session, outcomes, folders)? } else { stop_engine(session, outcomes, folders)?; delete_engine_exe(folders) }
+        if is_tuned(read_text(wsl_config(folders))) { write_tuning(folders, .None)? }
+    } catch { SetupFailed { .. } => return false }
+    forget_docker_context(folders)
+    for path in read_text(plugin_list(folders)).split("\n") { if !path.is_empty() { delete_file(path) } }
+    delete_file(plugin_list(folders))
+    let _ = runbay.sys.remove_from_path(bin_dir(folders))
+    let _ = runbay.sys.set_autostart(false)
+    !delete_engine || !file_exists("${folders.data}\\engine\\ext4.vhdx")
+}
+
+priv fn forget_docker_context(folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    let .Some(exe) = docker_exe(folders) else { return }
+    let output = "${folders.data}\\context.txt"
+    let _ = runbay.proc.run("\"$exe\" context show", "", output, MINUTE_MS)
+    if read_text(output).trim() == runbay.engine.DISTRO { select_docker_context(folders, .Desktop) }
+    delete_file(output)
+    let _ = runbay.proc.run("\"$exe\" context rm ${runbay.engine.DISTRO}", "", "", MINUTE_MS)
 }
 
 priv fn import_desktop(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, every_image: bool) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {

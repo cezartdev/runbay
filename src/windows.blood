@@ -394,19 +394,37 @@ pub fn launch_program(path: str) -> bool needs { Win32 } { Win32.shell_execute(0
 
 pub fn launch_as_admin(path: str, args: str) -> bool needs { Win32 } { Win32.shell_execute_as(0, utf16z("runas"), utf16z(path), utf16z(args), 0, SW_SHOWNORMAL) > 32 }
 
-pub fn add_to_path(dir: str) -> bool needs { Win32 } {
+priv fn read_user_path() -> Option<str> needs { Win32 } {
     let old = Vec.filled<u16>(MAX_ENV_VALUE, 0)
     let size = MAX_ENV_VALUE.to_u32() * 2
     let status = Win32.reg_text(HKEY_CURRENT_USER, utf16z(ENVIRONMENT), utf16z("Path"), RRF_ANY_NOEXPAND, 0, mut old, mut size)
-    if status != 0 && status != ERROR_FILE_NOT_FOUND { return false }
+    if status != 0 && status != ERROR_FILE_NOT_FOUND { return .None }
     let n: u64 = 0
     while n < old.len() && old[n] != 0 { n += 1 }
-    let text = try { std.sys.utf16_to_utf8([old[i] for i in 0..n])? } catch { std.sys.Utf16Invalid { .. } => return false }
-    let .Some(new) = path_including(text, dir) else { return true }
-    let data = utf16z(new)
+    try { .Some(std.sys.utf16_to_utf8([old[i] for i in 0..n])?) } catch { std.sys.Utf16Invalid { .. } => .None }
+}
+
+priv fn write_user_path(path: str) -> bool needs { Win32 } {
+    let data = utf16z(path)
     if Win32.set_reg_value(HKEY_CURRENT_USER, utf16z(ENVIRONMENT), utf16z("Path"), REG_EXPAND_SZ, data, data.len().to_u32() * 2) != 0 { return false }
     let _ = Win32.tell_all(HWND_BROADCAST, WM_SETTINGCHANGE, 0, utf16z(ENVIRONMENT), 2, 2000, 0)
     true
+}
+
+pub fn add_to_path(dir: str) -> bool needs { Win32 } {
+    let .Some(old) = read_user_path() else { return false }
+    if path_including(old, dir) is .Some(new) { write_user_path(new) } else { true }
+}
+
+pub fn remove_from_path(dir: str) -> bool needs { Win32 } {
+    let .Some(old) = read_user_path() else { return false }
+    if path_excluding(old, dir) is .Some(new) { write_user_path(new) } else { true }
+}
+
+fn path_excluding(path: str, dir: str) -> Option<str> {
+    let all = path.split(";")
+    let kept = [x.clone() for x in all if x.trim().lower() != dir.lower()]
+    if kept.len() == all.len() { .None } else { .Some(std.text.join(kept, ";")) }
 }
 
 fn path_including(path: str, dir: str) -> Option<str> {

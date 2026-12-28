@@ -1,6 +1,14 @@
 /// Tests for `src/windows.blood`.
 namespace runbay.sys
 
+test "a folder is removed from PATH without touching the rest" {
+    assert path_excluding("%A%\\x;C:\\B;C:\\a;", "c:\\b") == .Some("%A%\\x;C:\\a;")
+    assert path_excluding("C:\\b", "C:\\b") == .Some("")
+    assert path_excluding("C:\\bin;C:\\a", "C:\\b") is .None
+    let before = "C:\\a;%B%"
+    assert path_excluding(path_including(before, "C:\\r") ?? "", "C:\\r") == .Some(before)
+}
+
 test "a folder is added to PATH only once" {
     assert path_including("", "C:\\b") == .Some("C:\\b")
     assert path_including("%A%\\x;C:\\a", "C:\\b") == .Some("%A%\\x;C:\\a;C:\\b")

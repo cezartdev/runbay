@@ -2,7 +2,8 @@
 
     python assets/make_icon.py        # needs Pillow
 
-Writes `runbay.ico` next to this file; `package.blood` declares it in `windows.icon`.
+Writes `runbay.ico` next to this file, which `package.blood` declares in `windows.icon`, and `runbay.png`,
+which the installer shows.
 
 - Measures are hundredths of the side, except in `SNAPPED_SIZES`: with few pixels the boxes must fall on
   whole pixels or they blur, so those are given in pixels (box side, gap, top of the first box, and deck
@@ -81,6 +82,7 @@ def main():
         table += entry(size, data) + struct.pack("<I", offset)
         offset += len(data)
     (here / "runbay.ico").write_bytes(header + table + b"".join(d for _, d in images))
+    (here / "runbay.png").write_bytes(images[-1][1])
 
 
 if __name__ == "__main__":

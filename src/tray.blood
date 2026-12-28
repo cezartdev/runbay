@@ -6,11 +6,11 @@
 /// - Explorer broadcasts `TaskbarCreated` when it starts: it has lost the icons and they must be added again.
 /// - An icon that is not removed stays until the mouse goes over it.
 /// - A second copy of the app finds the first by the window title and lets it come to the front, which Windows
-///   only allows to the program the user has just opened.
+///   only allows to the program the user has just opened. The installer asks it to quit in the same way.
 namespace runbay.tray
 
 @derive(Copy, Eq, Show)
-pub enum TrayRequest { Open, Menu(runbay.sys.ScreenPoint) }
+pub enum TrayRequest { Open, Menu(runbay.sys.ScreenPoint), Quit }
 
 pub struct TrayIcon {
     pub hwnd: std.sync.Atomic<u64>
@@ -21,6 +21,9 @@ const TITLE: str = "Runbay · Tray"
 const WM_ICON: u32 = 0x8001
 const WM_ICON_QUEUED: u32 = 0x8002
 const WM_REVEAL: u32 = 0x8003
+const WM_QUIT_APP: u32 = 0x8005
+const SYNCHRONIZE: u32 = 0x100000
+const QUIT_TIMEOUT_MS: u32 = 15000
 const WM_BROADCAST_QUEUED: u32 = 0x8004
 const FIRST_REGISTERED_MESSAGE: u32 = 0xC000
 const WM_CLOSE: u32 = 0x10
@@ -67,6 +70,19 @@ pub fn reveal_running_instance() -> bool needs { Shell, runbay.sys.Win32 } {
     runbay.sys.Win32.post_message(other, WM_REVEAL, 0, 0) != 0
 }
 
+pub fn quit_running_instance() -> bool needs { runbay.desktop.Kernel, runbay.proc.Proc, runbay.sys.Win32 } {
+    let other = runbay.sys.Win32.find_window(0, 0, 0, runbay.sys.utf16z(TITLE))
+    if other == 0 { return true }
+    let pid: u32 = 0
+    let _ = runbay.sys.Win32.window_thread(other, mut pid)
+    let process = runbay.desktop.Kernel.open_process(SYNCHRONIZE, 0, pid)
+    if process == 0 { return false }
+    let _ = runbay.sys.Win32.post_message(other, WM_QUIT_APP, 0, 0)
+    let gone = runbay.proc.wait(process, QUIT_TIMEOUT_MS)
+    let _ = runbay.sys.Win32.close_handle(process)
+    gone
+}
+
 pub fn run(desk: TrayIcon, requests: std.sync.Channel<TrayRequest>, wake: std.sync.Atomic<u64>) needs { Shell, runbay.sys.Win32 } {
     let hwnd = Shell.create(WS_EX_TOOLWINDOW, runbay.sys.utf16z("Static"), runbay.sys.utf16z(TITLE), WS_POPUP, 0, 0, 0, 0, 0, 0, runbay.sys.Win32.module(0), 0)
     if hwnd == 0 { return }
@@ -79,6 +95,7 @@ pub fn run(desk: TrayIcon, requests: std.sync.Channel<TrayRequest>, wake: std.sy
         let ask: Option<TrayRequest> = match (msg[1] & 0xFFFFFFFF).to_u32() {
             WM_ICON_QUEUED => match msg[3] & 0xFFFF { WM_LBUTTONUP => .Some(.Open), WM_RBUTTONUP => .Some(.Menu(runbay.sys.cursor_position())), _ => .None }
             WM_REVEAL => .Some(.Open)
+            WM_QUIT_APP => .Some(.Quit)
             WM_BROADCAST_QUEUED => { if msg[2] == restarted { let _ = Shell.notify(NIM_ADD, notify_icon_data(hwnd)) }; .None }
             _ => { let _ = Shell.dispatch(msg); .None }
         }

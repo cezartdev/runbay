@@ -2,6 +2,9 @@
 ///
 /// - `--engine` runs the engine without windows (`engine.blood`). Otherwise, if the app is already open, that
 ///   copy is asked to show itself and this one exits.
+/// - The installer uses `--quit`, which closes the app that is open, and `--uninstall`, which undoes what
+///   Runbay has changed in Windows and exits with 0 if it could. With `--delete-engine` it also deletes the
+///   engine, with its containers, images and volumes.
 /// - Windows does not let a folder be deleted while a program works in it, and the engine outlives the
 ///   window, so both move out of the folder they were opened from.
 /// - Worker threads never touch the state: they send outcomes and wake the loop.
@@ -15,8 +18,11 @@ pub fn main() -> u8 {
     provide { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, proc.Proc, engine.Io, std.tasks.PoolTasks, std.sys.Host } {
         proc.ensure_min_threads()
         proc.force_wsl_utf8()
+        let args = std.os.args()
+        if args.contains("--quit") { sys.Win32.exit_process(if tray.quit_running_instance() { 0 } else { 1 }) }
+        if args.contains("--uninstall") { sys.Win32.exit_process(if tray.quit_running_instance() && uninstall(args.contains("--delete-engine")) { 0 } else { 1 }) }
         let _ = sys.Win32.set_working_dir(sys.utf16z(data_dir()))
-        if std.os.args().contains("--engine") {
+        if args.contains("--engine") {
             run_engine()
             sys.Win32.exit_process(0)
         }
@@ -64,6 +70,17 @@ pub fn main() -> u8 {
         std.sync.Channel.release(move chores)
     }
     code
+}
+
+priv fn uninstall(delete_engine: bool) -> bool needs { proc.Proc, sys.Win32, std.sys.Env, std.sys.Fs } {
+    let session = DockerSession {
+        pipes: [], docker_host_forced: false, use_own_engine: std.sync.Atomic.new<u64>(1)
+        event_pipe: std.sync.Atomic.new<u64>(0), event_pipe_is_own: std.sync.Atomic.new<u64>(0), hwnd: std.sync.Atomic.new<u64>(0)
+    }
+    let outcomes = std.sync.Channel.unbounded<Outcome>()
+    let done = installer.uninstall(session, outcomes, installer.folders(), delete_engine)
+    std.sync.Channel.release(move outcomes)
+    done
 }
 
 priv fn run_engine() needs { engine.Io, proc.Proc, sys.Win32, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
@@ -207,7 +224,7 @@ priv fn window(
             changed = true
         }
         while asks.try_recv() is .Ok(ask) {
-            let msg: Msg = match ask { .Open => .Reveal(.Last), .Menu(_) => .OpenMenu }
+            let msg: Msg = match ask { .Open => .Reveal(.Last), .Menu(_) => .OpenMenu, .Quit => .Quit }
             if ask is .Menu(at) { menu_at = at; menu_h = 0.0; menu_ahead = false; s.system_light = sys.is_light_theme(); s.apply_prefs() }
             runner.send(mut s, if s.has_main() { Win.Main } else { .Mini }, move msg) { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds, mut effects) }
             changed = true
