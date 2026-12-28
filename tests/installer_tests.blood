@@ -1,0 +1,46 @@
+/// Tests for `src/installer.blood`.
+namespace runbay.installer
+
+test "WSL tuning is added and removed without touching the rest" {
+    assert with_tuning("", .Some(8)) == "[wsl2]\n# Runbay\nmemory=8GB\nguiApplications=false\nkernelCommandLine=swiotlb=1024\n"
+    assert with_tuning(with_tuning("", .Some(8)), .None) == ""
+    let mine = "[wsl2]\nmemory=20GB\nprocessors=4\n\n[experimental]\nsparseVhd=true\n"
+    let on = with_tuning(mine, .Some(8))
+    assert is_tuned(on) && !is_tuned(mine)
+    assert on == "[wsl2]\n# Runbay\nmemory=8GB\nguiApplications=false\nkernelCommandLine=swiotlb=1024\n# Runbay: memory=20GB\nprocessors=4\n\n[experimental]\nsparseVhd=true\n"
+    assert with_tuning(on, .Some(8)) == on
+    assert with_tuning(on, .None) == mine
+    let other = "[experimental]\nsparseVhd=true\n"
+    assert with_tuning(other, .Some(4)) == "[experimental]\nsparseVhd=true\n\n[wsl2]\n# Runbay\nmemory=4GB\nguiApplications=false\nkernelCommandLine=swiotlb=1024\n"
+    assert with_tuning("[wsl2]\r\nswap=0\r\n", .Some(4)) == "[wsl2]\n# Runbay\nmemory=4GB\nguiApplications=false\nkernelCommandLine=swiotlb=1024\nswap=0\n"
+    let edited = "[wsl2]\n# Runbay\nmemory=8GB\nguiApplications=false\nkernelCommandLine=quiet\n"
+    assert tuned_limit(edited) == .Some(8) && tuned_limit(mine) is .None && tuned_limit(on) == .Some(8)
+    assert with_tuning(edited, .None) == "[wsl2]\nkernelCommandLine=quiet\n"
+    let both = with_tuning(edited, .Some(2))
+    assert both == "[wsl2]\n# Runbay\nmemory=2GB\nguiApplications=false\nkernelCommandLine=quiet swiotlb=1024\n# Runbay: kernelCommandLine=quiet\n"
+    assert with_tuning(both, .Some(2)) == both && with_tuning(both, .None) == with_tuning(edited, .None)
+    let theirs = "[wsl2]\nkernelCommandLine=swiotlb=force\n"
+    assert with_tuning(with_tuning(theirs, .Some(4)), .None) == theirs && !with_tuning(theirs, .Some(4)).contains(SMALL_SWIOTLB)
+}
+
+test "WSL's memory is a reasonable share of the machine's" {
+    let gb: u64 = 1 << 30
+    assert default_limit(gb * 32 - 700000000) == 8
+    assert default_limit(gb * 16) == 4
+    assert default_limit(gb * 8) == 4
+    assert default_limit(gb * 4) == 2
+}
+
+test "import progress and the last words of a failed program are understood" {
+    assert parse_import_step("volume 2 6 shop_data") == .Some(Step.Volume { at: 2, of: 6, name: "shop_data" })
+    assert parse_import_step("done 0") is .None
+    assert last_stage("@ packages\nsomething\n@ files\nmore") == "files"
+    assert last_line("@ packages\nERROR: no network\n\n@ x\n") == "ERROR: no network"
+    assert last_line("") == ""
+}
+
+test "without Docker Desktop, passwords move to Windows" {
+    assert without_desktop_credentials("{\n\t\"auths\": {},\n\t\"credsStore\": \"desktop\",\n\t\"currentContext\": \"x\"\n}") == .Some("{\n\t\"auths\": {},\n\t\"credsStore\": \"wincred\",\n\t\"currentContext\": \"x\"\n}")
+    assert without_desktop_credentials("{\"credsStore\":\"wincred\"}") is .None
+    assert without_desktop_credentials("") is .None
+}

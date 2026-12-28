@@ -1,0 +1,21 @@
+/// Tests for `src/windows.blood`.
+namespace runbay.sys
+
+test "a folder is added to PATH only once" {
+    assert path_including("", "C:\\b") == .Some("C:\\b")
+    assert path_including("%A%\\x;C:\\a", "C:\\b") == .Some("%A%\\x;C:\\a;C:\\b")
+    assert path_including("C:\\a;", "C:\\b") == .Some("C:\\a;C:\\b")
+    assert path_including("c:\\B;C:\\a", "C:\\b") is .None
+}
+
+test "colorref reverses the byte order" {
+    assert to_colorref(0x112233) == 0x332211
+}
+
+test "a dragged edge only moves its side and respects the minimum size" {
+    let q = EdgeDrag { edge: 10, rect: [100, 100, 900, 700], at: ScreenPoint { x: 0, y: 0 }, least: (500, 400) }
+    assert dragged_rect(q, -50, 30) == [50, 100, 900, 700]
+    assert dragged_rect(q, 9999, 0) == [400, 100, 900, 700]
+    let corner = EdgeDrag { edge: 17, rect: [100, 100, 900, 700], at: ScreenPoint { x: 0, y: 0 }, least: (500, 400) }
+    assert dragged_rect(corner, 20, -9999) == [100, 100, 920, 500]
+}

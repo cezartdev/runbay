@@ -1,0 +1,421 @@
+/// The main window: title bar, sidebar, page, status bar and dialogs.
+///
+/// Texts sit on whole pixels because the UI engine draws them worse in between. Pages appear by lifting a
+/// cover of the background color: moving them or fading them would blur their text until they stop.
+namespace runbay
+
+pub const TITLE_BAR_H: f32 = 36.0
+pub const TITLE_BUTTON_W: f32 = 46.0
+const TITLE_BUTTON_H: f32 = 32.0
+
+const PAGE_PAD: f32 = 24.0
+const GAP: f32 = 14.0
+const PAGE_HEAD_H: f32 = 40.0
+const TOOLBAR_H: f32 = 34.0
+const STATUS_BAR_H: f32 = 30.0
+
+const SIDEBAR_W: f32 = 216.0
+const SIDEBAR_THIN_W: f32 = 72.0
+const MIN_W_WITH_SIDEBAR: f32 = 1128.0
+const NAV_PAD: f32 = 16.0
+const NAV_TOP: f32 = 16.0
+const NAV_ROW: f32 = 38.0
+const NAV_GAP: f32 = 8.0
+const NAV_STEP: f32 = NAV_ROW + NAV_GAP
+const FOLD_BUTTON: f32 = 26.0
+const FOLD_TOP: f32 = TITLE_BAR_H + PAGE_PAD + (PAGE_HEAD_H - FOLD_BUTTON) / 2.0
+
+pub fn draw_main(s: State, mut v: ui.View<Msg>) {
+    let p = look.palette(s.light, s.prefs.tone)
+    let vp = v.vp()
+    let wide = s.prefs.side_open && vp.w >= MIN_W_WITH_SIDEBAR
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg) }) }) { mut v =>
+        let open = v.spring("side", if wide { 1.0 } else { 0.0 }, motion.SETTLE)
+        let side_w = std.f32.floor(SIDEBAR_THIN_W + (SIDEBAR_W - SIDEBAR_THIN_W) * open + 0.5)
+        let w = std.num.max(vp.w - side_w - PAGE_PAD * 2.0, 600.0)
+        v.col("shell", ui.Box { h: .Fill }) { mut v =>
+            title_bar(s, p, mut v)
+            v.row("main", ui.Box { h: .Fill }) { mut v =>
+                sidebar(s, side_w, open, p, mut v)
+                v.col("page", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets.all(PAGE_PAD) }) { mut v =>
+                    let left = vp.h - TITLE_BAR_H - STATUS_BAR_H - PAGE_PAD * 2.0
+                    if !s.notice.is_empty() { notice(s, w, p, mut v); left -= NOTICE_H + GAP }
+                    if s.docker_status is .Up || s.page is .Settings { page(s, w, left, p, mut v) } else { offline(s, p, mut v) }
+                }
+            }
+            status_bar(s, p, mut v)
+        }
+        let left = v.spring("turn", page_index(s.page).to_f32(), motion.SETTLE) - page_index(s.page).to_f32()
+        reveal_cover(mut v, "veil", left, p.bg, ui.Insets { left: side_w, top: TITLE_BAR_H, bottom: STATUS_BAR_H })
+        if vp.w >= MIN_W_WITH_SIDEBAR { sidebar_toggle(s, side_w, p, mut v) }
+        if !wide { nav_tip(s, p, mut v) }
+        if s.pending_delete is .None && s.pending_power is .None && !s.confirming_engine_removal && s.new_volume_name is .None {
+            v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
+            v.key(.F { n: 5 }, ui.Mods {}, .Refresh)
+            v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .ShowPage(.Containers))
+            v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, .ShowPage(.Images))
+            v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, .ShowPage(.Volumes))
+            v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .ShowPage(.Settings))
+            if !s.visible_selection().is_empty() {
+                v.key(.Escape, ui.Mods {}, .ClearSelection)
+            } else if s.page is .Containers && !s.logs_container.is_empty() { v.key(.Escape, ui.Mods {}, .CloseLogs) }
+        }
+        delete_dialog(s, p, mut v)
+        power_dialog(s, p, mut v)
+        remove_engine_dialog(s, p, mut v)
+        new_volume_dialog(s, p, mut v)
+    }
+}
+
+fn title_bar(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    v.row("title", ui.Box { h: .Fixed(TITLE_BAR_H), pad: ui.Insets { right: sys.CAPTION_BUTTONS }, style: v.style(ui.Style { bg: .Some(p.side) }) }) { mut v =>
+        v.col("logo", ui.Box { w: .Hug, pad: ui.Insets { left: (SIDEBAR_THIN_W - LOGO_SIZE) / 2.0, top: 8.0 } }) { mut v => if s.logo is .Some(id) { v.image("ship", ui.Size { w: LOGO_SIZE, h: LOGO_SIZE }, id); v.decorative() } else { v.spacer("ship", .Fixed(LOGO_SIZE), .Fixed(LOGO_SIZE)) } }
+        v.col("name", ui.Box { w: .Hug, h: .Fill, justify: .Center, pad: ui.Insets { left: 11.0 } }) { mut v => look.plain_text(mut v, "text", sys.TITLE, 12.5, ui.FACE_MEDIUM, p.text) }
+        v.space()
+        v.stack("mini", ui.Box { w: .Fixed(TITLE_BUTTON_W), h: .Fixed(TITLE_BUTTON_H) }) { mut v =>
+            let st = ui.Style {
+                font: ui.Font.sized(0.0, 0), bg: .Some(p.side), hover_bg: .Some(ui.Color.over_srgb(p.side, p.text, 0.10)), pressed_bg: .Some(ui.Color.over_srgb(p.side, p.text, 0.16))
+                corners: .Sharp, pad: ui.Insets.zero()
+            }
+            v.button_box("action", panel_name(s), .Fill, .Fill, v.style(st), .SwapWindow)
+            v.col("icon", ui.Box { pad: ui.Insets { left: (TITLE_BUTTON_W - look.ICON_SIZE) / 2.0, top: (TITLE_BUTTON_H - look.ICON_SIZE) / 2.0 } }) { mut v => look.glyph(mut v, "glyph", look.ICON_EXPAND, look.ICON_SIZE, p.text, look.THIN_ICONS) }
+            v.decorative()
+        }
+    }
+}
+
+pub const LOGO_SIZE: f32 = 20.0
+
+fn reveal_cover(mut v: ui.View<Msg>, key: str, left: f32, bg: ui.Color, pad: ui.Insets) {
+    let part = std.num.min(left.abs(), 1.0)
+    if part < 0.01 { return }
+    v.col(key, ui.Box { h: .Fill, pad }) { mut v =>
+        v.rect("back", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(bg.with_alpha(part)) }) })
+        v.decorative()
+    }
+}
+
+fn page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    v.col(s.page.key(), ui.Box { h: .Fill, gap: GAP }) { mut v =>
+        match s.page {
+            .Containers => containers_page(s, w, h, p, mut v)
+            .Images => images_page(s, w, h, p, mut v)
+            .Volumes => volumes_page(s, w, h, p, mut v)
+            .Settings => settings_page(s, w, h, p, mut v)
+        }
+    }
+}
+
+fn page_head(mut v: ui.View<Msg>, title: str, note: str, p: look.Palette, tail: (mut ui.View<Msg>) -> ()) {
+    v.row("header", ui.Box { h: .Fixed(PAGE_HEAD_H), align: .Center, gap: 12.0 }) { mut v =>
+        look.plain_text(mut v, "title", title, 24.0, ui.FACE_SEMIBOLD, p.text)
+        v.describe_heading()
+        if !note.is_empty() { look.plain_text(mut v, "note", note, 13.0, ui.FACE_REGULAR, p.muted) }
+        v.space()
+        tail(mut v)
+    }
+}
+
+fn search(s: State, hint: str, p: look.Palette, mut v: ui.View<Msg>) {
+    let field = v.style(look.field_style(v.scope_id().child("search"), s.search_text, p))
+    v.field("search", hint, s.search_text, ui.FieldSpec { w: .Fixed(280.0), h: .Fixed(TOOLBAR_H), style: field }) { move text => .Search(text) }
+    v.spacer("gap", .Fixed(4.0), .Fixed(1.0))
+}
+
+fn page_name(s: State, page: Page) -> str {
+    match page {
+        .Containers => s.t("Contenedores", "Containers")
+        .Images => s.t("Imágenes", "Images")
+        .Volumes => s.t("Volúmenes", "Volumes")
+        .Settings => s.t("Configuración", "Settings")
+    }
+}
+
+fn page_index(page: Page) -> u64 { match page { .Containers => 0, .Images => 1, .Volumes => 2, .Settings => 3 } }
+
+fn page_icon(page: Page) -> str {
+    match page { .Containers => "", .Images => look.ICON_IMAGES, .Volumes => look.ICON_VOLUMES, .Settings => look.ICON_SETTINGS }
+}
+
+fn panel_name(s: State) -> str { s.t("Panel flotante", "Floating panel") }
+
+fn sidebar(s: State, w: f32, open: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(p.side), clip_children: true })
+    v.col("side", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets { left: NAV_PAD, top: NAV_TOP, right: NAV_PAD, bottom: NAV_PAD }, style: st }) { mut v =>
+        let on = nav_fill(p)
+        v.stack("pages", ui.Box { h: .Fixed(NAV_STEP * 3.0) }) { mut v =>
+            let y = v.spring("pick", std.num.min(page_index(s.page), 2).to_f32() * NAV_STEP, motion.SNAP)
+            v.col("pick", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("above", .Fill, .Fixed(y))
+                let ink = if s.page is .Settings { on.with_alpha(0.0) } else { on }
+                v.rect("back", ui.Box { h: .Fixed(NAV_ROW), style: v.style(ui.Style { bg: .Some(ink), radius: 10.0 }) })
+                v.decorative()
+            }
+            v.col("items", ui.Box { h: .Fill, gap: NAV_GAP }) { mut v =>
+                for page in [Page.Containers, .Images, .Volumes] {
+                    nav_item(mut v, page.key(), page_icon(page), page_name(s, page), s.page == page, open, p, .ShowPage(page))
+                }
+            }
+        }
+        v.spacer("fill", .Fill, .Fill)
+        let here = s.page is .Settings
+        v.stack("last", ui.Box { h: .Fixed(NAV_ROW) }) { mut v =>
+            if here {
+                v.rect("back", ui.Box { h: .Fixed(NAV_ROW), style: v.style(ui.Style { bg: .Some(on), radius: 10.0 }) })
+                v.decorative()
+            }
+            nav_item(mut v, "settings", look.ICON_SETTINGS, page_name(s, .Settings), here, open, p, .ShowPage(.Settings))
+        }
+    }
+}
+
+fn nav_fill(p: look.Palette) -> ui.Color { ui.Color.over_srgb(p.side, p.accent, 0.2) }
+
+fn nav_item(mut v: ui.View<Msg>, key: str, icon: str, label: str, on: bool, open: f32, p: look.Palette, move msg: Msg) {
+    let st = v.style(ui.Style { bg: .Some(p.side.with_alpha(0.0)), hover_bg: .Some(p.raised.with_alpha(if on { 0.0 } else { 0.7 })), radius: 10.0 })
+    let ink = if on { p.text } else { p.muted }
+    v.row(key, ui.Box { h: .Fixed(NAV_ROW), gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0 }, style: st }) { mut v =>
+        let tint = if on { p.accent } else { p.muted }
+        if icon.is_empty() { look.box_icon(mut v, "icon", tint) } else { look.glyph(mut v, "icon", icon, 20.0, tint) }
+        if open > 0.05 {
+            let text = look.style(13.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, ink.with_alpha(open))
+            v.text_box("label", label, .Fixed(SIDEBAR_W - 78.0), .Fixed(19.0), v.style(text))
+        }
+    }
+    v.on_click(move msg)
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
+    v.describe_click_label(label)
+}
+
+fn sidebar_toggle(s: State, side_w: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let ink = if v.is_hovered(ui.key("root").child("fold").child("button").child("action")) { p.text } else { p.muted }
+    v.col("fold", ui.Box { w: .Hug, pad: ui.Insets { left: side_w - FOLD_BUTTON / 2.0, top: FOLD_TOP } }) { mut v =>
+        v.stack("button", ui.Box { w: .Fixed(FOLD_BUTTON), h: .Fixed(FOLD_BUTTON) }) { mut v =>
+            let st = ui.Style {
+                font: ui.Font.sized(0.0, 0), bg: .Some(p.raised), hover_bg: .Some(ui.Color.over_srgb(p.raised, p.accent, 0.25)), pressed_bg: .Some(p.line)
+                border_w: 1.0, border: .Some(p.line), corners: .Circle, pad: ui.Insets.zero(), focus_for: v.scope_id().child("action")
+            }
+            v.button_box("action", if s.prefs.side_open { s.t("Reducir la barra lateral", "Collapse the sidebar") } else { s.t("Ampliar la barra lateral", "Expand the sidebar") }, .Fill, .Fill, v.style(st), .ToggleSide)
+            v.canvas_static("icon", ui.Size { w: FOLD_BUTTON, h: FOLD_BUTTON }) { mut c => paint_sidebar_toggle(mut c, s.prefs.side_open, ink) }
+            v.decorative()
+        }
+    }
+}
+
+fn paint_sidebar_toggle(mut c: ui.canvas.Ctx, open: bool, ink: ui.Color) {
+    let edge = ui.canvas.StrokeStyle { width: 1.0, ink }
+    let (l, t, r, b): (f32, f32, f32, f32) = (6.5, 7.5, 19.5, 18.5)
+    c.line(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(r, t), edge)
+    c.line(ui.canvas.Pt.new(r, t), ui.canvas.Pt.new(r, b), edge)
+    c.line(ui.canvas.Pt.new(r, b), ui.canvas.Pt.new(l, b), edge)
+    c.line(ui.canvas.Pt.new(l, b), ui.canvas.Pt.new(l, t), edge)
+    c.line(ui.canvas.Pt.new(l + 4.0, t), ui.canvas.Pt.new(l + 4.0, b), edge)
+    let st = ui.canvas.StrokeStyle { width: 1.4, ink, caps: ui.CAP_ROUND }
+    let (tip, tail): (f32, f32) = if open { (13.6, 16.0) } else { (16.4, 14.0) }
+    c.line(ui.canvas.Pt.new(tail, 10.6), ui.canvas.Pt.new(tip, 13.0), st)
+    c.line(ui.canvas.Pt.new(tip, 13.0), ui.canvas.Pt.new(tail, 15.4), st)
+}
+
+fn nav_tip(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let side = ui.key("root").child("shell").child("main").child("side")
+    let name = ""
+    let y: f32 = 0.0
+    for page in [Page.Containers, .Images, .Volumes] {
+        if v.is_hovered(side.child("pages").child("items").child(page.key())) { name = page_name(s, page); y = TITLE_BAR_H + NAV_TOP + page_index(page).to_f32() * NAV_STEP }
+    }
+    let low = v.vp().h - STATUS_BAR_H - NAV_PAD - NAV_ROW
+    if v.is_hovered(side.child("last").child("settings")) { name = page_name(s, .Settings); y = low }
+    if name.is_empty() { return }
+    let st = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("tip", ui.Box { w: .Hug, pad: ui.Insets { left: SIDEBAR_THIN_W + 4.0, top: y + 7.0 }, style: st }) { mut v =>
+        ui.kit.tooltip_with(mut v, name, true, name, p.theme(), ui.kit.TooltipConfig { side: .Right })
+    }
+}
+
+fn status_bar(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    v.row("foot", ui.Box { h: .Fixed(STATUS_BAR_H), gap: 8.0, align: .Center, pad: ui.Insets.xy(20.0, 0.0), style: v.style(ui.Style { bg: .Some(p.side) }) }) { mut v =>
+        let up = s.docker_status is .Up
+        status_dot(mut v, .Some(if s.setup_job.is_some() { p.warn } else if up { p.good } else if s.docker_status is .Down { p.bad } else { p.warn }), p)
+        look.plain_text(mut v, "text", if s.setup_job.is_some() { setup_step_text(s) } else { docker_status_text(s) }, 12.0, ui.FACE_REGULAR, p.muted)
+        v.space()
+        if !up { return }
+        let now = s.total_usage()
+        look.plain_text(mut v, "load", s.t("CPU ${cpu_text(now.cpu)}   Memoria ${size_text(now.mem)}", "CPU ${cpu_text(now.cpu)}   Memory ${size_text(now.mem)}"), 12.0, ui.FACE_REGULAR, p.muted)
+        if s.images_feed.ready && s.volumes_feed.ready {
+            let volumes: u64 = 0
+            for x in s.volumes { volumes += x.size ?? 0 }
+            v.spacer("gap", .Fixed(8.0), .Fixed(1.0))
+            look.plain_text(mut v, "disk", s.t("Imágenes ${disk_text(s.images_size)}   Volúmenes ${disk_text(volumes)}", "Images ${disk_text(s.images_size)}   Volumes ${disk_text(volumes)}"), 12.0, ui.FACE_REGULAR, p.muted)
+        }
+    }
+}
+
+fn docker_status_text(s: State) -> str {
+    match s.docker_status {
+        .Up => if s.engine.version.is_empty() { s.t("Docker en ejecución", "Docker running") } else { s.t("Docker ${s.engine.version} en ejecución", "Docker ${s.engine.version} running") }
+        .Down => s.t("Docker detenido", "Docker stopped")
+        .Resting => s.t("Docker en reposo", "Docker resting")
+        .Starting => s.t("Iniciando Docker", "Starting Docker")
+        .Stopping => s.t("Deteniendo Docker", "Stopping Docker")
+        .Restarting => s.t("Reiniciando Docker", "Restarting Docker")
+        .Waiting => s.t("Conectando con Docker", "Connecting to Docker")
+    }
+}
+
+fn setup_step_text(s: State) -> str { if s.setup_step is .Some(step) { step.text(s.lang) } else { s.t("Preparando…", "Getting ready…") } }
+
+const NOTICE_H: f32 = 44.0
+
+fn notice(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let st = ui.Style {
+        bg: .Some(ui.Color.over_srgb(p.bg, p.bad, 0.12)), radius: 10.0, border_w: 1.0, border: .Some(p.bad.with_alpha(0.4))
+    }
+    v.row("notice", ui.Box { h: .Fixed(NOTICE_H), gap: 10.0, align: .Center, pad: ui.Insets { left: 14.0, right: 6.0 }, style: v.style(st) }) { mut v =>
+        look.glyph(mut v, "icon", look.ICON_ALERT, 20.0, p.bad)
+        look.fitted_text(mut v, "text", s.notice, 13.0, ui.FACE_REGULAR, p.text, w - 170.0)
+        v.space()
+        look.button(mut v, "hide", s.t("Entendido", "Got it"), .Ghost, p, .HideNotice)
+    }
+}
+
+fn offline(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let soon = if s.uses_own_engine() { s.t("Tarda unos segundos.", "It takes a few seconds.") } else { s.t("Suele tardar menos de un minuto.", "It usually takes less than a minute.") }
+    let install = s.docker_status is .Down && s.lacks_engine()
+    let (title, text) = if install { (s.t("Falta el motor de Docker", "The Docker engine is missing"), s.t("Runbay instala el suyo en WSL 2, sin Docker Desktop.", "Runbay installs its own in WSL 2, without Docker Desktop.")) } else { match s.docker_status {
+        .Down => (s.t("Docker no está en ejecución", "Docker is not running"), s.t("Tus contenedores aparecerán aquí en cuanto arranque.", "Your containers will show up here once it starts."))
+        .Starting => (s.t("Iniciando Docker…", "Starting Docker…"), soon)
+        .Resting => (s.t("Despertando a Docker…", "Waking Docker up…"), soon)
+        .Stopping => (s.t("Deteniendo Docker…", "Stopping Docker…"), "")
+        .Restarting => (s.t("Reiniciando Docker…", "Restarting Docker…"), soon)
+        _ => (s.t("Conectando con Docker…", "Connecting to Docker…"), "")
+    } }
+    v.col("offline", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        look.plain_text(mut v, "title", title, 18.0, ui.FACE_SEMIBOLD, p.text)
+        if s.setup_job.is_some() { look.plain_text(mut v, "step", setup_step_text(s), 13.5, ui.FACE_REGULAR, p.muted); return }
+        if !text.is_empty() { look.plain_text(mut v, "text", text, 13.5, ui.FACE_REGULAR, p.muted) }
+        if s.docker_status is .Down {
+            v.spacer("gap", .Fixed(1.0), .Fixed(8.0))
+            if install { look.button(mut v, "install", s.t("Instalar el motor", "Install the engine"), .Primary, p, .Setup(.Install)); return }
+            look.button(mut v, "start", s.t("Iniciar Docker", "Start Docker"), .Primary, p, .Power(.Start))
+        }
+    }
+}
+
+fn in_use_text(s: State, ids: Vec<str>, images: bool) -> str {
+    let kept = [id.clone() for id in ids if !s.users_of(id, images).is_empty()]
+    if kept.is_empty() { return "" }
+    let users: Vec<str> = []
+    for id in kept { for name in s.users_of(id, images) { if !users.contains(name) { users.push(name.clone()) } } }
+    let who = summarize_names(users, s.lang)
+    if kept.len() < ids.len() { return s.t(" Se conserva lo que está en uso (${kept.len()}): lo usan $who.", " What is in use (${kept.len()}) is kept: used by $who.") }
+    if ids.len() == 1 { s.t("Lo usa $who. Docker no deja borrarlo mientras exista ese contenedor.", "Used by $who. Docker does not allow deleting it while that container exists.") }
+        else { s.t("Están en uso por $who. Docker no deja borrarlos mientras existan esos contenedores.", "In use by $who. Docker does not allow deleting them while those containers exist.") }
+}
+
+fn cannot_delete_dialog(s: State, text: str, p: look.Palette, mut v: ui.View<Msg>) {
+    ui.kit.dialog(mut v, "ask", true, s.t("No se puede borrar todavía", "It cannot be deleted yet"), p.theme(), .Cancel) { mut v =>
+        look.plain_text(mut v, "text", text, 13.5, ui.FACE_REGULAR, p.text)
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            look.button(mut v, "cancel", s.t("Entendido", "Got it"), .Primary, p, .Cancel)
+        }
+    }
+}
+
+fn delete_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let .Some(target) = s.pending_delete else { return }
+    let tail = match target { .Images(ids) => in_use_text(s, ids, true), .Volumes(ids) => in_use_text(s, ids, false), _ => "" }
+    let stuck = match target { .Images(ids) => s.unused(ids, true).is_empty(), .Volumes(ids) => s.unused(ids, false).is_empty(), _ => false }
+    if stuck { cannot_delete_dialog(s, tail, p, mut v); return }
+    let ids = s.ordered_targets(.Delete, target)
+    let up = ids.any { id => if s.find(id) is .Some(i) { s.containers[i].is_active() } else { false } }
+    let what = if ids.len() == 1 { s.t("Se borra 1 contenedor", "This deletes 1 container") } else { s.t("Se borran ${ids.len()} contenedores", "This deletes ${ids.len()} containers") }
+    let even = if up { s.t(", aunque haya alguno en ejecución", ", even if running") } else { "" }
+    let kept = s.t("Los volúmenes y las imágenes se conservan.", "Volumes and images are kept.")
+    let rest = "$what$even. $kept"
+    let lost = s.t("Se pierden todos sus datos. No se puede deshacer.", "All the data is lost. This cannot be undone.")
+    let again = s.t("Lo que vuelvas a necesitar habrá que descargarlo o construirlo otra vez.", "Anything you need again will have to be pulled or built again.")
+    let title = ""
+    let text = ""
+    match target {
+        .Containers(ids) => {
+            let names = [i.name.clone() for i in s.containers if ids.contains(i.id)]
+            title = if names.len() == 1 { s.t("¿Borrar ${names[0]}?", "Delete ${names[0]}?") } else { s.t("¿Borrar ${names.len()} contenedores?", "Delete ${names.len()} containers?") }
+            text = if names.len() == 1 { rest } else { "${summarize_names(names, s.lang)}. $rest" }
+        }
+        .Project(name) => { title = s.t("¿Borrar los contenedores de $name?", "Delete the containers of $name?"); text = rest }
+        .Images(all) => {
+            let ids = s.unused(all, true)
+            title = if ids.len() == 1 { s.t("¿Borrar la imagen?", "Delete the image?") } else { s.t("¿Borrar ${ids.len()} imágenes?", "Delete ${ids.len()} images?") }
+            text = "${summarize_names(ids, s.lang)}. $again$tail"
+        }
+        .Volumes(all) => {
+            let ids = s.unused(all, false)
+            title = if ids.len() == 1 { s.t("¿Borrar ${ids[0]}?", "Delete ${ids[0]}?") } else { s.t("¿Borrar ${ids.len()} volúmenes?", "Delete ${ids.len()} volumes?") }
+            text = if ids.len() == 1 { "$lost$tail" } else { "${summarize_names(ids, s.lang)}. $lost$tail" }
+        }
+    }
+    ui.kit.dialog(mut v, "ask", true, title, p.theme(), .Cancel) { mut v =>
+        look.plain_text(mut v, "text", text, 13.5, ui.FACE_REGULAR, p.text)
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            look.button(mut v, "cancel", s.t("Cancelar", "Cancel"), .Ghost, p, .Cancel)
+            look.button(mut v, "delete", s.t("Borrar", "Delete"), .Danger, p, .Delete)
+        }
+    }
+}
+
+pub fn summarize_names(names: Vec<str>, l: Lang) -> str {
+    let shown = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), 3)], ", ")
+    if names.len() <= 3 { return shown }
+    let left = names.len() - 3
+    l.t("$shown y $left más", "$shown and $left more")
+}
+
+fn power_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let .Some(what) = s.pending_power else { return }
+    let up: u64 = 0
+    for c in s.containers { if c.is_active() { up += 1 } }
+    let stop = what is .Stop
+    let title = if stop { s.t("¿Detener Docker?", "Stop Docker?") } else { s.t("¿Reiniciar Docker?", "Restart Docker?") }
+    let text = if up == 0 { s.t("No hay contenedores en ejecución.", "No containers are running.") }
+        else if up == 1 { s.t("Se detiene el contenedor que está en ejecución.", "The running container will be stopped.") }
+        else { s.t("Se detienen los $up contenedores en ejecución.", "The $up running containers will be stopped.") }
+    ui.kit.dialog(mut v, "power", true, title, p.theme(), .Cancel) { mut v =>
+        look.plain_text(mut v, "text", text, 13.5, ui.FACE_REGULAR, p.text)
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            look.button(mut v, "cancel", s.t("Cancelar", "Cancel"), .Ghost, p, .Cancel)
+            look.button(mut v, "go", if stop { s.t("Detener", "Stop") } else { s.t("Reiniciar", "Restart") }, .Danger, p, .Power(what))
+        }
+    }
+}
+
+fn remove_engine_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    if !s.confirming_engine_removal { return }
+    ui.kit.dialog(mut v, "remove", true, s.t("¿Quitar el motor de Runbay?", "Remove Runbay's engine?"), p.theme(), .Cancel) { mut v =>
+        let kept = if s.setup.has_desktop { s.t(" Lo de Docker Desktop no se toca.", " Docker Desktop is left alone.") } else { "" }
+        look.plain_text(mut v, "text", s.t("Se borran los contenedores, las imágenes y los volúmenes que tiene.$kept", "Its containers, images and volumes are deleted.$kept"), 13.5, ui.FACE_REGULAR, p.text)
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            look.button(mut v, "cancel", s.t("Cancelar", "Cancel"), .Ghost, p, .Cancel)
+            look.button(mut v, "go", s.t("Quitar", "Remove"), .Danger, p, .Setup(.Remove))
+        }
+    }
+}
+
+fn new_volume_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let .Some(name) = s.new_volume_name else { return }
+    ui.kit.dialog(mut v, "name", true, s.t("Crear volumen", "New volume"), p.theme(), .Cancel) { mut v =>
+        let field = v.style(look.field_style(v.scope_id().child("field"), name, p))
+        v.field("field", s.t("Nombre del volumen", "Volume name"), name, ui.FieldSpec { w: .Fill, h: .Fixed(TOOLBAR_H), style: field }) { move text => .SetVolumeName(text) }
+        v.on_key(.Enter, ui.Mods {}, .CreateVolume)
+        let ok = is_volume_name(name.trim())
+        look.plain_text(mut v, "rule", s.t("Letras sin acento, números, puntos y guiones; mínimo dos.", "Plain letters, numbers, dots and dashes; at least two."), 12.0, ui.FACE_REGULAR, if ok || name.is_empty() { p.muted } else { p.warn })
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            look.button(mut v, "cancel", s.t("Cancelar", "Cancel"), .Ghost, p, .Cancel)
+            look.button(mut v, "make", s.t("Crear", "Create"), if ok { .Primary } else { .Plain }, p, .CreateVolume)
+        }
+    }
+}

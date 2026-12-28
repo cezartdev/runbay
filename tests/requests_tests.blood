@@ -1,0 +1,69 @@
+/// Tests for `src/requests.blood`.
+namespace runbay.requests
+
+priv fn changed(path: str, body: str) -> str {
+    let h = RequestHead { method: "POST", path: path.clone() }
+    std.text.from_utf8_lossy(rewrite_body(h, std.bytes.of_str(body)))
+}
+
+test "Windows paths become WSL paths, and the others are left alone" {
+    assert linux_path("C:\\Users\\me\\app") == "/mnt/c/Users/me/app"
+    assert linux_path("d:/data") == "/mnt/d/data"
+    assert linux_path("/var/lib") == "/var/lib"
+    assert linux_path("data") == "data"
+    assert linux_bind("C:\\a b\\c:/app:ro") == "/mnt/c/a b/c:/app:ro"
+    assert linux_bind("data:/data") == "data:/data"
+    assert linux_bind("v:/app") == "v:/app"
+}
+
+test "creating a container changes its mounts and keeps everything else" {
+    let body = "{\"Image\":\"x\",\"HostConfig\":{\"Binds\":[\"C:\\\\a:/a:ro\",\"v:/v\"],\"Memory\":9007199254740993,\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"C:\\\\b\",\"Target\":\"/b\"}],\"ExtraHosts\":null},\"X\":1.50}"
+    assert changed("/containers/create", body) == "{\"Image\":\"x\",\"HostConfig\":{\"Binds\":[\"/mnt/c/a:/a:ro\",\"v:/v\"],\"Memory\":9007199254740993,\"Mounts\":[{\"Type\":\"bind\",\"Source\":\"/mnt/c/b\",\"Target\":\"/b\"}],\"ExtraHosts\":[\"host.docker.internal:host-gateway\"]},\"X\":1.50}"
+}
+
+test "host.docker.internal is added unless it is there or not allowed" {
+    assert changed("/containers/create", "{\"HostConfig\":{}}") == "{\"HostConfig\":{\"ExtraHosts\":[\"host.docker.internal:host-gateway\"]}}"
+    assert changed("/containers/create", "{\"HostConfig\":{\"ExtraHosts\":[\"host.docker.internal:10.0.0.1\"]}}") == "{\"HostConfig\":{\"ExtraHosts\":[\"host.docker.internal:10.0.0.1\"]}}"
+    assert changed("/containers/create", "{\"HostConfig\":{\"NetworkMode\":\"container:ab\"}}") == "{\"HostConfig\":{\"NetworkMode\":\"container:ab\"}}"
+}
+
+test "a volume that points to a Windows folder changes too" {
+    assert changed("/volumes/create", "{\"Name\":\"v\",\"DriverOpts\":{\"o\":\"bind\",\"device\":\"C:\\\\d\"}}") == "{\"Name\":\"v\",\"DriverOpts\":{\"o\":\"bind\",\"device\":\"/mnt/c/d\"}}"
+    assert changed("/volumes/create", "{\"Name\":\"v\"}") == "{\"Name\":\"v\"}"
+}
+
+test "what is not JSON goes through as it is" {
+    assert changed("/containers/create", "hello") == "hello"
+    assert changed("/containers/create", "[1]") == "[1]"
+}
+
+test "what matters is taken from the head" {
+    let text = "POST /v1.51/containers/create?name=a HTTP/1.1\r\nHost: d\r\nConnection: keep-alive\r\nContent-Length: 12\r\nX-Meta-Header: a\r\n\r\n"
+    let h = read_head(text)
+    assert (h.method.clone(), h.path.clone()) == ("POST", "/containers/create")
+    assert h.length == .Some(12)
+    assert h.carries_paths() && !h.upgrade && !h.quiet
+    assert write_head(text, h, .Some(20)) == "POST /v1.51/containers/create?name=a HTTP/1.1\r\nHost: d\r\nX-Meta-Header: a\r\nConnection: close\r\nContent-Length: 20\r\n\r\n"
+    assert head_end(std.bytes.of_str("GET / HTTP/1.1\r\n\r\nabc")) == .Some(18)
+    assert head_end(std.bytes.of_str("GET / HTTP/1.1\r\n\r")) is .None
+    assert head_end([]) is .None
+}
+
+test "a connection that changes protocol keeps its head" {
+    let text = "POST /v1.51/session HTTP/1.1\r\nConnection: Upgrade\r\nUpgrade: h2c\r\n\r\n"
+    assert write_head(text, read_head(text), .None) == text
+    let quiet = "GET /events HTTP/1.0\r\n$QUIET_HEADER\r\n\r\n"
+    assert read_head(quiet).quiet
+    assert write_head(quiet, read_head(quiet), .None) == "GET /events HTTP/1.0\r\nConnection: close\r\n\r\n"
+}
+
+test "a chunked body is joined, and waited for when incomplete" {
+    let h = RequestHead { method: "POST", path: "/containers/create", chunked: true }
+    let all = std.bytes.of_str("3\r\nabc\r\nA;x=1\r\n0123456789\r\n0\r\n\r\n")
+    assert (complete_body(h, all) ?? []) == std.bytes.of_str("abc0123456789")
+    assert complete_body(h, all.view_of()[0..12]) is .None
+    assert complete_body(h, std.bytes.of_str("ffffffffffffffffff\r\nabc")) is .None
+    let plain = RequestHead { method: "POST", path: "/x", length: .Some(3) }
+    assert complete_body(plain, std.bytes.of_str("ab")) is .None
+    assert (complete_body(plain, std.bytes.of_str("abcd")) ?? []) == std.bytes.of_str("abc")
+}

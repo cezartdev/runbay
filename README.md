@@ -1,0 +1,126 @@
+# Runbay
+
+A Docker dashboard in a native Windows window, written in [Blood](https://github.com/anomalyco/blood). It brings its own engine, a minimal Linux in WSL 2, and can also work with Docker Desktop's. The interface is available in English and Spanish.
+
+```
+blood build -o "build/Runbay.exe"     # the folder must exist; tested with Blood 0.0.25
+blood test
+```
+
+The executable needs nothing else to run on another 64-bit Windows, apart from WSL 2: it installs the engine itself, which takes an internet connection.
+
+## What it does
+
+The sidebar, which can be folded down to icons, leads to three pages and the settings:
+
+- **Containers**: grouped by Compose project, which unfolds with a click, with their status, id, image, ports, CPU, memory and last start. At the top, total usage over the last two minutes; hover over a chart to see the value at each moment.
+- **Images**: tag, size, age and which ones are used by a container.
+- **Volumes**: size, age and who uses them. They can be created here too.
+
+Everything updates by itself. Also:
+
+- Starts, stops and deletes a container or a whole project, following the `depends_on` order. Deleting asks for confirmation and keeps the volumes.
+- The checkboxes in each list select several containers, images or volumes to start, pause, stop or delete them at once. A filter leaves out what it hides, and whatever is in use is kept when deleting.
+- Shows the live logs of the container you choose. Scrolling up pauses them; "Jump to end" resumes them.
+- Opens the port you click in the browser.
+- Searches by name or image, and filters what is running, in use or unused.
+- Deletes images and volumes, with confirmation. If a container uses them, it says which one and leaves them alone.
+- Clicking a column title sorts the table by it: name, status, date, size, usage… Another click reverses the order, and the arrow shows which one it is. Containers are sorted within their project, and projects among themselves.
+- Dragging the line between two columns changes their width; a double click on it shares the space out again. Order and widths are remembered.
+- When the columns do not fit, only the buttons stay fixed and the rest moves sideways, with the scrollbar or with `Shift` and the wheel.
+- If Docker is not running, it offers to start it.
+
+## Runbay's engine
+
+"Settings › Docker" is where you choose which engine to work with. Runbay's is Alpine Linux with the official Docker, in a WSL 2 distro called `runbay`. It is installed the first time you choose it, and the `docker` and `docker compose` commands in the terminal start talking to it.
+
+**Memory.** With two small containers (PostgreSQL and Mailpit), everything it uses in Windows is about 0.9 GB, against 2.7 GB for Docker Desktop on the same machine. After three minutes with no running containers and nobody using it, it stops completely and a minute later it takes up nothing. The first command brings it back, in about three seconds. It does not stop if there are containers with `restart: always`, or while Runbay's window or panel is visible.
+
+**At rest**, the engine gives back to Windows what Linux has read from disk and the parts of its own programs that it is not using; containers are left alone. On a machine with 32 GB and 12 processors, with no running containers, the virtual machine takes about 380-420 MB with a limit of 8 GB, 300-350 with 4 and 260 with 2: each GB of limit costs about 20 MB even if it is not used.
+
+**Tuning WSL** writes a memory limit to `%USERPROFILE%\.wslconfig` (a quarter of the machine's to begin with; it can be changed right there), turns off Linux windows and asks Linux not to set aside 64 MB that nothing uses here (`swiotlb`). It applies to every distro. Whatever was there is respected, and turning it off leaves the file as it was. It takes effect when Docker is restarted from Runbay, if no other distro is open; otherwise, the next time WSL restarts.
+
+**Bringing things from Docker Desktop** copies its containers, volumes and images. Docker Desktop is only read, and its containers must be stopped. Anything that already exists in Runbay with the same name is left alone, so it can be repeated.
+
+**Without Docker Desktop on the machine**, Runbay also installs `docker`, Compose, Buildx and the program that keeps registry passwords, adds them to PATH and serves the `docker_engine` pipe as well, which is the one many tools look for. If Docker Desktop is uninstalled later, this is done the next time Runbay opens.
+
+The engine is a separate process (`Runbay.exe --engine`) and goes on after quitting Runbay, until you press "Stop Docker". What works as in Docker Desktop: Windows paths in volumes, `host.docker.internal`, published ports, `docker build` and Compose. What does not:
+
+- There is no Kubernetes and there are no extensions.
+- Published ports can be reached from this machine, not from others on the network, and only over TCP.
+- `C:\` folders mounted in a container are slower than a volume, and those of other WSL distros are not visible.
+
+## Without Docker Desktop's interface
+
+This only matters if you choose to work with Docker Desktop's engine.
+
+Docker Desktop is two things: the engine (`com.docker.backend.exe` and WSL) and its interface, a separate program. Runbay needs the first but not the second: it closes it when starting or restarting Docker, before its window appears, and also when only its icon is left, about 15 seconds later. It does not touch it while a Docker Desktop window is visible. The engine keeps running, also after quitting Runbay, until you press "Stop Docker".
+
+This can be turned off in "Settings › Docker", where "Open Docker Desktop" is too, for what can only be configured there.
+
+## Floating panel
+
+The first button in the title bar, next to minimize, swaps the main window for a small one with the CPU and memory of each container and a button to start or stop it. Drag it by its head; the pin keeps it on top of other windows. It remembers where you left it, also after closing the app; if that screen is gone, it goes back to the corner. The arrows button returns to the main window, in the same place and at the same size. One is minimized while the other is restored, with Windows' own animation.
+
+## In the background
+
+When the window or the panel is closed, the app stays open with an icon next to the clock. A click shows it again. A right click opens a menu with Docker's status, which leads to the main window, the floating panel or the settings, starts, restarts or stops Docker, opens Docker Desktop, or quits. Windows keeps new icons behind the `^` arrow; they can be dragged out. Running the program again shows the copy that is already open. "General" has an option to quit the app when the window closes.
+
+## Settings
+
+| Topic | Options |
+| --- | --- |
+| General | Open Runbay on sign-in, start Docker when it opens, keep running in the background when closed, begin with the main window or the panel |
+| Appearance | Light, dark or same as Windows, and six color tones |
+| Language | Same as Windows, Spanish or English. English if Windows is not in Spanish |
+| Docker | Choose the engine; start, restart or stop it; stop it when it is not used; tune WSL; bring what Docker Desktop has, or use it without its interface |
+
+Changes apply at once and are saved in `%APPDATA%\Runbay\settings.json`, along with whether the sidebar is folded, the charts are expanded and the panel is pinned, the panel's position, and the order and widths of the tables. Opening on sign-in is registered in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+
+## Shortcuts
+
+| Key | Action |
+| --- | --- |
+| `Ctrl+1`, `Ctrl+2`, `Ctrl+3` | Containers, images, volumes |
+| `Ctrl+,` | Settings |
+| `Ctrl+F` | Search |
+| `F5` | Refresh |
+| `Esc` | Close the confirmation, clear the selection or close the logs |
+| `PgUp`, `PgDn`, `End` | Move through the logs or, if they are closed, the table (`Home` works there too) |
+
+## Connection
+
+It uses the `runbay_engine` pipe with Runbay's engine and, with Docker Desktop, `dockerDesktopLinuxEngine` and `docker_engine`, in that order. `DOCKER_HOST` overrides the settings and can point to another pipe (`npipe:////./pipe/name`); `tcp://` and `ssh://` addresses are not supported and are ignored.
+
+Runbay's engine joins each connection to `dockerd` through a Hyper-V socket, without going through the network, and on the way it translates the Windows paths of `docker run` and Compose.
+
+What belongs to this machine is in `%LOCALAPPDATA%\Runbay`: `engine` is the engine's disk, with all its images and volumes, and `bin` holds the `docker` commands. "Remove Runbay's engine" deletes the first.
+
+## Code
+
+Each file starts with a comment about what it does and why; there are no others.
+
+| File | Contents |
+| --- | --- |
+| `src/pipe.blood` | HTTP client over the named pipe |
+| `src/model.blood`, `src/inventory.blood` | Containers, usage, logs, images and volumes, read from Docker's replies. No interface |
+| `src/app.blood` | State of the windows and messages |
+| `src/workers.blood` | Threads that talk to Docker |
+| `src/view.blood` | Main window: title bar, sidebar, status bar and dialogs |
+| `src/containers.blood`, `src/logs.blood`, `src/images_volumes.blood` | Pages for containers (with their logs), images and volumes |
+| `src/table.blood`, `src/columns.blood` | Tables: scrolling, scrollbars, fixed buttons, and the order and width of the columns |
+| `src/settings.blood`, `src/prefs.blood` | Settings page, and what is saved and the languages |
+| `src/panel.blood`, `src/chart.blood`, `src/theme.blood` | Floating panel, charts, colors and shared pieces |
+| `src/tray.blood`, `src/menu.blood` | The icon next to the clock and its menu |
+| `src/engine.blood`, `src/requests.blood` | Runbay's engine on the Windows side: its pipe, the data going to Linux, when it stops and when it wakes up; and the requests that have to be changed |
+| `src/installer.blood`, `src/proc.blood` | Installing the engine, starting it, copying from Docker Desktop and tuning WSL; and running programs without a window |
+| `src/desktop.blood` | Closes Docker Desktop's interface without stopping the engine |
+| `src/windows.blood`, `src/main.blood` | Calls to Windows, and startup |
+| `src/payload.blood` | What is installed in Linux. Generated by `engine/pack.py` |
+| `engine/` | What goes inside Linux: startup, shutdown, import and the relay in C. After changing it, run `python engine/pack.py`, or `python engine/pack.py <distro>` if `relay.c` has changed: it is compiled in that Alpine distro, which needs `gcc`, `musl-dev` and `linux-headers` |
+| `tests/` | Tests, one file per module. Those in `app_tests.blood` draw the views without opening a window |
+| `assets/make_icon.py` | Draws `runbay.ico`, the icon that `blood build` puts in the executable. Needs Pillow |
+
+## License
+
+[MIT](LICENSE)

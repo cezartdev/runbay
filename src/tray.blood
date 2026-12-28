@@ -1,0 +1,123 @@
+/// The icon next to the clock, which stays there when the windows are closed.
+///
+/// It lives in a thread of its own with a window that is never seen, because Windows reports clicks to a
+/// window. The app draws the menu, in `menu.blood`.
+///
+/// - Explorer broadcasts `TaskbarCreated` when it starts: it has lost the icons and they must be added again.
+/// - An icon that is not removed stays until the mouse goes over it.
+/// - A second copy of the app finds the first by the window title and lets it come to the front, which Windows
+///   only allows to the program the user has just opened.
+namespace runbay.tray
+
+@derive(Copy, Eq, Show)
+pub enum TrayRequest { Open, Menu(runbay.sys.ScreenPoint) }
+
+pub struct TrayIcon {
+    pub hwnd: std.sync.Atomic<u64>
+}
+
+const TITLE: str = "Runbay · Tray"
+
+const WM_ICON: u32 = 0x8001
+const WM_ICON_QUEUED: u32 = 0x8002
+const WM_REVEAL: u32 = 0x8003
+const WM_BROADCAST_QUEUED: u32 = 0x8004
+const FIRST_REGISTERED_MESSAGE: u32 = 0xC000
+const WM_CLOSE: u32 = 0x10
+const WM_LBUTTONUP: u64 = 0x202
+const WM_RBUTTONUP: u64 = 0x205
+const GWLP_WNDPROC: i32 = -4
+const WS_POPUP: u32 = 0x80000000
+const WS_EX_TOOLWINDOW: u32 = 0x80
+const SM_CXSMICON: i32 = 49
+const IMAGE_ICON: u32 = 1
+const NIM_ADD: u32 = 0
+const NIM_DELETE: u32 = 2
+const NIF_ALL: u64 = 7
+
+@target(os: "windows")
+pub shareable extern service Shell {
+    fn create(ex: u32, @ptr class: [u16], @ptr title: [u16], style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, module: u64, data: u64) -> u64 = "CreateWindowExW";
+    fn set_proc(hwnd: u64, index: i32, proc: std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>) -> u64 = "SetWindowLongPtrW";
+    fn default_proc(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> u64 = "DefWindowProcW";
+    fn next_message(@ptr mut message: [u64], hwnd: u64, first: u32, last: u32) -> i32 = "GetMessageW";
+    fn dispatch(@ptr message: [u64]) -> u64 = "DispatchMessageW";
+    fn message_id(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW";
+    fn metric(index: i32) -> i32 = "GetSystemMetrics";
+    fn notify(what: u32, @ptr data: [u64]) -> i32 = "Shell_NotifyIconW";
+    fn allow_foreground(pid: u32) -> i32 = "AllowSetForegroundWindow";
+    @c_symbol("runbay_tray_proc")
+    fn proc() -> std.ffi.CFn<fn(u64, u32, u64, u64) -> u64>
+}
+
+@c_fn("runbay_tray_proc")
+pub fn tray_proc(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> u64 needs { Shell, runbay.sys.Win32 } {
+    if message == WM_ICON { let _ = runbay.sys.Win32.post_message(hwnd, WM_ICON_QUEUED, wparam, lparam); return 0 }
+    if message >= FIRST_REGISTERED_MESSAGE { let _ = runbay.sys.Win32.post_message(hwnd, WM_BROADCAST_QUEUED, message.to_u64(), 0); return 0 }
+    if message == WM_CLOSE { return 0 }
+    Shell.default_proc(hwnd, message, wparam, lparam)
+}
+
+pub fn reveal_running_instance() -> bool needs { Shell, runbay.sys.Win32 } {
+    let other = runbay.sys.Win32.find_window(0, 0, 0, runbay.sys.utf16z(TITLE))
+    if other == 0 { return false }
+    let pid: u32 = 0
+    let _ = runbay.sys.Win32.window_thread(other, mut pid)
+    let _ = Shell.allow_foreground(pid)
+    runbay.sys.Win32.post_message(other, WM_REVEAL, 0, 0) != 0
+}
+
+pub fn run(desk: TrayIcon, requests: std.sync.Channel<TrayRequest>, wake: std.sync.Atomic<u64>) needs { Shell, runbay.sys.Win32 } {
+    let hwnd = Shell.create(WS_EX_TOOLWINDOW, runbay.sys.utf16z("Static"), runbay.sys.utf16z(TITLE), WS_POPUP, 0, 0, 0, 0, 0, 0, runbay.sys.Win32.module(0), 0)
+    if hwnd == 0 { return }
+    let _ = Shell.set_proc(hwnd, GWLP_WNDPROC, Shell.proc())
+    let restarted = Shell.message_id(runbay.sys.utf16z("TaskbarCreated")).to_u64()
+    let _ = Shell.notify(NIM_ADD, notify_icon_data(hwnd))
+    desk.hwnd.store(hwnd, .Release)
+    let msg: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    while Shell.next_message(mut msg, 0, 0, 0) > 0 {
+        let ask: Option<TrayRequest> = match (msg[1] & 0xFFFFFFFF).to_u32() {
+            WM_ICON_QUEUED => match msg[3] & 0xFFFF { WM_LBUTTONUP => .Some(.Open), WM_RBUTTONUP => .Some(.Menu(runbay.sys.cursor_position())), _ => .None }
+            WM_REVEAL => .Some(.Open)
+            WM_BROADCAST_QUEUED => { if msg[2] == restarted { let _ = Shell.notify(NIM_ADD, notify_icon_data(hwnd)) }; .None }
+            _ => { let _ = Shell.dispatch(msg); .None }
+        }
+        if ask is .Some(a) {
+            let _ = requests.send(a)
+            runbay.sys.wake(wake.load(.Acquire))
+        }
+    }
+}
+
+pub fn remove_icon(desk: TrayIcon) needs { Shell, runbay.sys.Win32 } {
+    let hwnd = desk.hwnd.load(.Acquire)
+    if hwnd != 0 { let _ = Shell.notify(NIM_DELETE, notify_icon_data(hwnd)) }
+}
+
+pub fn remove_foreign_icons(hwnd: u64) needs { Shell } {
+    for id in 0..FOREIGN_ICON_IDS {
+        let d = Vec.filled<u64>(NOTIFY_ICON_WORDS, 0)
+        d[0] = NOTIFY_ICON_WORDS * 8
+        d[1] = hwnd
+        d[2] = id
+        let _ = Shell.notify(NIM_DELETE, d)
+    }
+}
+
+const FOREIGN_ICON_IDS: u64 = 16
+
+priv fn notify_icon_data(hwnd: u64) -> Vec<u64> needs { Shell, runbay.sys.Win32 } {
+    let d = Vec.filled<u64>(NOTIFY_ICON_WORDS, 0)
+    let side = Shell.metric(SM_CXSMICON)
+    d[0] = NOTIFY_ICON_WORDS * 8
+    d[1] = hwnd
+    d[2] = NIF_ALL << 32
+    d[3] = WM_ICON.to_u64()
+    d[4] = runbay.sys.Win32.load_image(runbay.sys.Win32.module(0), 1, IMAGE_ICON, side, side, LR_SHARED)
+    let tip = runbay.sys.utf16z(runbay.sys.TITLE)
+    for i in 0..tip.len() { d[5 + i / 4] |= tip[i].to_u64() << (i % 4 * 16) }
+    d
+}
+
+const NOTIFY_ICON_WORDS: u64 = 122
+const LR_SHARED: u32 = 0x8000

@@ -1,0 +1,155 @@
+/// Images, volumes and engine details, read from Docker's API.
+///
+/// Docker reports -1 for a volume it has not measured. The size of all images together is less than their sum
+/// because they share layers. Sizes use decimal units, as Docker writes them.
+namespace runbay
+
+@derive(Eq, Show)
+pub struct Image {
+    pub handle: str
+    pub id: str
+    pub repo: str
+    pub tag: str
+    pub size: u64
+    pub age: i64
+}
+
+@derive(Eq, Show)
+pub struct Volume {
+    pub name: str
+    pub size: Option<u64>
+    pub age: Option<i64>
+}
+
+@derive(std.Json)
+priv struct RawImage {
+    @std.Json(rename: "Id") id: str
+    @std.Json(rename: "RepoTags") tags: Option<Vec<str>>
+    @std.Json(rename: "Size") size: u64
+    @std.Json(rename: "Created") created: i64
+}
+
+@derive(std.Json)
+priv struct RawImages {
+    @std.Json(rename: "LayersSize") images_size: Option<u64>
+    @std.Json(rename: "Images") images: Option<Vec<RawImage>>
+}
+
+pub fn read_images(body: [u8], now: i64) -> (Vec<Image>, u64) fails { std.json.Bad } {
+    let raw = std.json.decode_bytes<RawImages>(body)?
+    let out: Vec<Image> = []
+    for r in raw.images.clone() ?? [] {
+        let id = short_id(r.id)
+        let age = now - r.created
+        let tags = r.tags.clone() ?? []
+        if tags.is_empty() {
+            out.push(Image { handle: r.id.clone(), id: id.clone(), repo: "", tag: "", size: r.size, age })
+        }
+        for name in tags {
+            let (repo, tag) = split_tag(name)
+            out.push(Image { handle: name.clone(), id: id.clone(), repo, tag, size: r.size, age })
+        }
+    }
+    (out, raw.images_size ?? 0)
+}
+
+pub fn short_id(id: str) -> str {
+    let bare = if id.starts_with("sha256:") { id[7..].clone() } else { id.clone() }
+    bare[0..std.num.min(bare.len(), 12)].clone()
+}
+
+priv fn split_tag(name: str) -> (str, str) {
+    if (try name.find("@")).ok() is .Some(at) { return (name[0..at].clone(), "") }
+    let i = name.len()
+    while i > 0 {
+        i -= 1
+        if name.byte(i) == '/' { break }
+        if name.byte(i) == ':' { return (name[0..i].clone(), name[i + 1..].clone()) }
+    }
+    (name.clone(), "")
+}
+
+@derive(Copy, std.Json)
+priv struct RawVolumeUse { @std.Json(rename: "Size") size: i64 }
+
+@derive(std.Json)
+priv struct RawVolume {
+    @std.Json(rename: "Name") name: str
+    @std.Json(rename: "CreatedAt") created: Option<str>
+    @std.Json(rename: "UsageData") usage: Option<RawVolumeUse>
+}
+
+@derive(std.Json)
+priv struct RawVolumes { @std.Json(rename: "Volumes") volumes: Option<Vec<RawVolume>> }
+
+pub fn read_volumes(body: [u8], now: i64) -> Vec<Volume> fails { std.json.Bad } {
+    let raw = std.json.decode_bytes<RawVolumes>(body)?
+    let out: Vec<Volume> = []
+    for r in raw.volumes.clone() ?? [] {
+        let age: Option<i64> = if (try std.time.parse_rfc3339(r.created.clone() ?? "")).ok() is .Some(t) { .Some(now - t.ns / 1_000_000_000) } else { .None }
+        let size: Option<u64> = if r.usage is .Some(u) && u.size >= 0 { .Some(u.size.to_u64()) } else { .None }
+        out.push(Volume { name: r.name.clone(), size, age })
+    }
+    out.sort_by { (a: Volume, b: Volume) -> Ordering => a.name.cmp(b.name) }
+    out
+}
+
+@derive(Eq, Show)
+pub struct Engine {
+    pub version: str = ""
+    pub kernel: str = ""
+    pub cpus: u64 = 0
+    pub mem: u64 = 0
+}
+
+@derive(std.Json)
+priv struct RawInfo {
+    @std.Json(rename: "ServerVersion") version: str
+    @std.Json(rename: "KernelVersion") kernel: Option<str>
+    @std.Json(rename: "NCPU") cpus: Option<u64>
+    @std.Json(rename: "MemTotal") mem: Option<u64>
+}
+
+pub fn read_info(body: [u8]) -> Engine fails { std.json.Bad } {
+    let raw = std.json.decode_bytes<RawInfo>(body)?
+    Engine { version: raw.version.clone(), kernel: raw.kernel.clone() ?? "", cpus: raw.cpus ?? 0, mem: raw.mem ?? 0 }
+}
+
+pub fn is_volume_name(name: str) -> bool {
+    if name.len() < 2 { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let plain = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9'
+        if !plain && (i == 0 || b != '_' && b != '.' && b != '-') { return false }
+    }
+    true
+}
+
+pub fn time_since(seconds: i64, l: Lang) -> str {
+    if seconds < 60 { return l.t("Ahora mismo", "Just now") }
+    let time = duration_text(seconds.to_u64(), l)
+    l.t("Hace $time", "$time ago")
+}
+
+pub fn duration_text(s: u64, l: Lang) -> str {
+    if s < 3600 { return "${s / 60} min" }
+    if s < 86400 { return "${s / 3600} h" }
+    let days = s / 86400
+    if days < 30 { return plural(days, l.t("día", "day"), l.t("días", "days")) }
+    if days < 365 { return plural(days / 30, l.t("mes", "month"), l.t("meses", "months")) }
+    plural(days / 365, l.t("año", "year"), l.t("años", "years"))
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
+
+pub fn disk_text(bytes: u64) -> str {
+    if bytes < 1000 { return "$bytes B" }
+    if bytes < 999_500 { return "${(bytes + 500) / 1000} kB" }
+    if bytes < 99_950_000 {
+        let tenths = (bytes + 50_000) / 100_000
+        return "${tenths / 10}.${tenths % 10} MB"
+    }
+    if bytes < 999_500_000 { return "${(bytes + 500_000) / 1_000_000} MB" }
+    let cents = (bytes + 5_000_000) / 10_000_000
+    "${cents / 100}.${(cents / 10) % 10}${cents % 10} GB"
+}

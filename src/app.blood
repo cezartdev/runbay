@@ -1,0 +1,803 @@
+/// State of the windows, the messages that change it and the effects it asks for.
+///
+/// `update` handles what the user does and `receive` what the worker threads report. Neither talks to
+/// Docker or Windows: they push an `Effect`, and `main` or the workers carry it out.
+///
+/// - Docker may keep answering for a while after being told to stop or restart, so `Stopping` and
+///   `Restarting` last until it is really gone.
+/// - A list is requested once at a time. Changes that arrive meanwhile mark it stale and it is asked again.
+/// - Ids in `selected` match those in `Target`. A filter hides selected rows without clearing them, but no
+///   action touches what is hidden.
+namespace runbay
+
+const POWER_TIMEOUT_S: u64 = 120
+pub const DOCKER_DESKTOP_URL: str = "docker-desktop://dashboard/open"
+
+@derive(Copy, Eq, Show)
+pub enum DockerStatus {
+    Waiting
+    Up
+    Down
+    Resting
+    Starting
+    Stopping
+    Restarting
+}
+
+@derive(Copy, Eq, Show)
+pub enum Power { Start, Stop, Restart }
+
+pub const HISTORY_LEN: u64 = 60
+
+@derive(Copy, Eq, Show)
+pub enum Page { Containers, Images, Volumes, Settings }
+
+@derive(Copy, Eq, Show)
+pub enum SettingsTopic { General, Look, Language, Docker }
+
+@derive(Copy, Eq, Show)
+pub enum UsageFilter { All, Used, Unused }
+
+@derive(Eq, Show)
+pub enum Target { Containers(Vec<str>), Project(str), Images(Vec<str>), Volumes(Vec<str>) }
+
+@derive(Copy, Eq, Show)
+pub struct TotalUsage {
+    pub cpu: f32
+    pub mem: u64
+    pub at: u64 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub struct ChartHover { pub mem: bool, pub x: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct ListRequest {
+    pub ready: bool = false
+    asked: bool = false
+    is_stale: bool = false
+}
+
+priv fn ListRequest.ask(mut f: ListRequest) -> bool {
+    if f.asked { f.is_stale = true; return false }
+    f.asked = true
+    true
+}
+
+priv fn ListRequest.answered(mut f: ListRequest) -> bool {
+    f.asked = false
+    let again = f.is_stale
+    f.is_stale = false
+    again && f.ask()
+}
+
+@derive(Eq, Show)
+pub struct Usage {
+    pub id: str
+    pub cpu: f32
+    pub mem: u64
+}
+
+@derive(Eq, Show)
+pub struct Busy {
+    pub id: str
+    pub verb: Verb
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScrollDrag { pub across: bool, pub inside: f32 }
+
+@derive(Copy, Eq, Show)
+pub struct ColumnDrag { pub at: u64, pub x: f32, pub w: f32 }
+
+@derive(Copy, Eq, Show)
+pub enum WindowChoice { Last, Main, Panel }
+
+@derive(Copy, Eq, Show)
+pub enum MenuChoice { Open, Panel, Settings, Start, Restart, Stop, Desktop, Quit }
+
+pub struct State {
+    pub panel_mode: bool = false
+    pub swapping_windows: bool = false
+    pub hidden: bool = false
+    pub menu_open: bool = false
+    pub menu_created: bool = false
+    pub closed: bool = false
+    pub logo: Option<ui.ImageId> = .None
+    pub prefs: Prefs = Prefs {}
+    pub system_light: bool = false
+    pub system_lang: Lang = .Es
+    pub light: bool = false
+    pub lang: Lang = .Es
+    pub autostart: bool = false
+    pub page: Page = .Containers
+    pub topic: SettingsTopic = .General
+    pub selected: Vec<str> = []
+    pub docker_status: DockerStatus = .Waiting
+    pub engine: Engine = Engine {}
+    pub images: Vec<Image> = []
+    pub images_size: u64 = 0
+    pub volumes: Vec<Volume> = []
+    pub images_feed: ListRequest = ListRequest {}
+    pub volumes_feed: ListRequest = ListRequest {}
+    pub usage_filter: UsageFilter = .All
+    pub new_volume_name: Option<str> = .None
+    pub history: Vec<TotalUsage> = []
+    pub chart_hover: Option<ChartHover> = .None
+    pub clock: u64 = 0
+    pub containers: Vec<Container> = []
+    pub usage: Vec<Usage> = []
+    pub samples: Vec<Sample> = []
+    pub busy: Vec<Busy> = []
+    pub expanded_projects: Vec<str> = []
+    pub search_text: str = ""
+    pub only_running: bool = false
+    pub logs_container: str = ""
+    pub logs: Vec<str> = []
+    pub logs_ready: bool = false
+    pub logs_scrolled_back: u64 = 0
+    pub scroll_x: f32 = 0.0
+    pub scroll_y: f32 = 0.0
+    pub scroll_drag: Option<ScrollDrag> = .None
+    pub column_drag: Option<ColumnDrag> = .None
+    pub over_column_edge: bool = false
+    pub pending_delete: Option<Target> = .None
+    pub pending_power: Option<Power> = .None
+    pub confirming_engine_removal: bool = false
+    pub docker_host_forced: bool = false
+    pub setup: installer.SetupStatus = installer.SetupStatus {}
+    pub setup_job: Option<installer.Job> = .None
+    pub setup_step: Option<installer.Step> = .None
+    pub setup_error: Option<installer.SetupError> = .None
+    pub setup_message: str = ""
+    pub notice: str = ""
+    unread_errors: u64 = 0
+    startup_handled: bool = false
+    ticks: u64 = 0
+    list_requested: bool = false
+    is_stale: bool = false
+    samples_requested: bool = false
+    logs_requested: bool = false
+}
+
+pub enum Msg {
+    Tick
+    Resized
+    Refresh
+    ToggleProject(str)
+    Search(str)
+    FocusSearch
+    OnlyUp(bool)
+    RunVerb { verb: Verb, on: Target }
+    ConfirmDelete(Target)
+    Delete
+    Cancel
+    ShowLogs(str)
+    CloseLogs
+    ScrollLogs(u64)
+    CopyLogs
+    OpenPort(u64)
+    Select { ids: Vec<str>, on: bool }
+    ClearSelection
+    Power(Power)
+    ConfirmPower(Power)
+    OpenDocker
+    ShowTopic(SettingsTopic)
+    SetScheme(Scheme)
+    SetTone(look.Tone)
+    SetSpeech(Speech)
+    OpenPanel(bool)
+    StartWithDocker(bool)
+    HideDesktopUi(bool)
+    UseEngine(Source)
+    Setup(installer.Job)
+    StopWhenIdle(bool)
+    ConfirmEngineRemoval
+    InstallWsl
+    Autostart(bool)
+    HideNotice
+    Scroll { x: f32, y: f32 }
+    GrabScrollbar { across: bool, inside: f32, at: f32 }
+    DragScrollbar { across: bool, at: f32 }
+    ReleaseScrollbar
+    SortBy(Column)
+    GrabColumnEdge { at: u64, x: f32, widths: Vec<f32> }
+    DragColumnEdge(f32)
+    ReleaseColumnEdge
+    ResetColumnWidths
+    HoverColumnEdge(bool)
+    HoverChart(Option<ChartHover>)
+    ShowPage(Page)
+    ToggleSide
+    ToggleCharts
+    ShowUsage(UsageFilter)
+    OpenNewVolume
+    SetVolumeName(str)
+    CreateVolume
+    SwapWindow
+    CloseApp
+    Quit
+    Reveal(WindowChoice)
+    OpenMenu
+    CloseMenu
+    MenuPicked(MenuChoice)
+    KeepInBackground(bool)
+    TogglePin
+    DragPanel
+}
+
+pub enum Effect {
+    Ask(Query)
+    Run(Action)
+    Open(str)
+    Copy(str)
+    Power(Power)
+    Setup(installer.Job)
+    InstallWsl
+    Save
+    Autostart(bool)
+    Pin(bool)
+    DragPanel
+    BringToFront
+}
+
+pub fn State.has_main(s: State) -> bool { !s.closed && (!s.panel_mode || s.swapping_windows) }
+
+pub fn State.has_mini(s: State) -> bool { !s.closed && (s.panel_mode || s.swapping_windows) }
+
+pub fn State.has_menu(s: State) -> bool { !s.closed && s.menu_created }
+
+pub fn State.uses_own_engine(s: State) -> bool { !s.docker_host_forced && s.prefs.engine is .Runbay }
+
+pub fn State.lacks_engine(s: State) -> bool { s.setup.surveyed && !s.docker_host_forced && if s.uses_own_engine() { !s.setup.installed } else { !s.setup.has_desktop } }
+
+pub fn State.t(s: State, es: str, en: str) -> str { s.lang.t(es, en) }
+
+pub fn State.apply_prefs(mut s: State) {
+    s.light = match s.prefs.scheme { .System => s.system_light, .Light => true, .Dark => false }
+    s.lang = match s.prefs.speech { .System => s.system_lang, .Es => .Es, .En => .En }
+}
+
+pub fn State.find(s: State, id: str) -> Option<u64> { s.containers.find_index { c => c.id == id } }
+
+pub fn State.usage_of(s: State, id: str) -> Option<Usage> {
+    let i = s.usage.find_index { u => u.id == id }?
+    .Some(s.usage[i].clone())
+}
+
+pub fn State.busy_with(s: State, id: str) -> Option<Verb> {
+    let i = s.busy.find_index { b => b.id == id }?
+    .Some(s.busy[i].verb)
+}
+
+pub fn State.project_members(s: State, project: str) -> Vec<u64> {
+    [i for i in 0..s.containers.len() if s.containers[i].project == project]
+}
+
+pub fn State.total_usage(s: State) -> TotalUsage {
+    let all = TotalUsage { cpu: 0.0, mem: 0, at: s.clock }
+    for u in s.usage { all.cpu += u.cpu; all.mem += u.mem }
+    all
+}
+
+pub fn State.image_users(s: State, i: Image) -> Vec<str> { [c.name.clone() for c in s.containers if c.image_id == i.id] }
+
+pub fn State.volume_users(s: State, v: Volume) -> Vec<str> { [c.name.clone() for c in s.containers if c.volumes.contains(v.name)] }
+
+priv fn UsageFilter.accepts(u: UsageFilter, used: bool) -> bool { match u { .All => true, .Used => used, .Unused => !used } }
+
+pub fn State.shows_image(s: State, i: Image) -> bool {
+    s.usage_filter.accepts(!s.image_users(i).is_empty()) && "${i.repo}:${i.tag} ${i.id}".lower().contains(s.search_text.trim().lower())
+}
+
+pub fn State.shows_volume(s: State, v: Volume) -> bool {
+    s.usage_filter.accepts(!s.volume_users(v).is_empty()) && v.name.lower().contains(s.search_text.trim().lower())
+}
+
+pub fn State.matches_filters(s: State, c: Container) -> bool {
+    if s.only_running && !c.is_active() { return false }
+    let q = s.search_text.trim().lower()
+    q.is_empty() || c.name.lower().contains(q) || c.image.lower().contains(q) || c.project.lower().contains(q)
+}
+
+pub fn State.selectable(s: State) -> Vec<str> {
+    match s.page {
+        .Containers => [c.id.clone() for c in s.containers if s.matches_filters(c)]
+        .Images => [i.handle.clone() for i in s.images if s.shows_image(i)]
+        .Volumes => [x.name.clone() for x in s.volumes if s.shows_volume(x)]
+        .Settings => []
+    }
+}
+
+pub fn State.users_of(s: State, id: str, images: bool) -> Vec<str> {
+    if images { return if s.images.find_index({ i => i.handle == id }) is .Some(k) { s.image_users(s.images[k]) } else { [] } }
+    if s.volumes.find_index({ x => x.name == id }) is .Some(k) { s.volume_users(s.volumes[k]) } else { [] }
+}
+
+pub fn State.unused(s: State, ids: Vec<str>, images: bool) -> Vec<str> { [id.clone() for id in ids if s.users_of(id, images).is_empty()] }
+
+pub fn State.visible_selection(s: State) -> Vec<str> { [id.clone() for id in s.selectable() if s.selected.contains(id)] }
+
+pub fn State.checkbox_of(s: State, ids: Vec<str>) -> look.CheckState {
+    let n: u64 = 0
+    for id in ids { if s.selected.contains(id) { n += 1 } }
+    if ids.is_empty() { .Locked } else if n == 0 { .Off } else if n == ids.len() { .On } else { .Some }
+}
+
+pub fn State.ordered_targets(s: State, verb: Verb, on: Target) -> Vec<str> {
+    let at: Vec<u64> = match on {
+        .Containers(ids) => [i for i in 0..s.containers.len() if ids.contains(s.containers[i].id)]
+        .Project(name) => s.project_members(name)
+        .Images(_) | .Volumes(_) => []
+    }
+    let chosen = [i for i in at if s.busy_with(s.containers[i].id) is .None && verb_applies(verb, s.containers[i])]
+    let ordered: Vec<u64> = []
+    while ordered.len() < chosen.len() {
+        let next: Option<u64> = .None
+        for i in chosen {
+            if ordered.contains(i) { continue }
+            let waits = chosen.any { j => j != i && !ordered.contains(j) && s.containers[i].depends_on.contains(s.containers[j].service) }
+            if next is .None || !waits { next = .Some(i) }
+            if !waits { break }
+        }
+        ordered.push(next ?? 0)
+    }
+    if verb is .Stop | .Delete | .Pause { ordered.reverse() }
+    [s.containers[i].id.clone() for i in ordered]
+}
+
+priv fn verb_applies(verb: Verb, c: Container) -> bool {
+    match verb {
+        .Start => !c.is_active()
+        .Stop | .Restart => c.is_active()
+        .Pause => c.phase is .Running
+        .Resume => c.phase is .Paused
+        .Delete => true
+    }
+}
+
+priv fn refresh_containers(mut s: State, mut effects: Vec<Effect>) {
+    if s.list_requested { s.is_stale = true; return }
+    s.list_requested = true
+    effects.push(.Ask(.Containers))
+}
+
+priv fn reload_page(mut s: State, page: Page, mut effects: Vec<Effect>) {
+    match page {
+        .Containers => refresh_containers(mut s, mut effects)
+        .Images => if s.images_feed.ask() { effects.push(.Ask(.Images)) }
+        .Volumes => if s.volumes_feed.ask() { effects.push(.Ask(.Volumes)) }
+        .Settings => {}
+    }
+}
+
+priv fn record_usage(mut s: State) {
+    if s.history.len() >= HISTORY_LEN { s.history = [s.history[i] for i in 1..s.history.len()] }
+    s.history.push(s.total_usage())
+}
+
+priv fn read_open_logs(mut s: State, mut effects: Vec<Effect>) {
+    if s.logs_container.is_empty() || s.logs_requested || s.panel_mode || !(s.page is .Containers) { return }
+    s.logs_requested = true
+    effects.push(.Ask(.Logs(s.logs_container.clone())))
+}
+
+priv fn delete_unused(mut s: State, ids: Vec<str>, images: bool, mut effects: Vec<Effect>) {
+    for id in s.unused(ids, images) {
+        if s.busy_with(id).is_some() { continue }
+        s.busy.push(Busy { id: id.clone(), verb: .Delete })
+        effects.push(.Run(if images { .DropImage(id.clone()) } else { .DropVolume(id.clone()) }))
+    }
+}
+
+priv fn show_error(mut s: State, text: str) {
+    s.unread_errors += 1
+    let more = s.unread_errors - 1
+    s.notice = if more == 0 { text.clone() } else { "${s.t("Fallaron ${s.unread_errors} acciones. La última:", "${s.unread_errors} actions failed. The last one:")} $text" }
+}
+
+priv fn start_setup_job(mut s: State, job: installer.Job, mut effects: Vec<Effect>) -> bool {
+    if s.setup_job.is_some() { return false }
+    s.setup_job = .Some(job)
+    s.setup_step = .None
+    s.setup_error = .None
+    s.setup_message = ""
+    effects.push(.Setup(job))
+    true
+}
+
+priv fn switch_engine_source(mut s: State, to: Source, mut effects: Vec<Effect>) {
+    s.prefs.engine = to
+    effects.push(.Save)
+    forget_docker(mut s)
+    if to is .Runbay { request_power(mut s, .Start, mut effects); return }
+    s.docker_status = .Waiting
+    effects.push(.Setup(.SelectDesktopCli))
+    refresh_containers(mut s, mut effects)
+}
+
+priv fn request_power(mut s: State, what: Power, mut effects: Vec<Effect>) {
+    if s.uses_own_engine() {
+        if !start_setup_job(mut s, match what { .Start => .Start, .Stop => .Stop, .Restart => .Restart }, mut effects) { return }
+        s.docker_status = match what { .Start => .Starting, .Stop => .Stopping, .Restart => .Restarting }
+        s.ticks = 0
+        return
+    }
+    s.docker_status = match what { .Start => .Starting, .Stop => .Stopping, .Restart => .Restarting }
+    s.ticks = 0
+    effects.push(.Power(what))
+}
+
+priv fn request_action(mut s: State, verb: Verb, on: Target, mut effects: Vec<Effect>) {
+    let ids = s.ordered_targets(verb, on)
+    if ids.is_empty() { return }
+    for id in ids { s.busy.push(Busy { id: id.clone(), verb }) }
+    effects.push(.Run(.On { verb, ids }))
+}
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: Vec<Effect>) {
+    match move msg {
+        .Tick => {
+            s.ticks += 1
+            if s.docker_status is .Starting && !s.uses_own_engine() && s.ticks > POWER_TIMEOUT_S {
+                s.docker_status = .Down
+                show_error(mut s, s.t("Docker no termina de iniciarse. Abre Docker Desktop para ver qué ocurre.", "Docker is not finishing its startup. Open Docker Desktop to see what is happening."))
+            }
+            if s.docker_status is .Stopping | .Restarting && !s.uses_own_engine() && s.ticks > POWER_TIMEOUT_S { s.docker_status = .Waiting; refresh_containers(mut s, mut effects) }
+            if s.docker_status is .Resting && !s.list_requested { refresh_containers(mut s, mut effects) }
+            if s.docker_status != .Up { return }
+            if s.ticks % 10 == 0 { refresh_containers(mut s, mut effects) }
+            if s.ticks % 2 == 0 && !s.samples_requested {
+                let ids = [c.id.clone() for c in s.containers if c.is_active()]
+                if ids.is_empty() { record_usage(mut s) } else { s.samples_requested = true; effects.push(.Ask(.Samples(ids))) }
+            }
+            if s.logs_scrolled_back == 0 && s.find(s.logs_container) is .Some(i) && s.containers[i].is_active() { read_open_logs(mut s, mut effects) }
+        }
+        .Resized => {}
+        .Refresh => { refresh_containers(mut s, mut effects); if !(s.page is .Containers) { reload_page(mut s, s.page, mut effects) } }
+        .ToggleProject(project) => {
+            if s.expanded_projects.contains(project) { s.expanded_projects.retain { p => p != project } } else { s.expanded_projects.push(project) }
+        }
+        .Search(text) => { s.search_text = text; s.scroll_y = 0.0 }
+        .Scroll { x, y } => { s.scroll_x = x; s.scroll_y = y }
+        .GrabScrollbar { across, inside, at } => { s.scroll_drag = .Some(ScrollDrag { across, inside }); scroll_to(mut s, across, at) }
+        .DragScrollbar { across, at } => scroll_to(mut s, across, at)
+        .ReleaseScrollbar => s.scroll_drag = .None
+        .SortBy(col) => { s.prefs.grids[page_index(s.page)].toggle_sort(col); s.scroll_y = 0.0; effects.push(.Save) }
+        .GrabColumnEdge { at, x, widths } => {
+            s.column_drag = .Some(ColumnDrag { at, x, w: widths[at] })
+            let cols = s.page.columns()
+            for i in 0..at + 1 { s.prefs.grids[page_index(s.page)].set_width(cols[i], widths[i]) }
+        }
+        .DragColumnEdge(x) => if s.column_drag is .Some(q) { s.prefs.grids[page_index(s.page)].set_width(s.page.columns()[q.at], q.w + x - q.x) }
+        .ReleaseColumnEdge => { s.column_drag = .None; effects.push(.Save) }
+        .ResetColumnWidths => { s.column_drag = .None; s.prefs.grids[page_index(s.page)].widths = []; effects.push(.Save) }
+        .HoverColumnEdge(on) => s.over_column_edge = on
+        .HoverChart(at) => s.chart_hover = at
+        .FocusSearch => cmds.focus(search_id(s.page))
+        .OnlyUp(on) => { s.only_running = on; s.scroll_y = 0.0 }
+        .RunVerb { verb, on } => {
+            if verb is .Start { request_action(mut s, .Resume, on, mut effects) }
+            request_action(mut s, verb, on, mut effects)
+        }
+        .Select { ids, on } => {
+            s.selected.retain { p => !ids.contains(p) }
+            if on { for id in ids { s.selected.push(id.clone()) } }
+        }
+        .ClearSelection => s.selected = []
+        .ConfirmDelete(target) => s.pending_delete = .Some(target)
+        .Delete => {
+            let target = std.mem.take(mut s.pending_delete)
+            let .Some(t) = target else { return }
+            match t {
+                .Images(ids) => delete_unused(mut s, ids, true, mut effects)
+                .Volumes(ids) => delete_unused(mut s, ids, false, mut effects)
+                _ => request_action(mut s, .Delete, t, mut effects)
+            }
+        }
+        .Cancel => { s.pending_delete = .None; s.pending_power = .None; s.confirming_engine_removal = false; s.new_volume_name = .None }
+        .ShowLogs(id) => {
+            s.logs_ready = false
+            s.logs_scrolled_back = 0
+            s.logs = []
+            s.logs_container = id
+            s.logs_requested = false
+            read_open_logs(mut s, mut effects)
+        }
+        .CloseLogs => close_logs(mut s)
+        .ScrollLogs(rows) => {
+            s.logs_scrolled_back = rows
+            if rows == 0 { read_open_logs(mut s, mut effects) }
+        }
+        .CopyLogs => effects.push(.Copy(std.text.join(s.logs, "\n")))
+        .OpenPort(port) => effects.push(.Open("http://localhost:$port"))
+        .Power(what) => { s.pending_power = .None; request_power(mut s, what, mut effects) }
+        .ConfirmPower(what) => s.pending_power = .Some(what)
+        .OpenDocker => effects.push(.Open(DOCKER_DESKTOP_URL))
+        .HideNotice => { s.notice = ""; s.unread_errors = 0 }
+        .ShowTopic(topic) => s.topic = topic
+        .SetScheme(scheme) => { s.prefs.scheme = scheme; s.apply_prefs(); effects.push(.Save) }
+        .SetTone(tone) => { s.prefs.tone = tone; effects.push(.Save) }
+        .SetSpeech(speech) => { s.prefs.speech = speech; s.apply_prefs(); effects.push(.Save) }
+        .OpenPanel(on) => { s.prefs.open_panel = on; effects.push(.Save) }
+        .HideDesktopUi(on) => { s.prefs.hide_desktop_ui = on; effects.push(.Save) }
+        .StopWhenIdle(on) => { s.prefs.stop_when_idle = on; effects.push(.Save) }
+        .ConfirmEngineRemoval => s.confirming_engine_removal = true
+        .InstallWsl => effects.push(.InstallWsl)
+        .UseEngine(to) => {
+            if to == s.prefs.engine || s.setup_job.is_some() { return }
+            if to is .Runbay && !s.setup.installed { let _ = start_setup_job(mut s, .Install, mut effects) } else { switch_engine_source(mut s, to, mut effects) }
+        }
+        .Setup(job) => {
+            s.confirming_engine_removal = false
+            if job is .Tune(limit_gb) { s.setup.is_tuned = limit_gb is .Some(_); s.setup.limit_gb = limit_gb ?? s.setup.limit_gb; effects.push(.Setup(job)); return }
+            let _ = start_setup_job(mut s, job, mut effects)
+        }
+        .StartWithDocker(on) => { s.prefs.start_docker = on; effects.push(.Save) }
+        .Autostart(on) => { s.autostart = on; effects.push(.Autostart(on)) }
+        .ShowPage(page) => {
+            if s.page == page { return }
+            s.page = page
+            s.chart_hover = .None
+            s.search_text = ""
+            s.usage_filter = .All
+            s.selected = []
+            s.scroll_x = 0.0
+            s.scroll_y = 0.0
+            s.scroll_drag = .None
+            s.column_drag = .None
+            s.over_column_edge = false
+            if page is .Containers { if s.logs_scrolled_back == 0 { read_open_logs(mut s, mut effects) } } else { reload_page(mut s, page, mut effects) }
+        }
+        .ToggleSide => { s.prefs.side_open = !s.prefs.side_open; effects.push(.Save) }
+        .ToggleCharts => { s.prefs.charts = !s.prefs.charts; effects.push(.Save) }
+        .ShowUsage(uses) => { s.usage_filter = uses; s.scroll_y = 0.0 }
+        .OpenNewVolume => { s.new_volume_name = .Some(""); cmds.focus(new_volume_field_id()) }
+        .SetVolumeName(text) => if s.new_volume_name.is_some() { s.new_volume_name = .Some(text) }
+        .CreateVolume => {
+            let name = (s.new_volume_name.clone() ?? "").trim().clone()
+            if !is_volume_name(name) { return }
+            s.new_volume_name = .None
+            effects.push(.Run(.NewVolume(name)))
+        }
+        .SwapWindow => {
+            if s.swapping_windows { return }
+            s.swapping_windows = true
+            s.panel_mode = !s.panel_mode
+            s.chart_hover = .None
+            if !s.panel_mode && s.logs_scrolled_back == 0 { read_open_logs(mut s, mut effects) }
+        }
+        .CloseApp => if s.prefs.background { s.hidden = true } else { s.closed = true }
+        .Quit => s.closed = true
+        .Reveal(want) => {
+            s.menu_open = false
+            let other = match want { .Last => false, .Main => s.panel_mode, .Panel => !s.panel_mode }
+            if s.hidden {
+                s.hidden = false
+                if other { s.panel_mode = !s.panel_mode }
+                refresh_containers(mut s, mut effects)
+            } else if other { update(mut s, .SwapWindow, mut cmds, mut effects) }
+            effects.push(.BringToFront)
+        }
+        .OpenMenu => {
+            s.menu_open = true
+            s.menu_created = true
+            if !(s.docker_status is .Resting) { refresh_containers(mut s, mut effects) }
+        }
+        .CloseMenu => s.menu_open = false
+        .MenuPicked(choice) => {
+            s.menu_open = false
+            match choice {
+                .Open => update(mut s, .Reveal(.Main), mut cmds, mut effects)
+                .Panel => update(mut s, .Reveal(.Panel), mut cmds, mut effects)
+                .Settings => { update(mut s, .ShowPage(.Settings), mut cmds, mut effects); update(mut s, .Reveal(.Main), mut cmds, mut effects) }
+                .Start => update(mut s, .Power(.Start), mut cmds, mut effects)
+                .Restart | .Stop => { s.pending_power = .Some(if choice is .Stop { .Stop } else { .Restart }); update(mut s, .Reveal(.Main), mut cmds, mut effects) }
+                .Desktop => update(mut s, .OpenDocker, mut cmds, mut effects)
+                .Quit => s.closed = true
+            }
+        }
+        .KeepInBackground(on) => { s.prefs.background = on; effects.push(.Save) }
+        .TogglePin => { s.prefs.pinned = !s.prefs.pinned; effects.push(.Pin(s.prefs.pinned)); effects.push(.Save) }
+        .DragPanel => effects.push(.DragPanel)
+    }
+}
+
+priv fn scroll_to(mut s: State, across: bool, at: f32) { if across { s.scroll_x = at } else { s.scroll_y = at } }
+
+priv fn close_logs(mut s: State) {
+    s.logs_container = ""
+    s.logs = []
+    s.logs_scrolled_back = 0
+    s.logs_requested = false
+}
+
+pub fn receive(mut s: State, move got: Outcome, mut effects: Vec<Effect>) {
+    match move got {
+        .Changed => { refresh_containers(mut s, mut effects); if s.docker_status is .Up { reload_images_and_volumes(mut s, mut effects) } }
+        .Containers(items) => {
+            s.startup_handled = true
+            if !(s.docker_status is .Stopping | .Restarting) {
+                if !(s.docker_status is .Up) { reload_images_and_volumes(mut s, mut effects); effects.push(.Ask(.Info)) }
+                s.docker_status = .Up
+            }
+            s.containers = items
+            s.list_requested = false
+            drop_missing_references(mut s)
+            if s.logs_scrolled_back == 0 { read_open_logs(mut s, mut effects) }
+            if s.is_stale { s.is_stale = false; refresh_containers(mut s, mut effects) }
+        }
+        .Samples(new) => {
+            s.samples_requested = false
+            let first = s.samples.is_empty()
+            let usage: Vec<Usage> = []
+            for n in new {
+                let cpu: f32 = if s.samples.find_index({ o => o.id == n.id }) is .Some(i) { cpu_between(s.samples[i], n) } else { 0.0 }
+                usage.push(Usage { id: n.id.clone(), cpu, mem: n.mem })
+            }
+            s.usage = usage
+            s.samples = new
+            if !first { record_usage(mut s) }
+        }
+        .Images { all, images_size } => {
+            s.images = all
+            s.images_size = images_size
+            s.images_feed.ready = true
+            if s.images_feed.answered() { effects.push(.Ask(.Images)) }
+            drop_missing_references(mut s)
+        }
+        .Volumes(all) => {
+            s.volumes = all
+            s.volumes_feed.ready = true
+            if s.volumes_feed.answered() { effects.push(.Ask(.Volumes)) }
+            drop_missing_references(mut s)
+        }
+        .Info(engine) => s.engine = engine
+        .ListFailed { page, error } => {
+            let why = error.text(s.lang)
+            if page is .Images {
+                s.images_feed = ListRequest {}
+                show_error(mut s, s.t("No se pudieron leer las imágenes: $why", "Could not read the images: $why"))
+            } else {
+                s.volumes_feed = ListRequest {}
+                show_error(mut s, s.t("No se pudieron leer los volúmenes: $why", "Could not read the volumes: $why"))
+            }
+        }
+        .Logs { id, lines } => {
+            if id != s.logs_container { return }
+            s.logs_requested = false
+            s.logs_ready = true
+            if s.logs_scrolled_back == 0 { s.logs = lines }
+        }
+        .LogsFailed { id, error } => {
+            if id != s.logs_container { return }
+            s.logs_requested = false
+            s.logs_ready = true
+            if s.logs_scrolled_back == 0 { s.logs = [error.text(s.lang)] }
+        }
+        .ActionFinished { id, verb, error } => {
+            s.busy.retain { b => b.id != id }
+            if error is .Some(e) {
+                let name = if s.find(id) is .Some(i) { s.containers[i].name.clone() } else { id }
+                let what = match verb {
+                    .Start => s.t("iniciar", "start")
+                    .Stop => s.t("detener", "stop")
+                    .Restart => s.t("reiniciar", "restart")
+                    .Delete => s.t("borrar", "delete")
+                    .Pause => s.t("pausar", "pause")
+                    .Resume => s.t("reanudar", "resume")
+                }
+                let why = e.text(s.lang)
+                show_error(mut s, s.t("No se pudo $what $name: $why", "Could not $what $name: $why"))
+            }
+            refresh_containers(mut s, mut effects)
+        }
+        .VolumeCreated { name, error } => {
+            let .Some(e) = error else { reload_page(mut s, .Volumes, mut effects); return }
+            let why = e.text(s.lang)
+            show_error(mut s, s.t("No se pudo crear $name: $why", "Could not create $name: $why"))
+        }
+        .Down => {
+            s.docker_status = if s.docker_status is .Starting | .Restarting { .Starting } else { .Down }
+            forget_docker(mut s)
+            if !s.startup_handled && s.prefs.start_docker { request_power(mut s, .Start, mut effects) }
+            s.startup_handled = true
+        }
+        .PipeAnswered => {
+            if s.uses_own_engine() && s.docker_status is .Down | .Waiting { s.docker_status = .Resting; s.startup_handled = true }
+        }
+        .SetupStatus(kit) => s.setup = kit
+        .Step(step) => {
+            if step is .Waking && s.docker_status is .Restarting { forget_docker(mut s); s.docker_status = .Starting }
+            s.setup_step = .Some(step)
+        }
+        .Done { job, setup_error } => {
+            if s.setup_job is .Some(now) && now == job { s.setup_job = .None; s.setup_step = .None }
+            if setup_error is .Some(why) {
+                show_error(mut s, why.text(s.lang))
+                s.setup_error = .Some(why.clone())
+                if s.uses_own_engine() && s.docker_status is .Starting | .Restarting { s.docker_status = .Down }
+                if s.uses_own_engine() && s.docker_status is .Stopping { s.docker_status = .Waiting; refresh_containers(mut s, mut effects) }
+                return
+            }
+            match job {
+                .Install => {
+                    s.prefs.start_docker = true
+                    switch_engine_source(mut s, .Runbay, mut effects)
+                }
+                .Import { .. } => {
+                    s.setup_message = s.t("Copia terminada. En Docker Desktop todo sigue igual.", "Copy finished. Nothing changed in Docker Desktop.")
+                    refresh_containers(mut s, mut effects)
+                    reload_images_and_volumes(mut s, mut effects)
+                }
+                .Start | .Restart => if s.uses_own_engine() && s.docker_status is .Starting | .Restarting { s.docker_status = .Starting; refresh_containers(mut s, mut effects) }
+                .Stop => if s.docker_status is .Stopping { forget_docker(mut s); s.docker_status = .Down }
+                .Remove => if s.uses_own_engine() {
+                    forget_docker(mut s)
+                    s.docker_status = .Down
+                    if s.setup.has_desktop { switch_engine_source(mut s, .Desktop, mut effects) }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn forget_docker(mut s: State) {
+    s.list_requested = false
+    s.is_stale = false
+    s.samples_requested = false
+    s.logs_requested = false
+    s.containers = []
+    s.usage = []
+    s.samples = []
+    s.history = []
+    s.engine = Engine {}
+    s.images = []
+    s.images_size = 0
+    s.volumes = []
+    s.images_feed = ListRequest {}
+    s.volumes_feed = ListRequest {}
+    s.pending_delete = .None
+    s.new_volume_name = .None
+    s.selected = []
+}
+
+priv fn reload_images_and_volumes(mut s: State, mut effects: Vec<Effect>) {
+    reload_page(mut s, .Images, mut effects)
+    reload_page(mut s, .Volumes, mut effects)
+}
+
+priv fn drop_missing_references(mut s: State) {
+    if !s.logs_container.is_empty() && s.find(s.logs_container) is .None { close_logs(mut s) }
+    let gone = match s.pending_delete {
+        .Some(t) => match t {
+            .Containers(ids) => !ids.any { id => s.find(id).is_some() }
+            .Project(name) => s.project_members(name).is_empty()
+            .Images(ids) => !s.images.any { i => ids.contains(i.handle) }
+            .Volumes(ids) => !s.volumes.any { x => ids.contains(x.name) }
+        }
+        .None => false
+    }
+    if gone { s.pending_delete = .None }
+    if !s.selected.is_empty() {
+        let known = match s.page {
+            .Containers => [c.id.clone() for c in s.containers]
+            .Images => [i.handle.clone() for i in s.images]
+            .Volumes => [x.name.clone() for x in s.volumes]
+            .Settings => []
+        }
+        s.selected.retain { p => known.contains(p) }
+    }
+    let live = [c.id.clone() for c in s.containers if c.is_active()]
+    s.usage.retain { u => live.contains(u.id) }
+    s.samples.retain { x => live.contains(x.id) }
+}
+
+pub fn Page.key(p: Page) -> str { match p { .Containers => "containers", .Images => "images", .Volumes => "volumes", .Settings => "settings" } }
+
+pub fn page_id(p: Page) -> ui.Id { ui.key("root").child("shell").child("main").child("page").child(p.key()) }
+
+pub fn search_id(p: Page) -> ui.Id { page_id(p).child("tools").child("search") }
+
+pub fn new_volume_field_id() -> ui.Id { ui.key("root").child("name").child("center").child("middle").child("panel").child("field") }

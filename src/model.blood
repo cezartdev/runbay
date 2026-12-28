@@ -1,0 +1,315 @@
+/// Containers as the app shows them, read from Docker's API.
+///
+/// - `service` is the Compose service, or the container name if it was not created by Compose; `project` is
+///   empty in that case. A paused container still takes memory and can be stopped, so it counts as active.
+/// - CPU comes from comparing two samples; 100 is one whole core. As in `docker stats`, file cache that can be
+///   dropped does not count as memory.
+/// - Docker lists each published port twice, for IPv4 and IPv6, and writes year 1 as the start time of a
+///   container that has never been started.
+/// - Log blocks have a head of 8 bytes: the stream, three zeros and the length.
+namespace runbay
+
+@derive(Copy, Eq, Show)
+pub enum Phase { Created, Running, Paused, Restarting, Removing, Exited, Dead }
+
+@derive(Copy, Eq, Show)
+pub struct Port {
+    pub host: u64
+    pub container_port: u64
+}
+
+@derive(Eq, Show)
+pub struct Container {
+    pub id: str
+    pub name: str
+    pub service: str
+    pub project: str
+    pub image: str
+    pub phase: Phase
+    pub status: str = ""
+    pub ports: Vec<Port> = []
+    pub depends_on: Vec<str> = []
+    pub image_id: str = ""
+    pub volumes: Vec<str> = []
+    pub started: Option<i64> = .None
+}
+
+@derive(Eq, Show)
+pub enum DockerError {
+    NoReply
+    Unexpected
+    Status(u64)
+    Message(str)
+}
+
+pub fn DockerError.text(f: DockerError, l: Lang) -> str {
+    match f {
+        .NoReply => l.t("Docker no responde", "Docker is not responding")
+        .Unexpected => l.t("Docker respondió algo que esta versión no entiende", "Docker sent a reply this version does not understand")
+        .Status(n) => l.t("Docker respondió con el error $n", "Docker replied with error $n")
+        .Message(text) => text.clone()
+    }
+}
+
+pub fn Container.is_active(c: Container) -> bool { c.phase is .Running | .Paused | .Restarting }
+
+@derive(Copy, std.Json)
+priv struct RawPort {
+    @std.Json(rename: "PrivatePort") container_port: u64
+    @std.Json(rename: "PublicPort") host: Option<u64>
+}
+
+@derive(std.Json)
+priv struct RawLabels {
+    @std.Json(rename: "com.docker.compose.project") project: Option<str>
+    @std.Json(rename: "com.docker.compose.service") service: Option<str>
+    @std.Json(rename: "com.docker.compose.depends_on") depends_on: Option<str>
+}
+
+@derive(std.Json)
+priv struct RawMount { @std.Json(rename: "Type") kind: str, @std.Json(rename: "Name") name: Option<str> }
+
+@derive(std.Json)
+priv struct RawContainer {
+    @std.Json(rename: "Id") id: str
+    @std.Json(rename: "Names") names: Option<Vec<str>>
+    @std.Json(rename: "Image") image: str
+    @std.Json(rename: "State") state: str
+    @std.Json(rename: "Status") status: str
+    @std.Json(rename: "Ports") ports: Option<Vec<RawPort>>
+    @std.Json(rename: "Labels") labels: Option<RawLabels>
+    @std.Json(rename: "ImageID") image_id: Option<str>
+    @std.Json(rename: "Mounts") mounts: Option<Vec<RawMount>>
+}
+
+priv fn phase_of(state: str) -> Phase {
+    if state == "running" { return .Running }
+    if state == "paused" { return .Paused }
+    if state == "restarting" { return .Restarting }
+    if state == "removing" { return .Removing }
+    if state == "created" { return .Created }
+    if state == "dead" { return .Dead }
+    .Exited
+}
+
+pub fn read_containers(body: [u8]) -> Vec<Container> fails { std.json.Bad } {
+    let out: Vec<Container> = []
+    let all = std.json.decode_bytes<Vec<RawContainer>>(body)?
+    for raw in move all {
+        let labels = raw.labels.clone() ?? RawLabels { project: .None, service: .None, depends_on: .None }
+        let names = raw.names.clone() ?? []
+        let name = if names.is_empty() { raw.id[0..std.num.min(raw.id.len(), 12)].clone() } else { trim_slash(names[0]) }
+        let ports: Vec<Port> = []
+        for p in raw.ports.clone() ?? [] {
+            let .Some(host) = p.host else { continue }
+            let port = Port { host, container_port: p.container_port }
+            if !ports.contains(port) { ports.push(port) }
+        }
+        ports.sort_by { (a: Port, b: Port) -> Ordering => a.host.cmp(b.host) }
+        let first: Vec<str> = []
+        for part in (labels.depends_on ?? "").split(",") {
+            let service = part.split(":")[0].clone()
+            if !service.is_empty() { first.push(service) }
+        }
+        let volumes = [m.name.clone() ?? "" for m in raw.mounts.clone() ?? [] if m.kind == "volume"]
+        out.push(Container {
+            id: raw.id.clone(), service: labels.service ?? name.clone(), project: labels.project ?? "", name
+            image: raw.image.clone(), phase: phase_of(raw.state), status: raw.status.clone(), ports, depends_on: first
+            image_id: short_id(raw.image_id.clone() ?? ""), volumes
+        })
+    }
+    out.sort_by { (a: Container, b: Container) -> Ordering => container_sort_key(a).cmp(container_sort_key(b)) }
+    out
+}
+
+@derive(std.Json)
+priv struct RawState { @std.Json(rename: "StartedAt") started: Option<str> }
+
+@derive(std.Json)
+priv struct RawInspect { @std.Json(rename: "State") state: RawState }
+
+pub fn read_started(body: [u8]) -> Option<i64> fails { std.json.Bad } {
+    let raw = std.json.decode_bytes<RawInspect>(body)?
+    let at = (try std.time.parse_rfc3339(raw.state.started.clone() ?? "")).ok()?
+    let seconds = at.ns / 1_000_000_000
+    if seconds > 0 { .Some(seconds) } else { .None }
+}
+
+priv fn trim_slash(name: str) -> str { if name.starts_with("/") { name[1..].clone() } else { name.clone() } }
+
+priv fn container_sort_key(c: Container) -> str {
+    let last = if c.project.is_empty() { "1" } else { "0" }
+    "$last${c.project.lower()}\n${c.service.lower()}\n${c.name}"
+}
+
+@derive(std.Json)
+priv struct RawMessage { message: str }
+
+pub fn read_error(r: pipe.Reply) -> DockerError {
+    try { .Message(std.json.decode_bytes<RawMessage>(r.body)?.message) } catch {
+        std.json.Bad { .. } => {
+            let text = std.text.from_utf8_lossy(r.body).trim().clone()
+            if text.is_empty() || text.starts_with("<") || text.starts_with("{") {
+                .Status(r.status)
+            } else { .Message(text) }
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct Sample {
+    pub id: str
+    pub cpu_ns: u64
+    pub system_ns: u64
+    pub cpus: u64
+    pub mem: u64
+    pub mem_limit: u64
+}
+
+@derive(Copy, std.Json)
+priv struct RawCpuUsage { total_usage: u64 }
+
+@derive(Copy, std.Json)
+priv struct RawCpu {
+    cpu_usage: RawCpuUsage
+    system_cpu_usage: Option<u64>
+    online_cpus: Option<u64>
+}
+
+@derive(Copy, std.Json)
+priv struct RawMemDetail { inactive_file: Option<u64> }
+
+@derive(Copy, std.Json)
+priv struct RawMem {
+    usage: Option<u64>
+    limit: Option<u64>
+    stats: Option<RawMemDetail>
+}
+
+@derive(std.Json)
+priv struct RawStats {
+    cpu_stats: RawCpu
+    memory_stats: RawMem
+}
+
+pub fn read_sample(id: str, body: [u8]) -> Sample fails { std.json.Bad } {
+    let raw = std.json.decode_bytes<RawStats>(body)?
+    let used = raw.memory_stats.usage ?? 0
+    let cache = if raw.memory_stats.stats is .Some(d) { d.inactive_file ?? 0 } else { 0 }
+    Sample {
+        id: id.clone(), cpu_ns: raw.cpu_stats.cpu_usage.total_usage, system_ns: raw.cpu_stats.system_cpu_usage ?? 0
+        cpus: raw.cpu_stats.online_cpus ?? 1, mem: if cache < used { used - cache } else { used }, mem_limit: raw.memory_stats.limit ?? 0
+    }
+}
+
+pub fn cpu_between(old: Sample, new: Sample) -> f32 {
+    if new.cpu_ns <= old.cpu_ns || new.system_ns <= old.system_ns { return 0.0 }
+    let share = (new.cpu_ns - old.cpu_ns).to_f64() / (new.system_ns - old.system_ns).to_f64()
+    (share * new.cpus.to_f64() * 100.0).to_f32()
+}
+
+pub fn read_logs(body: [u8], raw_stream: bool) -> Vec<str> {
+    let text = std.bytes.Bytes.new()
+    if raw_stream {
+        text.push_bytes(body)
+    } else {
+        let i: u64 = 0
+        while i + 8 <= body.len() {
+            let size = (body[i + 4].to_u64() << 24) | (body[i + 5].to_u64() << 16) | (body[i + 6].to_u64() << 8) | body[i + 7].to_u64()
+            let end = std.num.min(i + 8 + size, body.len())
+            text.push_bytes(body[i + 8..end])
+            i = end
+        }
+    }
+    let lines: Vec<str> = []
+    for line in std.text.from_utf8_lossy(strip_ansi(text)).split("\n") { lines.push(line.clone()) }
+    if !lines.is_empty() && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
+    lines
+}
+
+priv fn strip_ansi(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        i += 1
+        if b == 0x1b {
+            if i < raw.len() && raw[i] == '[' {
+                i += 1
+                while i < raw.len() && (raw[i] < 0x40 || raw[i] > 0x7e) { i += 1 }
+                i += 1
+            }
+        } else if b == '\t' {
+            out.push_str("    ")
+        } else if b == '\n' || b >= 0x20 && b != 0x7f {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+pub fn status_text(c: Container, l: Lang) -> str {
+    match c.phase {
+        .Running => {
+            if c.status.contains("(health: starting)") { return l.t("Arrancando", "Starting up") }
+            if c.status.contains("(unhealthy)") { return l.t("Con problemas", "Unhealthy") }
+            l.t("En ejecución", "Running")
+        }
+        .Exited => {
+            let .Some(code) = text_between(c.status, "(", ")") else { return l.t("Detenido", "Stopped") }
+            let .Some(ago) = text_between(c.status, ") ", " ago") else { return l.t("Detenido", "Stopped") }
+            let time = translate_duration(ago, l)
+            if code == "0" { l.t("Detenido hace $time", "Stopped $time ago") } else { l.t("Código $code · hace $time", "Code $code · $time ago") }
+        }
+        .Created => l.t("Sin iniciar", "Not started")
+        .Paused => l.t("En pausa", "Paused")
+        .Restarting => l.t("Reiniciándose", "Restarting")
+        .Removing => l.t("Borrándose", "Being deleted")
+        .Dead => l.t("Dañado", "Dead")
+    }
+}
+
+pub fn Container.needs_attention(c: Container) -> bool {
+    match c.phase {
+        .Running => c.status.contains("(unhealthy)")
+        .Restarting | .Dead => true
+        _ => false
+    }
+}
+
+priv fn text_between(text: str, open: str, close: str) -> Option<str> {
+    let a = (try text.find(open)).ok()?
+    let rest = text[a + open.len()..].clone()
+    let b = (try rest.find(close)).ok()?
+    .Some(rest[0..b].clone())
+}
+
+pub fn translate_duration(text: str, l: Lang) -> str {
+    if text == "Less than a second" { return l.t("menos de 1 s", "under 1 s") }
+    if text == "About a minute" { return "1 min" }
+    if text == "About an hour" { return "1 h" }
+    let words = text.split(" ")
+    if words.len() != 2 { return text.clone() }
+    let unit = if words[1].starts_with("second") { "s" }
+        else if words[1].starts_with("minute") { "min" }
+        else if words[1].starts_with("hour") { "h" }
+        else if words[1].starts_with("day") { l.t("días", "days") }
+        else if words[1].starts_with("week") { l.t("semanas", "weeks") }
+        else if words[1].starts_with("month") { l.t("meses", "months") }
+        else if words[1].starts_with("year") { l.t("años", "years") }
+        else { return text.clone() }
+    "${words[0]} $unit"
+}
+
+pub fn size_text(bytes: u64) -> str {
+    let mb: u64 = 1024 * 1024
+    if bytes < mb * 1024 { return "${(bytes + mb / 2) / mb} MB" }
+    let tenths = (bytes * 10 + mb * 512) / (mb * 1024)
+    "${tenths / 10}.${tenths % 10} GB"
+}
+
+pub fn cpu_text(percent: f32) -> str {
+    let tenths = (percent * 10.0 + 0.5).to_u64()
+    if tenths >= 1000 { return "${tenths / 10} %" }
+    "${tenths / 10}.${tenths % 10} %"
+}

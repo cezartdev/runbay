@@ -1,0 +1,32 @@
+/// Tests for `src/pipe.blood`.
+namespace runbay.pipe
+
+test "a reply is split into status and body" {
+    let r = parse(std.bytes.of_str("HTTP/1.0 404 Not Found\r\nContent-Type: application/json\r\n\r\n{\"message\":\"no\"}")) ?? Reply { status: 0 }
+    assert r.status == 404
+    assert !r.ok()
+    assert !r.raw_stream
+    assert runbay.read_error(r) == .Message("no")
+}
+
+test "a plain text error is shown as it is" {
+    let r = parse(std.bytes.of_str("HTTP/1.0 500 Internal Server Error\r\nContent-Type: text/plain\r\n\r\nports are not available\n")) ?? Reply { status: 0 }
+    assert runbay.read_error(r) == .Message("ports are not available")
+}
+
+test "an error without explanation gives its code" {
+    assert runbay.read_error(Reply { status: 500, body: std.bytes.of_str("<html>") })== .Status(500)
+    assert runbay.read_error(Reply { status: 500 })== .Status(500)
+}
+
+test "what is not HTTP, or arrives incomplete, is rejected" {
+    assert parse(std.bytes.of_str("")) is .None
+    assert parse(std.bytes.of_str("HTTP/1.0 200 OK\r\nServer: x")) is .None
+    assert parse(std.bytes.of_str("hello\r\n\r\n")) is .None
+}
+
+test "DOCKER_HOST chooses the pipe" {
+    assert docker_pipes(.Some("npipe:////./pipe/other")) == ["\\\\.\\pipe\\other"]
+    assert docker_pipes(.Some("tcp://10.0.0.1:2375")).len() == 2
+    assert docker_pipes(.None).len() == 2
+}

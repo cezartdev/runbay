@@ -1,0 +1,324 @@
+/// Colors, text and the small pieces that every view shares.
+///
+/// - Icons come from Windows' own font, drawn on a 16-pixel grid: at any other size they are blurred. `main`
+///   registers it in bold because its strokes are one pixel wide and look jagged; `THIN_ICONS` is the regular
+///   one, to match the buttons of Windows. The box icon is drawn here.
+/// - The UI engine wraps text but does not shorten it, aligns labels to the left and blends in linear light,
+///   where light on dark stands out much more than the opposite.
+/// - `stop` is darker than `bad`, which is lighter in the dark theme so that text can be read.
+namespace runbay.look
+
+pub const ICONS: u8 = ui.FACE_USER
+pub const THIN_ICONS: u8 = ui.FACE_USER + 1
+
+pub const ICON_SIZE: f32 = 16.0
+
+pub const ICON_PLAY: str = "\u{F5B0}"
+pub const ICON_PAUSE: str = "\u{F8AE}"
+pub const ICON_STOP: str = "\u{E978}"
+pub const ICON_RESTART: str = "\u{E72C}"
+pub const ICON_DELETE: str = "\u{E74D}"
+pub const ICON_OPEN: str = "\u{E96E}"
+pub const ICON_FOLDED: str = "\u{E970}"
+pub const ICON_CLOSE: str = "\u{E711}"
+pub const ICON_ALERT: str = "\u{E7BA}"
+pub const ICON_IMAGES: str = "\u{E81E}"
+pub const ICON_VOLUMES: str = "\u{EDA2}"
+pub const ICON_UP: str = "\u{E74A}"
+pub const ICON_DOWN: str = "\u{E74B}"
+pub const ICON_WINDOW: str = "\u{E737}"
+pub const ICON_PANEL: str = "\u{E73F}"
+pub const ICON_LINK: str = "\u{E8A7}"
+pub const ICON_POWER: str = "\u{E7E8}"
+pub const ICON_PIN: str = "\u{E718}"
+pub const ICON_PINNED: str = "\u{E840}"
+pub const ICON_EXPAND: str = "\u{E740}"
+pub const ICON_SETTINGS: str = "\u{E713}"
+pub const ICON_GENERAL: str = "\u{E9E9}"
+pub const ICON_COLORS: str = "\u{E790}"
+pub const ICON_LANGUAGE: str = "\u{F2B7}"
+pub const ICON_ENGINE: str = "\u{E950}"
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Forest, Ocean, Iris, Ember, Cherry, Graphite }
+
+pub fn tones() -> Vec<Tone> { [.Forest, .Ocean, .Iris, .Ember, .Cherry, .Graphite] }
+
+pub fn Tone.key(t: Tone) -> str {
+    match t { .Forest => "forest", .Ocean => "ocean", .Iris => "iris", .Ember => "ember", .Cherry => "cherry", .Graphite => "graphite" }
+}
+
+priv fn Tone.inks(t: Tone, light: bool) -> (u32, u32) {
+    match t {
+        .Forest => if light { (0x0a7a4c, 0x0b7285) } else { (0x3ecf8e, 0x4fbfd6) }
+        .Ocean => if light { (0x0b62c4, 0x0a7a6c) } else { (0x58a9ff, 0x3fcfb6) }
+        .Iris => if light { (0x6a40cf, 0xa8327f) } else { (0xa992fb, 0xef8fce) }
+        .Ember => if light { (0xa84a08, 0x7d6200) } else { (0xff9f62, 0xe8cd5c) }
+        .Cherry => if light { (0xbd1f5e, 0x6a48c4) } else { (0xff7dab, 0xb39dff) }
+        .Graphite => if light { (0x3f3f46, 0x5a6b80) } else { (0xd0d0d8, 0x8fa3bd) }
+    }
+}
+
+pub struct Palette {
+    pub light: bool
+    pub bg: ui.Color
+    pub side: ui.Color
+    pub panel: ui.Color
+    pub raised: ui.Color
+    pub line: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub accent: ui.Color
+    pub second: ui.Color
+    pub accent_wash: ui.Color
+    pub second_wash: ui.Color
+    pub primary: ui.Color
+    pub primary_ink: ui.Color
+    pub good: ui.Color
+    pub warn: ui.Color
+    pub bad: ui.Color
+    pub stop: ui.Color
+    pub neutral: ui.Color
+}
+
+fn opaque(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+priv fn blend(a: u32, b: u32, percent: u32) -> u32 {
+    let out: u32 = 0
+    for shift in [16u32, 8, 0] {
+        let (x, y) = ((a >> shift) & 0xff, (b >> shift) & 0xff)
+        out |= ((x * (100 - percent) + y * percent + 50) / 100) << shift
+    }
+    out
+}
+
+priv fn tinted(hex: u32, light: bool, tone: Tone) -> u32 {
+    if tone is .Forest | .Graphite { return hex }
+    let (ink, _) = tone.inks(light)
+    blend(hex, ink, if light { 5 } else { 4 })
+}
+
+pub fn window_frame_colors(light: bool, tone: Tone) -> (u32, u32) {
+    if light { (tinted(0xededf0, light, tone), 0xd0d0d6) } else { (tinted(0x070708, light, tone), 0x34343a) }
+}
+
+priv fn tinted_color(hex: u32, light: bool, tone: Tone) -> ui.Color { opaque(tinted(hex, light, tone)) }
+
+pub fn palette(light: bool, tone: Tone) -> Palette {
+    let (accent, second) = tone.inks(light)
+    let (vivid, vivid_second) = tone.inks(false)
+    if light {
+        return Palette {
+            light
+            bg: tinted_color(0xf6f6f7, light, tone), side: tinted_color(0xededf0, light, tone), panel: opaque(0xffffff), raised: tinted_color(0xf0f0f2, light, tone), line: tinted_color(0xe4e4e8, light, tone)
+            text: opaque(0x18181b), muted: opaque(0x5b5b64), accent: opaque(accent), second: opaque(second), accent_wash: opaque(vivid), second_wash: opaque(vivid_second)
+            primary: opaque(0x18181b), primary_ink: opaque(0xffffff)
+            good: opaque(0x0a7a4c), warn: opaque(0x9a5b00), bad: opaque(0xc22f30), stop: opaque(0xd92d2e), neutral: opaque(0xb4b4bd)
+        }
+    }
+    Palette {
+        light
+        bg: tinted_color(0x0c0c0e, light, tone), side: tinted_color(0x070708, light, tone), panel: tinted_color(0x161618, light, tone), raised: tinted_color(0x222226, light, tone), line: tinted_color(0x2b2b30, light, tone)
+        text: opaque(0xf4f4f5), muted: opaque(0xa1a1aa), accent: opaque(accent), second: opaque(second), accent_wash: opaque(vivid), second_wash: opaque(vivid_second)
+        primary: opaque(0xf4f4f5), primary_ink: opaque(0x111113)
+        good: opaque(0x3ecf8e), warn: opaque(0xfbb315), bad: opaque(0xff7b7c), stop: opaque(0xf0444a), neutral: opaque(0x5d5d68)
+    }
+}
+
+pub fn Palette.theme(p: Palette) -> ui.tokens.Theme { if p.light { .Light } else { .Dark } }
+
+pub fn style(size: f32, face: u8, color: ui.Color) -> ui.Style {
+    ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }
+}
+
+pub fn ellipsize<Msg>(mut v: ui.View<Msg>, text: str, size: f32, face: u8, width: f32) -> str {
+    let font = ui.Font.sized(size, face)
+    if v.measure_text(text, font) <= width { return text.clone() }
+    let end = text.len()
+    while end > 0 {
+        end -= 1
+        if (text.byte(end) & 0xc0) == 0x80 { continue }
+        let short = "${text[0..end].trim()}…"
+        if v.measure_text(short, font) <= width { return short }
+    }
+    ""
+}
+
+pub fn fitted_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color, width: f32) {
+    let short = ellipsize(mut v, text, size, face, width)
+    v.text(key, short, v.style(style(size, face, color)))
+}
+
+pub fn plain_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
+    v.text(key, text, v.style(style(size, face, color)))
+}
+
+pub fn glyph<Msg>(mut v: ui.View<Msg>, key: str, icon: str, side: f32, color: ui.Color, face: u8 = ICONS) {
+    let st = ui.Style { font: ui.Font.sized(ICON_SIZE, face), color: .Some(color), pad: ui.Insets.all((side - ICON_SIZE) / 2.0) }
+    v.text_box(key, icon, .Fixed(side), .Fixed(side), v.style(st))
+    v.decorative()
+}
+
+pub fn box_icon<Msg>(mut v: ui.View<Msg>, key: str, ink: ui.Color) {
+    v.canvas_static(key, ui.Size { w: 20.0, h: 20.0 }) { mut c =>
+        for (width, part) in [(2.7f32, 0.16f32), (1.9, 1.0)] {
+            let st = ui.canvas.StrokeStyle { width, ink: ink.with_alpha(part), caps: ui.CAP_ROUND }
+            for i in 0..6 {
+                let (a, b, d) = (BOX_CORNERS[i], BOX_CORNERS[(i + 1) % 6], BOX_CORNERS[(i + 2) % 6])
+                c.line(point_toward(a, b, 1.6), point_toward(b, a, 1.6), st)
+                c.quad_bezier(point_toward(b, a, 1.6), canvas_point(b), point_toward(b, d, 1.6), st)
+            }
+            for i in [1u64, 3, 5] { c.line(canvas_point((10.0, 10.0)), canvas_point(BOX_CORNERS[i]), st) }
+        }
+    }
+    v.decorative()
+}
+
+const BOX_CORNERS: [(f32, f32); 6] = [(10.0, 1.8), (17.0, 5.9), (17.0, 14.1), (10.0, 18.2), (3.0, 14.1), (3.0, 5.9)]
+
+priv fn canvas_point(a: (f32, f32)) -> ui.canvas.Pt { ui.canvas.Pt { x: a.0, y: a.1 } }
+
+priv fn point_toward(a: (f32, f32), b: (f32, f32), far: f32) -> ui.canvas.Pt {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let part = far / std.f32.sqrt(dx * dx + dy * dy)
+    ui.canvas.Pt { x: a.0 + dx * part, y: a.1 + dy * part }
+}
+
+pub fn dot<Msg>(mut v: ui.View<Msg>, key: str, side: f32, color: ui.Color) {
+    v.rect(key, ui.Box { w: .Fixed(side), h: .Fixed(side), style: v.style(ui.Style { bg: .Some(color), corners: .Circle }) })
+    v.decorative()
+}
+
+pub fn panel_style(p: Palette) -> ui.Style {
+    ui.Style { bg: .Some(p.panel), radius: 16.0, border_w: 1.0, border: .Some(p.line) }
+}
+
+fn label_pad<Msg>(mut v: ui.View<Msg>, label: str, size: f32, face: u8, w: ui.Sizing, h: f32, side: f32) -> ui.Insets {
+    let top = std.num.max((h - size * 1.33) / 2.0, 0.0)
+    if w is .Fixed(pt) {
+        let left = std.num.max((pt - v.measure_text(label, ui.Font.sized(size, face))) / 2.0, 0.0)
+        return ui.Insets { left, top, bottom: top }
+    }
+    ui.Insets { left: side, top, right: side, bottom: top }
+}
+
+@derive(Copy)
+pub enum ButtonKind { Primary, Plain, Ghost, Danger }
+
+pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, look: ButtonKind, p: Palette, move msg: Msg) {
+    button_sized(mut v, key, label, look, p, .Hug, 34.0, move msg)
+}
+
+pub fn button_sized<Msg>(mut v: ui.View<Msg>, key: str, label: str, look: ButtonKind, p: Palette, w: ui.Sizing, h: f32, move msg: Msg) {
+    let (bg, ink, line) = match look {
+        .Primary => (p.primary, p.primary_ink, p.primary)
+        .Plain => (p.raised, p.text, p.line)
+        .Ghost => (p.panel.with_alpha(0.0), p.muted, p.panel.with_alpha(0.0))
+        .Danger => (p.panel.with_alpha(0.0), p.bad, p.line)
+    }
+    let over = match look { .Ghost => p.raised, .Danger => p.raised, _ => ui.Color.over_srgb(bg, ink, 0.10) }
+    let st = ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ink), bg: .Some(bg)
+        hover_bg: .Some(over), pressed_bg: .Some(over), border_w: 1.0, border: .Some(line)
+        corners: .Capsule, pad: label_pad(mut v, label, 13.0, ui.FACE_SEMIBOLD, w, h, 15.0)
+    }
+    v.button_box(key, label, w, .Fixed(h), v.style(st), move msg)
+}
+
+priv fn hover_fills(ink: ui.Color, p: Palette) -> (ui.Color, ui.Color) {
+    let part: f32 = if p.light { 0.12 } else { 0.035 }
+    (ink.with_alpha(part), ink.with_alpha(part * 1.7))
+}
+
+pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, icon: str, side: f32, ink: ui.Color, p: Palette, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        let (over, down) = hover_fills(p.text, p)
+        let st = ui.Style {
+            font: ui.Font.sized(0.0, 0), bg: .Some(p.panel.with_alpha(0.0)), hover_bg: .Some(over), pressed_bg: .Some(down)
+            corners: .Circle, pad: ui.Insets.zero(), focus_for: v.scope_id().child("action")
+        }
+        v.button_box("action", label, .Fill, .Fill, v.style(st), move msg)
+        glyph(mut v, "icon", icon, side, ink)
+    }
+}
+
+pub fn chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: ui.Sizing, p: Palette, move msg: Msg) {
+    let face = if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
+    let bg = if on { ui.Color.over_srgb(p.panel, p.accent, 0.32) } else { p.panel.with_alpha(0.0) }
+    let st = ui.Style {
+        font: ui.Font.sized(12.0, face)
+        color: .Some(if on { p.text } else { p.muted })
+        bg: .Some(bg), hover_bg: .Some(if on { bg } else { p.raised })
+        border_w: 1.0, border: .Some(if on { bg } else { p.line })
+        corners: .Capsule, pad: label_pad(mut v, label, 12.0, face, w, 28.0, 12.0)
+    }
+    v.button_box(key, label, w, .Fixed(28.0), v.style(st), move msg)
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
+}
+
+pub fn hairline<Msg>(mut v: ui.View<Msg>, key: str, p: Palette) {
+    v.rect(key, ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) })
+    v.decorative()
+}
+
+pub fn field_style(id: ui.Id, value: str, p: Palette) -> ui.Style {
+    ui.Style {
+        pad: ui.Insets.xy(12.0, 8.0), radius: 10.0, focus_for: id, font: ui.Font.sized(13.5, ui.FACE_REGULAR)
+        bg: .Some(if p.light { p.panel } else { p.bg }), color: .Some(if value.is_empty() { p.muted } else { p.text })
+        border_w: 1.0, border: .Some(p.neutral.with_alpha(0.6))
+    }
+}
+
+pub fn right_aligned_cell<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, color: ui.Color, width: f32) {
+    let st = ui.Style { font: ui.Font.aligned(size, ui.FACE_REGULAR, .Right), color: .Some(color) }
+    v.text_box(key, text, .Fixed(width), .Fixed(18.0), v.style(st))
+}
+
+pub fn fitted_cell<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color, width: f32) {
+    let short = ellipsize(mut v, text, size, face, width)
+    v.text_box(key, short, .Fixed(width), .Fixed(18.0), v.style(style(size, face, color)))
+}
+
+pub fn proportion_bar<Msg>(mut v: ui.View<Msg>, key: str, part: f32, w: f32, h: f32, ink: ui.Color, p: Palette) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(p.line), corners: .Capsule, clip_children: true }) }) { mut v =>
+        let full = std.num.max(std.num.min(part, 1.0), 0.0) * w
+        if full > 0.3 { v.rect("fill", ui.Box { w: .Fixed(std.num.max(full, h)), h: .Fixed(h), style: v.style(ui.Style { bg: .Some(ink), corners: .Capsule }) }) }
+    }
+    v.decorative()
+}
+
+@derive(Copy, Eq, Show)
+pub enum CheckState { Off, Some, On, Locked }
+
+pub const CHECKBOX_W: f32 = 32.0
+const CHECKBOX_SIDE: f32 = 18.0
+
+pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: CheckState, p: Palette, move msg: Msg) {
+    let on = state is .On | .Some
+    let clear = p.panel.with_alpha(0.0)
+    v.stack(key, ui.Box { w: .Fixed(CHECKBOX_W), h: .Fixed(CHECKBOX_W) }) { mut v =>
+        if !(state is .Locked) {
+            let (over, down) = hover_fills(if on { p.accent } else { p.text }, p)
+            let st = ui.Style {
+                font: ui.Font.sized(0.0, 0), bg: .Some(clear), hover_bg: .Some(over), pressed_bg: .Some(down)
+                corners: .Circle, pad: ui.Insets.zero(), focus_for: v.scope_id().child("action")
+            }
+            v.button_box("action", label, .Fill, .Fill, v.style(st), move msg)
+            v.describe(if state is .On { ui.CHECKED } else { 0 }, "")
+        }
+        let edge = if on { p.accent } else if state is .Locked { p.line } else { p.neutral }
+        v.col("place", ui.Box { pad: ui.Insets.all((CHECKBOX_W - CHECKBOX_SIDE) / 2.0) }) { mut v =>
+            v.rect("box", ui.Box { w: .Fixed(CHECKBOX_SIDE), h: .Fixed(CHECKBOX_SIDE), style: v.style(ui.Style { bg: .Some(if on { p.accent } else { clear }), border_w: 1.0, border: .Some(edge), radius: 5.0 }) })
+            v.decorative()
+        }
+        if on {
+            v.canvas_static("mark", ui.Size { w: CHECKBOX_W, h: CHECKBOX_W }) { mut c =>
+                let st = ui.canvas.StrokeStyle { width: 2.0, ink: if p.light { p.panel } else { p.bg }, caps: ui.CAP_ROUND }
+                if state is .Some { c.line(ui.canvas.Pt.new(12.0, 16.0), ui.canvas.Pt.new(20.0, 16.0), st); return }
+                c.line(ui.canvas.Pt.new(11.8, 16.4), ui.canvas.Pt.new(14.7, 19.3), st)
+                c.line(ui.canvas.Pt.new(14.7, 19.3), ui.canvas.Pt.new(20.2, 13.0), st)
+            }
+            v.decorative()
+        }
+    }
+}

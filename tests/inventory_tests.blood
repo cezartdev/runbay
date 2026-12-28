@@ -1,0 +1,69 @@
+/// Tests for `src/inventory.blood`.
+namespace runbay
+
+const DAY: i64 = 86400
+
+const IMAGES: str = r#"{"LayersSize":23033100471,"Images":[
+ {"Containers":3,"Created":1000,"Id":"sha256:f1ea2a1a4fb7b68d4836","Labels":{},"RepoTags":["postgres:18.6-bookworm","localhost:5000/pg:x"],"SharedSize":0,"Size":629719764},
+ {"Containers":0,"Created":1000,"Id":"sha256:0ef6716c52430096900b","RepoTags":["cloudflare/proxy@sha256:0ef6716c"],"Size":24158280},
+ {"Containers":0,"Created":1000,"Id":"sha256:aaaabbbbccccdddd","RepoTags":[],"Size":10},
+ {"Containers":0,"Created":1000,"Id":"sha256:eeee","RepoTags":null,"Size":10}
+],"ImageUsage":{}}"#
+
+test "each tag is a row, and unnamed images are deleted by id" {
+    let (all, images_size) = read_images(std.bytes.of_str(IMAGES), 1000 + 19 * DAY)?
+    assert images_size == 23033100471
+    assert all.len() == 5
+    assert (all[0].repo == "postgres", all[0].tag == "18.6-bookworm", all[0].id == "f1ea2a1a4fb7", all[0].age == 19 * DAY) == (true, true, true, true)
+    assert (all[1].repo == "localhost:5000/pg", all[1].tag == "x", all[1].handle == "localhost:5000/pg:x") == (true, true, true)
+    assert (all[2].repo == "cloudflare/proxy", all[2].tag.is_empty()) == (true, true)
+    assert all[3].handle == "sha256:aaaabbbbccccdddd"
+    assert all[4].id == "eeee"
+}
+
+test "a registry with a port and no tag is not split" {
+    assert split_tag("localhost:5000/api") == ("localhost:5000/api", "")
+}
+
+test "volumes are sorted by name, and without a measure no size is invented" {
+    let body = r#"{"Volumes":[
+     {"Name":"b","CreatedAt":"1970-01-02T00:00:00Z","UsageData":{"RefCount":1,"Size":101718333}},
+     {"Name":"a","CreatedAt":"1970-01-02T00:00:00Z","UsageData":{"RefCount":-1,"Size":-1}},
+     {"Name":"c"}]}"#
+    let all = read_volumes(std.bytes.of_str(body), 3 * DAY)?
+    assert [v.name.clone() for v in all] == ["a", "b", "c"]
+    assert all[0].size is .None
+    assert all[1].size == .Some(101718333)
+    assert all[1].age == .Some(2 * DAY)
+    assert all[2].age is .None
+    assert read_volumes(std.bytes.of_str(r#"{"Volumes":null}"#), 0)?.is_empty()
+}
+
+test "ages agree in number" {
+    assert time_since(-5, .Es) == "Ahora mismo"
+    assert time_since(3 * 3600, .Es) == "Hace 3 h"
+    assert time_since(DAY, .Es) == "Hace 1 día"
+    assert time_since(31 * DAY, .Es) == "Hace 1 mes"
+    assert time_since(364 * DAY, .En) == "12 months ago"
+    assert time_since(800 * DAY, .En) == "2 years ago"
+}
+
+test "disk sizes use Docker's units" {
+    assert disk_text(126976) == "127 kB"
+    assert disk_text(67713001) == "67.7 MB"
+    assert disk_text(629719764) == "630 MB"
+    assert disk_text(1416063427) == "1.42 GB"
+    assert disk_text(23033100471) == "23.03 GB"
+    assert disk_text(999_600) == "1.0 MB"
+}
+
+test "a volume name that Docker would reject is not accepted" {
+    assert is_volume_name("data_1.2-b")
+    for bad in ["", "a", "-ab", "a b", "ñandú", "a\"b"] { assert !is_volume_name(bad) }
+}
+
+test "whatever Docker says about its machine is read" {
+    let e = read_info(std.bytes.of_str(r#"{"ServerVersion":"29.1.3","KernelVersion":"6.6.87.2","NCPU":12,"MemTotal":16671506432,"Driver":"overlayfs"}"#))?
+    assert e == Engine { version: "29.1.3", kernel: "6.6.87.2", cpus: 12, mem: 16671506432 }
+    assert read_info(std.bytes.of_str(r#"{"ServerVersion":"1"}"#))?.cpus == 0
+}

@@ -1,0 +1,142 @@
+/// What is chosen in the settings, how it is saved and which language the app speaks.
+///
+/// Every saved field is optional: a file from another version, or edited by hand, must not lose the rest.
+/// What is not understood keeps its default.
+namespace runbay
+
+@derive(Copy, Eq, Show)
+pub enum Lang { Es, En }
+
+pub fn Lang.t(l: Lang, es: str, en: str) -> str { if l is .Es { es.clone() } else { en.clone() } }
+
+@derive(Copy, Eq, Show)
+pub enum Scheme { System, Light, Dark }
+
+@derive(Copy, Eq, Show)
+pub enum Speech { System, Es, En }
+
+@derive(Copy, Eq, Show)
+pub enum Source { Runbay, Desktop }
+
+@derive(Eq, Show)
+pub struct Prefs {
+    pub scheme: Scheme = .System
+    pub tone: look.Tone = .Forest
+    pub speech: Speech = .System
+    pub open_panel: bool = false
+    pub start_docker: bool = false
+    pub hide_desktop_ui: bool = true
+    pub engine: Source = .Desktop
+    pub stop_when_idle: bool = true
+    pub background: bool = true
+    pub side_open: bool = true
+    pub charts: bool = false
+    pub pinned: bool = true
+    pub panel_at: Option<sys.ScreenPoint> = .None
+    pub grids: Vec<TableLayout> = [TableLayout {}, TableLayout { sort_by: .Age, down: true }, TableLayout {}]
+}
+
+@derive(std.Json)
+priv struct RawWide { column: str, width: f64 }
+
+@derive(std.Json)
+priv struct RawGrid {
+    page: str
+    sort: Option<str>
+    down: Option<bool>
+    widths: Option<Vec<RawWide>>
+}
+
+@derive(std.Json)
+priv struct RawPrefs {
+    scheme: Option<str>
+    tone: Option<str>
+    language: Option<str>
+    open_panel: Option<bool>
+    start_docker: Option<bool>
+    without_desktop: Option<bool>
+    engine: Option<str>
+    rest: Option<bool>
+    background: Option<bool>
+    side_open: Option<bool>
+    charts: Option<bool>
+    pinned: Option<bool>
+    panel_x: Option<i32>
+    panel_y: Option<i32>
+    tables: Option<Vec<RawGrid>>
+}
+
+pub fn Prefs.to_json(p: Prefs) -> str {
+    let scheme = match p.scheme { .System => "system", .Light => "light", .Dark => "dark" }
+    let language = match p.speech { .System => "system", .Es => "es", .En => "en" }
+    let tables: Vec<RawGrid> = []
+    for page in [Page.Containers, .Images, .Volumes] {
+        let g = p.grids[page_index(page)].clone()
+        tables.push(RawGrid { page: page.key(), sort: .Some(g.sort_by.key()), down: .Some(g.down), widths: .Some([RawWide { column: x.col.key(), width: x.w.to_f64() } for x in g.widths]) })
+    }
+    std.json.encode(RawPrefs {
+        scheme: .Some(scheme.clone()), tone: .Some(p.tone.key()), language: .Some(language.clone())
+        open_panel: .Some(p.open_panel), start_docker: .Some(p.start_docker), without_desktop: .Some(p.hide_desktop_ui), engine: .Some(if p.engine is .Runbay { "runbay" } else { "desktop" }), rest: .Some(p.stop_when_idle), background: .Some(p.background)
+        side_open: .Some(p.side_open), charts: .Some(p.charts), pinned: .Some(p.pinned)
+        panel_x: if p.panel_at is .Some(at) { .Some(at.x) } else { .None }, panel_y: if p.panel_at is .Some(at) { .Some(at.y) } else { .None }
+        tables: .Some(tables)
+    })
+}
+
+pub fn read_prefs(text: str) -> Prefs {
+    let base = Prefs {}
+    let grids = base.grids.clone()
+    let raw = try { std.json.decode<RawPrefs>(text)? } catch { std.json.Bad { .. } => return base }
+    let scheme = raw.scheme.clone() ?? ""
+    let language = raw.language.clone() ?? ""
+    let wanted = raw.tone.clone() ?? ""
+    let tone = base.tone
+    for t in look.tones() { if t.key() == wanted { tone = t } }
+    for t in raw.tables.clone() ?? [] {
+        for page in [Page.Containers, .Images, .Volumes] {
+            if page.key() != t.page { continue }
+            let i = page_index(page)
+            for col in page.columns() {
+                if col.key() == (t.sort.clone() ?? "") { grids[i].sort_by = col; grids[i].down = t.down ?? false }
+                for x in t.widths.clone() ?? [] { if x.column == col.key() { grids[i].set_width(col, x.width.to_f32()) } }
+            }
+        }
+    }
+    Prefs {
+        scheme: if scheme == "light" { .Light } else if scheme == "dark" { .Dark } else { .System }
+        speech: if language == "es" { .Es } else if language == "en" { .En } else { .System }
+        tone
+        open_panel: raw.open_panel ?? base.open_panel, start_docker: raw.start_docker ?? base.start_docker, hide_desktop_ui: raw.without_desktop ?? base.hide_desktop_ui, engine: if (raw.engine.clone() ?? "") == "runbay" { .Runbay } else { .Desktop }, stop_when_idle: raw.rest ?? base.stop_when_idle, background: raw.background ?? base.background
+        side_open: raw.side_open ?? base.side_open, charts: raw.charts ?? base.charts, pinned: raw.pinned ?? base.pinned
+        panel_at: if raw.panel_x is .Some(x) && raw.panel_y is .Some(y) { .Some(sys.ScreenPoint { x, y }) } else { .None }
+        grids
+    }
+}
+
+pub fn data_dir() -> str needs { std.sys.Env, std.sys.Fs } {
+    let dir = "${std.sys.Env.var("LOCALAPPDATA") ?? "."}\\${sys.TITLE}"
+    try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => {} }
+    dir
+}
+
+priv fn prefs_dir() -> str needs { std.sys.Env } {
+    let base = std.sys.Env.var("APPDATA") ?? ""
+    if base.is_empty() { "" } else { "$base\\${sys.TITLE}" }
+}
+
+pub fn load_prefs() -> Prefs needs { std.sys.Env, std.sys.Fs } {
+    let dir = prefs_dir()
+    if dir.is_empty() { return Prefs {} }
+    let text = try { std.sys.Fs.read_text("$dir\\settings.json")? } catch { std.sys.IoError { .. } => return Prefs {}, std.Malformed { .. } => return Prefs {} }
+    read_prefs(text)
+}
+
+pub fn save_prefs(p: Prefs) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let dir = prefs_dir()
+    if dir.is_empty() { return false }
+    try {
+        std.sys.Fs.make_dir_all(dir)?
+        std.sys.Fs.write("$dir\\settings.json", std.bytes.of_str(p.to_json()))?
+    } catch { std.sys.IoError { .. } => return false }
+    true
+}

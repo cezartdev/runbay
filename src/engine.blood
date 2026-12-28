@@ -1,0 +1,480 @@
+/// Runbay's engine: dockerd in a WSL 2 distro of its own, without Docker Desktop.
+///
+/// This process (`Runbay.exe --engine`) has no window and goes on when the app is closed. It serves a named
+/// pipe like Docker Desktop's and joins each connection to dockerd over a Hyper-V socket, which does not go
+/// through the network. It reads the head of each request to translate Windows paths (`requests.blood`); the
+/// rest are bytes that come and go.
+///
+/// With nothing running and nobody watching it stops Linux to give all its memory back. The next request
+/// starts it again, in a few seconds. Clients that only listen do not count as use and do not wake it.
+///
+/// - One thread serves every connection with an I/O completion port. Each direction of a connection reads,
+///   writes what it read and starts over, so it never has more than one operation pending.
+/// - Windows writes to the buffers whenever it wants, so they live outside Blood's memory: an `OVERLAPPED`
+///   followed by the data. They are released once nothing is pending.
+/// - The pipe works in message mode because, as with Docker Desktop, an empty message from the client means
+///   that it will not write any more but still expects the answer.
+/// - vsock ports match those in `engine/relay.c`. A Linux vsock port is a Hyper-V service whose GUID starts
+///   with its number.
+/// - `host.docker.internal`: containers call through `HostGateway`; the port is tried on IPv4 and then on
+///   IPv6, because some development servers only listen there.
+namespace runbay.engine
+
+pub const DISTRO: str = "runbay"
+pub const PIPE: str = "\\\\.\\pipe\\runbay_engine"
+pub const COMMON_PIPE: str = "\\\\.\\pipe\\docker_engine"
+const DOCKERD_VSOCK_PORT: u32 = 2375
+const HOST_CALLS_VSOCK_PORT: u32 = 2376
+
+const BUFFER_SIZE: u64 = 65536
+const MAX_BUFFERED_REQUEST: u64 = 64 * 1024 * 1024
+const LISTENING_PIPES: u64 = 4
+const IDLE_STOP_MS: u64 = 180000
+const IDLE_RETRY_MS: u64 = 120000
+const WAKE_TIMEOUT_MS: u64 = 60000
+const HOST_CALL_KEY: u64 = 0xFFFFFFFF
+
+const BAD_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+const ERROR_IO_PENDING: u32 = 997
+const ERROR_PIPE_CONNECTED: u32 = 535
+const PIPE_DUPLEX_OVERLAPPED: u32 = 0x40000003
+const PIPE_FIRST_INSTANCE: u32 = 0x00080000
+const PIPE_MESSAGES_LOCAL_ONLY: u32 = 0x4 | 0x8
+const PIPE_OWNER_ONLY_SDDL: str = "D:P(A;;GA;;;SY)(A;;GA;;;OW)"
+const AF_HYPERV: i32 = 34
+const AF_INET: i32 = 2
+const AF_INET6: i32 = 23
+const SD_SEND: i32 = 1
+const SOL_SOCKET: i32 = 0xFFFF
+const SO_RCVTIMEO: i32 = 0x1006
+
+@target(os: "windows")
+pub shareable extern service Io {
+    fn create_pipe(@ptr name: [u16], open: u32, mode: u32, most: u32, out: u32, into: u32, wait: u32, @ptr security: [u64]) -> u64 = "CreateNamedPipeW";
+    fn answer(pipe: u64, overlapped: u64) -> i32 = "ConnectNamedPipe";
+    fn descriptor(@ptr text: [u16], revision: u32, mut out: u64, size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    fn port(file: u64, port: u64, key: u64, threads: u32) -> u64 = "CreateIoCompletionPort";
+    fn next(port: u64, mut bytes: u32, mut key: u64, mut overlapped: u64, ms: u32) -> i32 = "GetQueuedCompletionStatus";
+    fn post(port: u64, bytes: u32, key: u64, overlapped: u64) -> i32 = "PostQueuedCompletionStatus";
+    fn read(file: u64, into: u64, len: u32, got: u64, overlapped: u64) -> i32 = "ReadFile";
+    fn write(file: u64, from: u64, len: u32, sent: u64, overlapped: u64) -> i32 = "WriteFile";
+    fn cancel(file: u64, overlapped: u64) -> i32 = "CancelIoEx";
+    fn last_error() -> u32 = "GetLastError";
+    fn ticks() -> u64 = "GetTickCount64";
+    fn heap() -> u64 = "GetProcessHeap";
+    fn alloc(heap: u64, flags: u32, size: u64) -> u64 = "HeapAlloc";
+    fn free(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree";
+    fn copy_out(@ptr mut to: [u8], from: u64, len: u64) = "RtlMoveMemory";
+    fn copy_in(to: u64, @ptr from: [u8], len: u64) = "RtlMoveMemory";
+    fn start_sockets(version: u16, @ptr mut data: [u8]) -> i32 = "WSAStartup";
+    fn socket(family: i32, kind: i32, protocol: i32, info: u64, group: u32, flags: u32) -> u64 = "WSASocketW";
+    fn connect(s: u64, @ptr to: [u32], len: i32) -> i32 = "connect";
+    fn bind(s: u64, @ptr to: [u32], len: i32) -> i32 = "bind";
+    fn listen(s: u64, most: i32) -> i32 = "listen";
+    fn accept(s: u64, from: u64, len: u64) -> u64 = "accept";
+    fn option(s: u64, level: i32, name: i32, mut value: u32, len: i32) -> i32 = "setsockopt";
+    fn send(s: u64, @ptr from: [u8], len: i32, flags: i32) -> i32 = "send";
+    fn receive(s: u64, @ptr mut into: [u8], len: i32, flags: i32) -> i32 = "recv";
+    fn shutdown(s: u64, how: i32) -> i32 = "shutdown";
+    fn close_socket(s: u64) -> i32 = "closesocket";
+}
+
+@derive(Copy)
+priv struct Direction {
+    buffer: u64 = 0
+    writing: bool = false
+    received: u64 = 0
+    sent: u64 = 0
+    done: bool = false
+}
+
+const OVERLAPPED_SIZE: u64 = 32
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Free
+    Listening
+    ReadingRequest
+    AwaitingEngine
+    Relaying
+    Replying
+    Closing
+}
+
+priv struct Connection {
+    stage: Stage = .Free
+    client: u64 = 0
+    server: u64 = 0
+    client_is_pipe: bool = true
+    pipe_index: u64 = 0
+    quiet: bool = false
+    to_server: Direction = Direction {}
+    to_client: Direction = Direction {}
+    pending: u64 = 0
+    request: std.bytes.Bytes
+}
+
+@derive(Copy)
+pub struct HostCall { from: u64, to: u64 }
+
+pub struct HostGateway {
+    pub listener: std.sync.Atomic<u64>
+    pub port: std.sync.Atomic<u64>
+}
+
+pub struct Host {
+    connections: Vec<Connection>
+    names: Vec<str>
+    port: u64
+    security: Vec<u64>
+    wsl_process: u64 = 0
+    vm_id: Vec<u32>
+    last_used_at: u64 = 0
+    idle_check_at: u64 = 0
+    data_dir: str
+    stopping: bool = false
+}
+
+pub fn serve(dir: str, names: Vec<str>, gateway: HostGateway, host_calls: std.sync.Channel<HostCall>, may_rest: () -> bool) -> bool needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    let data = Vec.filled<u8>(512, 0)
+    if Io.start_sockets(0x202, mut data) != 0 { return false }
+    let sd: u64 = 0
+    if Io.descriptor(runbay.sys.utf16z(PIPE_OWNER_ONLY_SDDL), 1, mut sd, 0) == 0 { return false }
+    let port = Io.port(BAD_HANDLE, 0, 0, 1)
+    let host = Host { connections: [], names: names.clone(), port, security: [24, sd, 0], vm_id: [], data_dir: dir.clone(), last_used_at: Io.ticks() }
+    for k in 0..names.len() {
+        if !listen_for_client(mut host, k, true) { if k == 0 { return false }; continue }
+        for _ in 1..LISTENING_PIPES { let _ = listen_for_client(mut host, k, false) }
+    }
+    gateway.port.store(port, .Release)
+    let _ = wake_engine(mut host, gateway)
+    let checked = Io.ticks()
+    while !host.stopping {
+        let bytes: u32 = 0
+        let key: u64 = 0
+        let overlapped: u64 = 0
+        let ok = Io.next(port, mut bytes, mut key, mut overlapped, 1000) != 0
+        if overlapped != 0 { operation_finished(mut host, gateway, key, overlapped, ok, bytes.to_u64()) } else if ok && key == HOST_CALL_KEY {
+            while host_calls.try_recv() is .Ok(k) { bridge_host_call(mut host, k) }
+        }
+        let now = Io.ticks()
+        if now - checked < 1000 { continue }
+        checked = now
+        if host.wsl_process != 0 && runbay.proc.Proc.wait(host.wsl_process, 0) == 0 { drop_connections(mut host, gateway) }
+        if is_in_use(host) { host.last_used_at = now }
+        if host.wsl_process != 0 && now >= host.idle_check_at && now - host.last_used_at > IDLE_STOP_MS && may_rest() { stop_if_idle(mut host, gateway, now) }
+    }
+    stop_engine(mut host, gateway)
+    true
+}
+
+priv fn is_in_use(host: Host) -> bool { host.connections.any { l => l.client_is_pipe && !l.quiet && (l.stage is .Relaying | .ReadingRequest | .Replying) } }
+
+priv fn distro_command(what: str) -> str { "wsl.exe -d $DISTRO --exec $what" }
+
+priv fn wake_engine(mut host: Host, gateway: HostGateway) -> bool needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    if host.wsl_process != 0 { return true }
+    host.wsl_process = runbay.proc.spawn(distro_command("/sbin/runbay-init"), "", "")
+    if host.wsl_process == 0 { return false }
+    let started = Io.ticks()
+    let note = "${host.data_dir}\\vm.txt"
+    if !(runbay.proc.run(distro_command("/bin/wslinfo --vm-id"), "", note, WAKE_TIMEOUT_MS.to_u32()) is .Some(0)) { stop_engine(mut host, gateway); return false }
+    host.vm_id = read_guid(runbay.proc.read_output(note))
+    while !dockerd_answers(host) {
+        if host.vm_id.is_empty() || Io.ticks() - started > WAKE_TIMEOUT_MS || runbay.proc.Proc.wait(host.wsl_process, 0) == 0 { stop_engine(mut host, gateway); return false }
+        runbay.sys.Win32.pause(50)
+    }
+    listen_to_containers(host, gateway)
+    host.last_used_at = Io.ticks()
+    host.idle_check_at = 0
+    for i in 0..host.connections.len() { if host.connections[i].stage is .AwaitingEngine { forward_request(mut host, i) } }
+    true
+}
+
+priv fn dockerd_answers(host: Host) -> bool needs { Io } {
+    let s = connect_to_dockerd(host)
+    if s == 0 { return false }
+    let limit: u32 = 2000
+    let _ = Io.option(s, SOL_SOCKET, SO_RCVTIMEO, mut limit, 4)
+    let ask = std.bytes.of_str("GET /_ping HTTP/1.0\r\n\r\n")
+    let got = Vec.filled<u8>(64, 0)
+    let n = if Io.send(s, ask, ask.len().to_i32(), 0) > 0 { Io.receive(s, mut got, 64, 0) } else { 0 }
+    let _ = Io.close_socket(s)
+    n >= 12 && std.text.from_utf8_lossy(got.view_of()[9..12]) == "200"
+}
+
+priv fn stop_engine(mut host: Host, gateway: HostGateway) needs { Io, runbay.proc.Proc, runbay.sys.Win32 } {
+    if host.wsl_process == 0 { return }
+    let _ = runbay.proc.run(distro_command("/sbin/runbay-stop"), "", "", 40000)
+    let _ = runbay.proc.run("wsl.exe --terminate $DISTRO", "", "", 20000)
+    let _ = runbay.proc.wait(host.wsl_process, 5000)
+    drop_connections(mut host, gateway)
+}
+
+priv fn drop_connections(mut host: Host, gateway: HostGateway) needs { Io, runbay.sys.Win32 } {
+    let _ = runbay.sys.Win32.close_handle(host.wsl_process)
+    host.wsl_process = 0
+    host.vm_id = []
+    let listener = gateway.listener.load(.Acquire)
+    gateway.listener.store(0, .Release)
+    if listener != 0 { let _ = Io.close_socket(listener) }
+    for i in 0..host.connections.len() { if host.connections[i].stage is .Relaying { hang_up(mut host, i) } }
+}
+
+priv fn stop_if_idle(mut host: Host, gateway: HostGateway, now: u64) needs { Io, runbay.proc.Proc, runbay.sys.Win32 } {
+    if runbay.proc.run(distro_command("/sbin/runbay-idle"), "", "", 20000) is .Some(0) { stop_engine(mut host, gateway) } else { host.idle_check_at = now + IDLE_RETRY_MS }
+}
+
+priv fn new_direction() -> Direction needs { Io } { Direction { buffer: Io.alloc(Io.heap(), 0, OVERLAPPED_SIZE + BUFFER_SIZE) } }
+
+priv fn add_connection(mut host: Host, move l: Connection) -> u64 {
+    let i = host.connections.find_index { x => x.stage is .Free } ?? host.connections.len()
+    if i == host.connections.len() { host.connections.push(move l) } else { host.connections[i] = move l }
+    i
+}
+
+priv fn listen_for_client(mut host: Host, pipe_index: u64, first: bool) -> bool needs { Io, runbay.sys.Win32 } {
+    let pipe = Io.create_pipe(runbay.sys.utf16z(host.names[pipe_index]), PIPE_DUPLEX_OVERLAPPED | (if first { PIPE_FIRST_INSTANCE } else { 0 }), PIPE_MESSAGES_LOCAL_ONLY, 255, BUFFER_SIZE.to_u32(), BUFFER_SIZE.to_u32(), 0, host.security)
+    if pipe == BAD_HANDLE { return false }
+    let i = add_connection(mut host, Connection { stage: .Listening, client: pipe, pipe_index, to_server: new_direction(), to_client: new_direction(), request: std.bytes.Bytes.new() })
+    let _ = Io.port(pipe, host.port, i, 0)
+    let overlapped = host.connections[i].to_server.buffer
+    clear_overlapped(overlapped)
+    host.connections[i].pending = 1
+    if Io.answer(pipe, overlapped) != 0 { return true }
+    match Io.last_error() {
+        ERROR_IO_PENDING => true
+        ERROR_PIPE_CONNECTED => Io.post(host.port, 0, i, overlapped) != 0
+        _ => { host.connections[i].pending = 0; hang_up(mut host, i); false }
+    }
+}
+
+priv fn clear_overlapped(overlapped: u64) needs { Io } { Io.copy_in(overlapped, Vec.filled<u8>(OVERLAPPED_SIZE, 0), OVERLAPPED_SIZE) }
+
+priv fn start_read(mut host: Host, i: u64, toward_server: bool) -> bool needs { Io } {
+    let direction = if toward_server { host.connections[i].to_server } else { host.connections[i].to_client }
+    let file = if toward_server { host.connections[i].client } else { host.connections[i].server }
+    direction.writing = false
+    if toward_server { host.connections[i].to_server = direction } else { host.connections[i].to_client = direction }
+    clear_overlapped(direction.buffer)
+    if Io.read(file, direction.buffer + OVERLAPPED_SIZE, BUFFER_SIZE.to_u32(), 0, direction.buffer) == 0 && Io.last_error() != ERROR_IO_PENDING { return false }
+    host.connections[i].pending += 1
+    true
+}
+
+priv fn start_write(mut host: Host, i: u64, toward_server: bool) -> bool needs { Io } {
+    let direction = if toward_server { host.connections[i].to_server } else { host.connections[i].to_client }
+    let file = if toward_server { host.connections[i].server } else { host.connections[i].client }
+    direction.writing = true
+    if toward_server { host.connections[i].to_server = direction } else { host.connections[i].to_client = direction }
+    clear_overlapped(direction.buffer)
+    if Io.write(file, direction.buffer + OVERLAPPED_SIZE + direction.sent, (direction.received - direction.sent).to_u32(), 0, direction.buffer) == 0 && Io.last_error() != ERROR_IO_PENDING { return false }
+    host.connections[i].pending += 1
+    true
+}
+
+priv fn operation_finished(mut host: Host, gateway: HostGateway, i: u64, overlapped: u64, ok: bool, bytes: u64) needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    if i >= host.connections.len() { return }
+    host.connections[i].pending -= 1
+    let toward_server = host.connections[i].to_server.buffer == overlapped
+    match host.connections[i].stage {
+        .Listening => {
+            let _ = listen_for_client(mut host, host.connections[i].pipe_index, false)
+            if !ok { hang_up(mut host, i); return }
+            host.connections[i].stage = .ReadingRequest
+            if !start_read(mut host, i, true) { hang_up(mut host, i) }
+        }
+        .ReadingRequest => {
+            if !ok || bytes == 0 { hang_up(mut host, i); return }
+            let part = Vec.filled<u8>(bytes, 0)
+            Io.copy_out(mut part, host.connections[i].to_server.buffer + OVERLAPPED_SIZE, bytes)
+            host.connections[i].request.push_bytes(part)
+            request_received(mut host, gateway, i)
+        }
+        .Relaying => transfer_finished(mut host, i, toward_server, ok, bytes)
+        .Replying => hang_up(mut host, i)
+        .Closing => if host.connections[i].pending == 0 { release_buffers(mut host, i) }
+        .Free | .AwaitingEngine => {}
+    }
+}
+
+priv fn request_received(mut host: Host, gateway: HostGateway, i: u64) needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    let got = host.connections[i].request.view_of()
+    let more = got.len() < MAX_BUFFERED_REQUEST
+    let out = std.bytes.Bytes.new()
+    let end = runbay.requests.head_end(got)
+    if end is .None {
+        if !more || !start_read(mut host, i, true) { hang_up(mut host, i) }
+        return
+    }
+    let from = end ?? 0
+    let text = std.text.from_utf8_lossy(got[0..from])
+    let head = runbay.requests.read_head(text)
+    if head.path == "/runbay/stop" { host.stopping = true; reply_and_close(mut host, i, "200 OK", "{}"); return }
+    if head.carries_paths() {
+        let .Some(body) = runbay.requests.complete_body(head, got[from..]) else {
+            if !more || !start_read(mut host, i, true) { hang_up(mut host, i) }
+            return
+        }
+        let new = runbay.requests.rewrite_body(head, body)
+        out.push_str(runbay.requests.write_head(text, head, .Some(new.len())))
+        out.push_bytes(new)
+    } else {
+        out.push_str(runbay.requests.write_head(text, head, .None))
+        out.push_bytes(got[from..])
+    }
+    host.connections[i].request = move out
+    host.connections[i].quiet = head.quiet
+    if host.wsl_process == 0 && head.quiet { host.connections[i].stage = .AwaitingEngine; return }
+    if !head.quiet { host.last_used_at = Io.ticks() }
+    if !wake_engine(mut host, gateway) { reply_and_close(mut host, i, "503 Service Unavailable", "{\"message\":\"El motor de Runbay no ha arrancado / Runbay's engine did not start\"}"); return }
+    forward_request(mut host, i)
+}
+
+priv fn forward_request(mut host: Host, i: u64) needs { Io, runbay.sys.Win32 } {
+    let s = connect_to_dockerd(host)
+    if s == 0 { reply_and_close(mut host, i, "503 Service Unavailable", "{\"message\":\"El motor de Runbay no contesta / Runbay's engine is not answering\"}"); return }
+    host.connections[i].server = s
+    host.connections[i].stage = .Relaying
+    let first = std.bytes.Bytes.into_vec(move std.mem.replace(mut host.connections[i].request, std.bytes.Bytes.new()))
+    if !send_all(s, first) || Io.port(s, host.port, i, 0) == 0 || !start_read(mut host, i, true) || !start_read(mut host, i, false) { hang_up(mut host, i) }
+}
+
+priv fn transfer_finished(mut host: Host, i: u64, toward_server: bool, ok: bool, bytes: u64) needs { Io, runbay.sys.Win32 } {
+    let direction = if toward_server { host.connections[i].to_server } else { host.connections[i].to_client }
+    if direction.writing {
+        direction.sent += bytes
+        if toward_server { host.connections[i].to_server = direction } else { host.connections[i].to_client = direction }
+        let on = ok && if direction.sent < direction.received { start_write(mut host, i, toward_server) } else { start_read(mut host, i, toward_server) }
+        if !on { hang_up(mut host, i) }
+        return
+    }
+    if ok && bytes > 0 {
+        direction.received = bytes
+        direction.sent = 0
+        if toward_server { host.connections[i].to_server = direction } else { host.connections[i].to_client = direction }
+        if !start_write(mut host, i, toward_server) { hang_up(mut host, i) }
+        return
+    }
+    if host.connections[i].client_is_pipe {
+        if toward_server && ok {
+            let _ = Io.shutdown(host.connections[i].server, SD_SEND)
+            if start_read(mut host, i, true) { return }
+        }
+        hang_up(mut host, i)
+        return
+    }
+    direction.done = true
+    if toward_server { host.connections[i].to_server = direction } else { host.connections[i].to_client = direction }
+    if !ok || (host.connections[i].to_server.done && host.connections[i].to_client.done) { hang_up(mut host, i); return }
+    let _ = Io.shutdown(if toward_server { host.connections[i].server } else { host.connections[i].client }, SD_SEND)
+}
+
+priv fn reply_and_close(mut host: Host, i: u64, status: str, body: str) needs { Io, runbay.sys.Win32 } {
+    let text = std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+    host.connections[i].stage = .Replying
+    host.connections[i].to_client.received = text.len()
+    host.connections[i].to_client.sent = 0
+    Io.copy_in(host.connections[i].to_client.buffer + OVERLAPPED_SIZE, text, text.len())
+    if !start_write(mut host, i, false) { hang_up(mut host, i) }
+}
+
+priv fn hang_up(mut host: Host, i: u64) needs { Io, runbay.sys.Win32 } {
+    if host.connections[i].stage is .Closing | .Free { return }
+    host.connections[i].stage = .Closing
+    let (a, b) = (host.connections[i].client, host.connections[i].server)
+    if a != 0 {
+        let _ = Io.cancel(a, 0)
+        if host.connections[i].client_is_pipe { let _ = runbay.sys.Win32.close_handle(a) } else { let _ = Io.close_socket(a) }
+    }
+    if b != 0 { let _ = Io.cancel(b, 0); let _ = Io.close_socket(b) }
+    if host.connections[i].pending == 0 { release_buffers(mut host, i) }
+}
+
+priv fn release_buffers(mut host: Host, i: u64) needs { Io } {
+    let _ = Io.free(Io.heap(), 0, host.connections[i].to_server.buffer)
+    let _ = Io.free(Io.heap(), 0, host.connections[i].to_client.buffer)
+    host.connections[i] = Connection { request: std.bytes.Bytes.new() }
+}
+
+priv fn send_all(s: u64, all: [u8]) -> bool needs { Io } {
+    let at: u64 = 0
+    while at < all.len() {
+        let part = all[at..std.num.min(at + BUFFER_SIZE, all.len())]
+        let n = Io.send(s, part, part.len().to_i32(), 0)
+        if n <= 0 { return false }
+        at += n.to_u64()
+    }
+    true
+}
+
+priv fn connect_to_dockerd(host: Host) -> u64 needs { Io } {
+    if host.vm_id.len() != 4 { return 0 }
+    open_socket(AF_HYPERV, 1, hyperv_address(host.vm_id, DOCKERD_VSOCK_PORT), 36)
+}
+
+priv fn open_socket(family: i32, protocol: i32, to: Vec<u32>, len: i32) -> u64 needs { Io } {
+    let s = Io.socket(family, 1, protocol, 0, 0, 1)
+    if s == BAD_HANDLE { return 0 }
+    if Io.connect(s, to, len) != 0 { let _ = Io.close_socket(s); return 0 }
+    s
+}
+
+priv fn hyperv_address(vm_id: Vec<u32>, port: u32) -> Vec<u32> { [34, vm_id[0], vm_id[1], vm_id[2], vm_id[3], port, 0x11e6facb, 0x006458bd, 0xd386796a] }
+
+pub fn read_guid(text: str) -> Vec<u32> {
+    let digits: Vec<u32> = []
+    for b in std.bytes.of_str(text) {
+        if b >= '0' && b <= '9' { digits.push((b - '0').to_u32()) } else if b >= 'a' && b <= 'f' { digits.push((b - 'a' + 10).to_u32()) } else if b >= 'A' && b <= 'F' { digits.push((b - 'A' + 10).to_u32()) }
+    }
+    if digits.len() != 32 { return [] }
+    let bytes: Vec<u32> = []
+    for i in 0..16 { bytes.push(digits[i * 2] * 16 + digits[i * 2 + 1]) }
+    [
+        (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]
+        (bytes[6] << 24) | (bytes[7] << 16) | (bytes[4] << 8) | bytes[5]
+        (bytes[11] << 24) | (bytes[10] << 16) | (bytes[9] << 8) | bytes[8]
+        (bytes[15] << 24) | (bytes[14] << 16) | (bytes[13] << 8) | bytes[12]
+    ]
+}
+
+priv fn listen_to_containers(host: Host, gateway: HostGateway) needs { Io } {
+    let s = Io.socket(AF_HYPERV, 1, 1, 0, 0, 1)
+    if s == BAD_HANDLE { return }
+    if Io.bind(s, hyperv_address(host.vm_id, HOST_CALLS_VSOCK_PORT), 36) != 0 || Io.listen(s, 64) != 0 { let _ = Io.close_socket(s); return }
+    gateway.listener.store(s, .Release)
+}
+
+pub fn host_call_worker(gateway: HostGateway, host_calls: std.sync.Channel<HostCall>) needs { Io, std.tasks.Tasks } {
+    while true {
+        let listener = gateway.listener.load(.Acquire)
+        let from = if listener == 0 { BAD_HANDLE } else { Io.accept(listener, 0, 0) }
+        if from == BAD_HANDLE {
+            try { std.tasks.sleep(std.time.millis(250))? } catch { std.tasks.Cancelled { .. } => return }
+            continue
+        }
+        let to = connect_to_host_port(from)
+        if to == 0 { let _ = Io.close_socket(from); continue }
+        let _ = host_calls.send(HostCall { from, to })
+        let _ = Io.post(gateway.port.load(.Acquire), 0, HOST_CALL_KEY, 0)
+    }
+}
+
+priv fn connect_to_host_port(from: u64) -> u64 needs { Io } {
+    let limit: u32 = 3000
+    let _ = Io.option(from, SOL_SOCKET, SO_RCVTIMEO, mut limit, 4)
+    let port = Vec.filled<u8>(2, 0)
+    if Io.receive(from, mut port, 2, 0) != 2 { return 0 }
+    let none: u32 = 0
+    let _ = Io.option(from, SOL_SOCKET, SO_RCVTIMEO, mut none, 4)
+    let at = (port[0].to_u32() << 16) | (port[1].to_u32() << 24)
+    let to = open_socket(AF_INET, 6, [2 | at, 0x0100007F, 0, 0], 16)
+    if to == 0 { to = open_socket(AF_INET6, 6, [23 | at, 0, 0, 0, 0, 0x01000000, 0], 28) }
+    let _ = Io.send(from, [if to == 0 { 0u8 } else { 1u8 }], 1, 0)
+    to
+}
+
+priv fn bridge_host_call(mut host: Host, k: HostCall) needs { Io, runbay.sys.Win32 } {
+    let i = add_connection(mut host, Connection { stage: .Relaying, client: k.from, server: k.to, client_is_pipe: false, to_server: new_direction(), to_client: new_direction(), request: std.bytes.Bytes.new() })
+    if Io.port(k.from, host.port, i, 0) == 0 || Io.port(k.to, host.port, i, 0) == 0 || !start_read(mut host, i, true) || !start_read(mut host, i, false) { hang_up(mut host, i) }
+}

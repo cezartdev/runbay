@@ -1,0 +1,198 @@
+/// Threads that talk to Docker. The window sends them work through a channel and gets the results through
+/// another; it never waits for Docker.
+///
+/// - `use_own_engine` can change at any time. An answer from the previous engine is thrown away, and the
+///   watcher's wait is cut short.
+/// - The container list has no start times: each container is asked about when it is new, or when it may have
+///   been restarted because it has been in its state for less than an hour.
+/// - Health checks would send `exec_*` events all the time, so they are left out of the event filter.
+/// - Deleting a container never deletes its volumes.
+namespace runbay
+
+@derive(Copy, Eq, Show)
+pub enum Verb { Start, Stop, Restart, Delete, Pause, Resume }
+
+pub enum Query {
+    Containers
+    Samples(Vec<str>)
+    Logs(str)
+    Images
+    Volumes
+    Info
+}
+
+pub enum Action {
+    On { verb: Verb, ids: Vec<str> }
+    DropImage(str)
+    DropVolume(str)
+    NewVolume(str)
+}
+
+pub enum Outcome {
+    Changed
+    Containers(Vec<Container>)
+    Samples(Vec<Sample>)
+    Logs { id: str, lines: Vec<str> }
+    LogsFailed { id: str, error: DockerError }
+    Images { all: Vec<Image>, images_size: u64 }
+    Volumes(Vec<Volume>)
+    Info(Engine)
+    ListFailed { page: Page, error: DockerError }
+    ActionFinished { id: str, verb: Verb, error: Option<DockerError> }
+    VolumeCreated { name: str, error: Option<DockerError> }
+    PipeAnswered
+    Down
+    SetupStatus(installer.SetupStatus)
+    Step(installer.Step)
+    Done { job: installer.Job, setup_error: Option<installer.SetupError> }
+}
+
+pub const LOG_TAIL: u64 = 500
+
+const EVENTS_PATH: str = "/events?filters=%7B%22type%22%3A%5B%22container%22%2C%22image%22%2C%22volume%22%5D%2C%22event%22%3A%5B%22create%22%2C%22start%22%2C%22die%22%2C%22pause%22%2C%22unpause%22%2C%22rename%22%2C%22destroy%22%2C%22health_status%22%2C%22pull%22%2C%22tag%22%2C%22untag%22%2C%22delete%22%2C%22load%22%2C%22import%22%5D%7D"
+
+pub struct DockerSession {
+    pub pipes: Vec<str>
+    pub docker_host_forced: bool
+    pub use_own_engine: std.sync.Atomic<u64>
+    pub event_pipe: std.sync.Atomic<u64>
+    pub event_pipe_is_own: std.sync.Atomic<u64>
+    pub hwnd: std.sync.Atomic<u64>
+}
+
+priv fn DockerSession.names(session: DockerSession) -> Vec<str> { if !session.docker_host_forced && session.use_own_engine.load(.Acquire) == 1 { [engine.PIPE.clone()] } else { session.pipes.clone() } }
+
+pub fn DockerSession.switch_engine(session: DockerSession, own: bool) needs { sys.Win32 } {
+    let want: u64 = if own { 1 } else { 0 }
+    session.use_own_engine.store(want, .Release)
+    let ear = session.event_pipe.load(.Acquire)
+    if ear != 0 && !session.docker_host_forced && session.event_pipe_is_own.load(.Acquire) != want { let _ = sys.Win32.cancel(ear, 0) }
+}
+
+pub fn report(session: DockerSession, outcomes: std.sync.Channel<Outcome>, move what: Outcome) needs { sys.Win32 } {
+    let _ = outcomes.send(move what)
+    sys.wake(session.hwnd.load(.Acquire))
+}
+
+pub fn query_worker(session: DockerSession, jobs: std.sync.Channel<Query>, outcomes: std.sync.Channel<Outcome>) needs { sys.Win32, std.sys.Clock } {
+    let starts: Vec<Start> = []
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        while true {
+            let own = session.use_own_engine.load(.Acquire)
+            let result = try { run_query(session.names(), job, mut starts)? } catch { pipe.Unreachable { .. } => Outcome.Down }
+            if session.use_own_engine.load(.Acquire) != own { continue }
+            report(session, outcomes, move result)
+            break
+        }
+    }
+}
+
+priv fn now_seconds() -> i64 needs { std.sys.Clock } { std.sys.Clock.wall().ns / 1_000_000_000 }
+
+priv struct Start { id: str, phase: Phase, at: Option<i64> }
+
+priv fn fill_start_times(pipes: Vec<str>, mut all: Vec<Container>, mut starts: Vec<Start>) needs { sys.Win32, std.sys.Clock } fails { pipe.Unreachable } {
+    let now = now_seconds()
+    let known: Vec<Start> = []
+    for i in 0..all.len() {
+        let c = all[i].clone()
+        let at: Option<i64> = .None
+        let old = starts.find_index { x => x.id == c.id && x.phase == c.phase }
+        if old is .Some(k) && !c.status.contains("second") && !c.status.contains("minute") {
+            at = starts[k].at
+        } else {
+            let r = pipe.call(pipes, "GET", "/containers/${c.id}/json")?
+            if r.ok() { at = (try read_started(r.body)).ok() ?? .None }
+        }
+        if at is .Some(t) { all[i].started = .Some(std.num.max(now - t, 0)) }
+        known.push(Start { id: c.id.clone(), phase: c.phase, at })
+    }
+    starts = known
+}
+
+priv fn run_query(pipes: Vec<str>, q: Query, mut starts: Vec<Start>) -> Outcome needs { sys.Win32, std.sys.Clock } fails { pipe.Unreachable } {
+    match q {
+        .Containers => {
+            let r = pipe.call(pipes, "GET", "/containers/json?all=1")?
+            if !r.ok() { return .Down }
+            let all = try { read_containers(r.body)? } catch { std.json.Bad { .. } => fail pipe.Unreachable {} }
+            fill_start_times(pipes, mut all, mut starts)?
+            .Containers(all)
+        }
+        .Samples(ids) => {
+            let all: Vec<Sample> = []
+            for id in ids {
+                let r = pipe.call(pipes, "GET", "/containers/$id/stats?stream=false&one-shot=true")?
+                if !r.ok() { continue }
+                if (try read_sample(id, r.body)).ok() is .Some(s) { all.push(s.clone()) }
+            }
+            .Samples(all)
+        }
+        .Logs(id) => {
+            let r = pipe.call(pipes, "GET", "/containers/$id/logs?stdout=1&stderr=1&tail=$LOG_TAIL")?
+            if r.ok() { .Logs { id: id.clone(), lines: read_logs(r.body, r.raw_stream) } } else { .LogsFailed { id: id.clone(), error: read_error(r) } }
+        }
+        .Images => {
+            let r = pipe.call(pipes, "GET", "/system/df?type=image")?
+            if !r.ok() { return .ListFailed { page: .Images, error: read_error(r) } }
+            let (all, images_size) = try { read_images(r.body, now_seconds())? } catch { std.json.Bad { .. } => return .ListFailed { page: .Images, error: .Unexpected } }
+            .Images { all, images_size }
+        }
+        .Volumes => {
+            let r = pipe.call(pipes, "GET", "/system/df?type=volume")?
+            if !r.ok() { return .ListFailed { page: .Volumes, error: read_error(r) } }
+            .Volumes(try { read_volumes(r.body, now_seconds())? } catch { std.json.Bad { .. } => return .ListFailed { page: .Volumes, error: .Unexpected } })
+        }
+        .Info => {
+            let r = pipe.call(pipes, "GET", "/info")?
+            .Info((try read_info(r.body)).ok() ?? Engine {})
+        }
+    }
+}
+
+pub fn action_worker(session: DockerSession, jobs: std.sync.Channel<Action>, outcomes: std.sync.Channel<Outcome>) needs { sys.Win32 } {
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        match job {
+            .On { verb, ids } => for id in ids {
+                let error = try { apply_verb(session.names(), verb, id)? } catch { pipe.Unreachable { .. } => .Some(DockerError.NoReply) }
+                report(session, outcomes, .ActionFinished { id: id.clone(), verb, error })
+            }
+            .DropImage(handle) => report(session, outcomes, .ActionFinished { id: handle.clone(), verb: .Delete, error: request_change(session.names(), "DELETE", "/images/$handle", "") })
+            .DropVolume(name) => report(session, outcomes, .ActionFinished { id: name.clone(), verb: .Delete, error: request_change(session.names(), "DELETE", "/volumes/$name", "") })
+            .NewVolume(name) => report(session, outcomes, .VolumeCreated { name: name.clone(), error: request_change(session.names(), "POST", "/volumes/create", "{\"Name\":\"$name\"}") })
+        }
+    }
+}
+
+priv fn request_change(pipes: Vec<str>, method: str, path: str, body: str) -> Option<DockerError> needs { sys.Win32 } {
+    let r = try { pipe.send(pipes, method, path, body)? } catch { pipe.Unreachable { .. } => return .Some(.NoReply) }
+    if r.ok() { .None } else { .Some(read_error(r)) }
+}
+
+priv fn apply_verb(pipes: Vec<str>, verb: Verb, id: str) -> Option<DockerError> needs { sys.Win32 } fails { pipe.Unreachable } {
+    let r = match verb {
+        .Start => pipe.call(pipes, "POST", "/containers/$id/start")?
+        .Stop => pipe.call(pipes, "POST", "/containers/$id/stop")?
+        .Restart => pipe.call(pipes, "POST", "/containers/$id/restart")?
+        .Pause => pipe.call(pipes, "POST", "/containers/$id/pause")?
+        .Resume => pipe.call(pipes, "POST", "/containers/$id/unpause")?
+        .Delete => pipe.call(pipes, "DELETE", "/containers/$id?force=1")?
+    }
+    if r.ok() { .None } else { .Some(read_error(r)) }
+}
+
+pub fn watcher(session: DockerSession, outcomes: std.sync.Channel<Outcome>) needs { sys.Win32, std.tasks.Tasks } {
+    while true {
+        let own = session.use_own_engine.load(.Acquire)
+        session.event_pipe_is_own.store(own, .Release)
+        try {
+            pipe.listen(session.names(), EVENTS_PATH, { h => session.event_pipe.store(h, .Release); if h != 0 { report(session, outcomes, .PipeAnswered) } }) { => report(session, outcomes, .Changed) }?
+        } catch {
+            pipe.Unreachable { .. } => if session.use_own_engine.load(.Acquire) == own { report(session, outcomes, .Down) }
+        }
+        if session.use_own_engine.load(.Acquire) != own { continue }
+        try { std.tasks.sleep(std.time.seconds(2))? } catch { std.tasks.Cancelled { .. } => return }
+    }
+}

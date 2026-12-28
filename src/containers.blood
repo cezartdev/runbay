@@ -1,0 +1,268 @@
+/// The containers page: usage, filters, list by project, and logs.
+///
+/// - Searching opens folded projects, or the matches would not be seen.
+/// - Containers without a project have no group actions: stopping or deleting all of them at once would be a
+///   surprise.
+namespace runbay
+
+const ROW: f32 = 44.0
+const GROUP_ROW: f32 = 44.0
+const ROW_MARGIN: f32 = 14.0
+const ROW_MARGIN_LEFT: f32 = 8.0
+const INDENT: f32 = 24.0
+const STATUS_DOT_W: f32 = 24.0
+const CELL_GAP: f32 = 12.0
+const ROW_BUTTON: f32 = 32.0
+
+const ACTIONS_W: f32 = ROW_BUTTON * 3.0
+
+const CARD_H: f32 = 66.0
+const CARD_OPEN_H: f32 = 168.0
+
+fn containers_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let up: u64 = 0
+    for c in s.containers { if c.is_active() { up += 1 } }
+    page_head(mut v, page_name(s, .Containers), s.t("$up de ${s.containers.len()} en ejecución", "$up of ${s.containers.len()} running"), p) { mut v =>
+        look.button(mut v, "charts", if s.prefs.charts { s.t("Reducir gráficas", "Shrink charts") } else { s.t("Ampliar gráficas", "Enlarge charts") }, .Ghost, p, .ToggleCharts)
+    }
+    let open = !s.logs_container.is_empty()
+    let grow = v.spring("charts", if s.prefs.charts { 1.0 } else { 0.0 }, motion.REFLOW)
+    let card_h = if open && h < 640.0 { 0.0 } else { CARD_H + (CARD_OPEN_H - CARD_H) * grow }
+    if card_h > 0.0 { usage_cards(s, w, card_h, grow, p, mut v) }
+    v.row("tools", ui.Box { h: .Fixed(TOOLBAR_H), gap: 8.0, align: .Center }) { mut v =>
+        search(s, s.t("Buscar por nombre o imagen", "Search by name or image"), p, mut v)
+        look.chip(mut v, "all", s.t("Todos", "All"), !s.only_running, .Hug, p, .OnlyUp(false))
+        look.chip(mut v, "up", s.t("En ejecución", "Running"), s.only_running, .Hug, p, .OnlyUp(true))
+        selection_bar(s, p, mut v)
+    }
+    let room = std.num.max(h - PAGE_HEAD_H - TOOLBAR_H - GAP * 2.0 - (if card_h > 0.0 { card_h + GAP } else { 0.0 }), 160.0)
+    let shown = v.spring("logs", if open { 1.0 } else { 0.0 }, motion.SETTLE)
+    let logs_h = std.f32.floor((room - GAP) * 0.55)
+    list(s, w, room - (logs_h + GAP) * shown, p, mut v)
+    if open { logs_panel(s, w, logs_h, p, mut v) }
+}
+
+fn usage_cards(s: State, w: f32, h: f32, grow: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let now = s.total_usage()
+    let limit: u64 = 0
+    for x in s.samples { limit = std.num.max(limit, x.mem_limit) }
+    let half = std.f32.floor((w - GAP) / 2.0)
+    v.row("cards", ui.Box { h: .Fixed(h), gap: GAP }) { mut v =>
+        load_card(s, mut v, "cpu", "CPU", cpu_text(now.cpu), "", cpu_series(s), 5.0, p.accent, p.accent_wash, half, h, grow, p)
+        load_card(s, mut v, "mem", s.t("Memoria", "Memory"), size_text(now.mem), if limit == 0 { "" } else { s.t("de ${size_text(limit)}", "of ${size_text(limit)}") }, mem_series_mb(s), 64.0, p.second, p.second_wash, half, h, grow, p)
+    }
+}
+
+fn list(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let groups = s.groups()
+    let opens: Vec<f32> = []
+    let total: f32 = 0.0
+    let shown: u64 = 0
+    for x in groups {
+        let folded = s.search_text.trim().is_empty() && !s.expanded_projects.contains(x.project)
+        let open = v.spring("open_${x.project}", if folded { 0.0 } else { 1.0 }, motion.SETTLE)
+        total += GROUP_ROW + x.at.len().to_f32() * ROW * open
+        shown += x.at.len()
+        opens.push(open)
+    }
+    let empty = if s.containers.is_empty() { s.t("Todavía no hay contenedores.", "There are no containers yet.") } else { s.t("Ningún contenedor coincide con el filtro.", "No container matches the filter.") }
+    let cols = Page.Containers.columns()
+    table(s, mut v, w, h, RowSummary { shown, all: s.containers.len(), total, empty }, ACTIONS_W, p) { mut v, g, _ =>
+        for k in 0..groups.len() {
+            let (project, open) = (groups[k].project.clone(), opens[k])
+            group_row(s, project, open, g, cols, p, mut v)
+            if open <= 0.004 { continue }
+            let st = v.style(ui.Style { clip_children: true })
+            v.col("k_$project", ui.Box { h: .Fixed(groups[k].at.len().to_f32() * ROW * open), style: st }) { mut v =>
+                for i in groups[k].at { container_row(s, s.containers[i].clone(), g, cols, p, mut v) }
+            }
+        }
+    }
+}
+
+const PORT_PAD: f32 = 5.0
+
+fn started_cell(mut v: ui.View<Msg>, age: Option<i64>, w: f32, l: Lang, p: look.Palette) {
+    look.fitted_cell(mut v, "started", if age is .Some(n) { time_since(n, l) } else { "" }, 12.5, ui.FACE_REGULAR, p.muted, w)
+}
+
+fn group_row(s: State, project: str, open: f32, g: TableShape, cols: Vec<Column>, p: look.Palette, mut v: ui.View<Msg>) {
+    let loose = project.is_empty()
+    let members = s.project_members(project)
+    let up: u64 = 0
+    let paused: u64 = 0
+    let busy = false
+    let cpu: f32 = 0.0
+    let mem: u64 = 0
+    let last: Option<i64> = .None
+    for i in members {
+        let c = s.containers[i].clone()
+        if c.is_active() { up += 1 }
+        if c.phase is .Paused { paused += 1 }
+        if s.busy_with(c.id) is .Some(_) { busy = true }
+        if c.started is .Some(n) { last = .Some(std.num.min(last ?? n, n)) }
+        if s.usage_of(c.id) is .Some(u) { cpu += u.cpu; mem += u.mem }
+    }
+    let count = if up == 0 { s.t("Detenido", "Stopped") }
+        else if paused == up { s.t("En pausa", "Paused") }
+        else if up == members.len() { s.t("En ejecución", "Running") }
+        else { s.t("$up de ${members.len()} en ejecución", "$up of ${members.len()} running") }
+    let back = RowColors { bg: p.panel, hovered: ui.Color.over_srgb(p.panel, p.raised, 0.6) }
+    table_row(mut v, "g_$project", GROUP_ROW, back) { mut v =>
+        let ids = [s.containers[i].id.clone() for i in members if s.matches_filters(s.containers[i])]
+        let title = if loose { s.t("Sin proyecto", "No project") } else { project.clone() }
+        row_cells(mut v, g, cols, { mut v =>
+            let state = s.checkbox_of(ids)
+            look.checkbox(mut v, "tick", s.t("Elegir $title", "Select $title"), state, p, .Select { ids: ids.clone(), on: !(state is .On) })
+            look.glyph(mut v, "fold", if open > 0.5 { look.ICON_OPEN } else { look.ICON_FOLDED }, STATUS_DOT_W, p.muted)
+        }) { mut v, col, w, _ => match col {
+            .Status => v.row("status", ui.Box { w: .Fixed(w), gap: 8.0, align: .Center }) { mut v =>
+                status_dot(mut v, if up == 0 { .None } else if up == members.len() && paused == 0 { .Some(p.good) } else { .Some(p.warn) }, p)
+                look.fitted_text(mut v, "text", count, 12.5, ui.FACE_REGULAR, p.muted, w - 16.0)
+            }
+            .Cpu => look.right_aligned_cell(mut v, "cpu", if up == 0 { "" } else { cpu_text(cpu) }, 12.5, p.muted, w)
+            .Mem => look.right_aligned_cell(mut v, "mem", if up == 0 { "" } else { size_text(mem) }, 12.5, p.muted, w)
+            .Started => started_cell(mut v, last, w, s.lang, p)
+            .Name => look.fitted_cell(mut v, "name", title, 14.0, ui.FACE_SEMIBOLD, p.text, w)
+            _ => v.row(col.key(), ui.Box { w: .Fixed(w), pad: ui.Insets { left: if col is .Ports { PORT_PAD } else { 0.0 } } }) { mut v => look.plain_text(mut v, "none", "–", 12.5, ui.FACE_REGULAR, p.muted) }
+        } }
+        pinned_actions(mut v, g, back, p) { mut v =>
+            if loose || busy { return }
+            if up < members.len() || paused > 0 {
+                look.icon_button(mut v, "start", s.t("Iniciar $project", "Start $project"), look.ICON_PLAY, ROW_BUTTON, p.good, p, .RunVerb { verb: .Start, on: .Project(project.clone()) })
+            } else { v.spacer("no_start", .Fixed(ROW_BUTTON), .Fixed(ROW_BUTTON)) }
+            if up > 0 {
+                look.icon_button(mut v, "stop", s.t("Detener $project", "Stop $project"), look.ICON_STOP, ROW_BUTTON, p.stop, p, .RunVerb { verb: .Stop, on: .Project(project.clone()) })
+            } else { v.spacer("no_stop", .Fixed(ROW_BUTTON), .Fixed(ROW_BUTTON)) }
+            look.icon_button(mut v, "delete", s.t("Borrar $project", "Delete $project"), look.ICON_DELETE, ROW_BUTTON, p.muted, p, .ConfirmDelete(.Project(project.clone())))
+        }
+    }
+    v.on_click(.ToggleProject(project.clone()))
+}
+
+fn status_dot(mut v: ui.View<Msg>, color: Option<ui.Color>, p: look.Palette) {
+    let st = match color {
+        .Some(c) => ui.Style { bg: .Some(c), corners: .Circle }
+        .None => ui.Style { border_w: 1.5, border: .Some(p.neutral), corners: .Circle }
+    }
+    v.rect("dot", ui.Box { w: .Fixed(8.0), h: .Fixed(8.0), style: v.style(st) })
+    v.decorative()
+}
+
+fn container_row(s: State, c: Container, g: TableShape, cols: Vec<Column>, p: look.Palette, mut v: ui.View<Msg>) {
+    let on = s.logs_container == c.id
+    let ids: Vec<str> = [c.id.clone()]
+    let state = s.checkbox_of(ids)
+    let bg = if on { ui.Color.over_srgb(p.panel, p.accent, 0.16) } else if state is .On { ui.Color.over_srgb(p.panel, p.accent, 0.07) } else { p.panel }
+    let back = RowColors { bg, hovered: if on { bg } else { ui.Color.over_srgb(bg, p.raised, 0.6) } }
+    let usage = s.usage_of(c.id)
+    let (cpu, mem) = if usage is .Some(u) { (cpu_text(u.cpu), size_text(u.mem)) } else { ("", "") }
+    table_row(mut v, "c_${c.id}", ROW, back) { mut v =>
+        row_cells(mut v, g, cols, { mut v =>
+            look.checkbox(mut v, "tick", s.t("Elegir ${c.name}", "Select ${c.name}"), state, p, .Select { ids: ids.clone(), on: !(state is .On) })
+            v.spacer("mark", .Fixed(STATUS_DOT_W), .Fixed(1.0))
+        }) { mut v, col, w, whole => match col {
+            .Status => status_cell(s, c, w, p, mut v)
+            .Id => look.fitted_cell(mut v, "id", c.id[0..std.num.min(c.id.len(), 12)].clone(), 12.0, ui.FACE_MONO, p.muted, w)
+            .Image => look.fitted_cell(mut v, "image", c.image, 12.5, ui.FACE_REGULAR, p.muted, w)
+            .Ports => port_links(c, whole, w, p, mut v)
+            .Cpu => look.right_aligned_cell(mut v, "cpu", cpu, 12.5, p.text, w)
+            .Mem => look.right_aligned_cell(mut v, "mem", mem, 12.5, p.text, w)
+            .Started => started_cell(mut v, c.started, w, s.lang, p)
+            _ => v.row("name", ui.Box { w: .Fixed(w), pad: ui.Insets { left: INDENT } }) { mut v => look.fitted_text(mut v, "text", c.service, 13.5, ui.FACE_MEDIUM, p.text, w - INDENT) }
+        } }
+        pinned_actions(mut v, g, back, p) { mut v => row_actions(s, c, p, mut v) }
+    }
+    v.on_click(.ShowLogs(c.id.clone()))
+}
+
+fn status_cell(s: State, c: Container, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    v.row("status", ui.Box { w: .Fixed(w), gap: 8.0, align: .Center }) { mut v =>
+        let doing = s.busy_with(c.id)
+        let color: Option<ui.Color> = if c.needs_attention() { .Some(p.bad) }
+            else if c.phase is .Paused { .Some(p.warn) }
+            else if c.is_active() { .Some(p.good) }
+            else { .None }
+        if doing.is_some() { ui.kit.spinner(mut v, "busy", 10.0, p.accent) } else { status_dot(mut v, color, p) }
+        let text = match doing {
+            .Some(verb) => doing_text(verb, s.lang)
+            .None => status_text(c, s.lang)
+        }
+        look.fitted_text(mut v, "text", text, 12.5, ui.FACE_REGULAR, if c.is_active() || doing.is_some() { p.text } else { p.muted }, w - 16.0)
+    }
+}
+
+fn port_links(c: Container, whole: bool, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    v.row("ports", ui.Box { w: .Fixed(w), gap: 0.0, align: .Center, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        for i in 0..std.num.min(c.ports.len(), 2) {
+            let port = c.ports[i]
+            if !c.is_active() || !whole {
+                let st = ui.Style { pad: ui.Insets.xy(PORT_PAD, 0.0), ..look.style(12.5, ui.FACE_REGULAR, if c.is_active() { p.accent } else { p.muted }) }
+                v.text("p${port.host}", "${port.host}", v.style(st))
+                continue
+            }
+            let st = ui.Style {
+                font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.accent), radius: 6.0, pad: ui.Insets.xy(PORT_PAD, 3.0)
+                bg: .Some(p.panel.with_alpha(0.0)), hover_bg: .Some(p.raised), pressed_bg: .Some(p.line)
+            }
+            v.button_box("p${port.host}", "${port.host}", .Hug, .Fixed(24.0), v.style(st), .OpenPort(port.host))
+        }
+        if c.ports.len() > 2 { look.plain_text(mut v, "more", "+${c.ports.len() - 2}", 12.0, ui.FACE_REGULAR, p.muted) }
+    }
+}
+
+fn row_actions(s: State, c: Container, p: look.Palette, mut v: ui.View<Msg>) {
+    if s.busy_with(c.id).is_some() { return }
+    let on = Target.Containers([c.id.clone()])
+    if c.is_active() && !(c.phase is .Paused) {
+        look.icon_button(mut v, "restart", s.t("Reiniciar ${c.name}", "Restart ${c.name}"), look.ICON_RESTART, ROW_BUTTON, p.muted, p, .RunVerb { verb: .Restart, on: on.clone() })
+    } else {
+        look.icon_button(mut v, "start", s.t("Iniciar ${c.name}", "Start ${c.name}"), look.ICON_PLAY, ROW_BUTTON, p.good, p, .RunVerb { verb: .Start, on: on.clone() })
+    }
+    if c.is_active() {
+        look.icon_button(mut v, "stop", s.t("Detener ${c.name}", "Stop ${c.name}"), look.ICON_STOP, ROW_BUTTON, p.stop, p, .RunVerb { verb: .Stop, on: on.clone() })
+    } else { v.spacer("no_stop", .Fixed(ROW_BUTTON), .Fixed(ROW_BUTTON)) }
+    look.icon_button(mut v, "delete", s.t("Borrar ${c.name}", "Delete ${c.name}"), look.ICON_DELETE, ROW_BUTTON, p.muted, p, .ConfirmDelete(on))
+}
+
+fn doing_text(verb: Verb, l: Lang) -> str {
+    match verb {
+        .Start => l.t("Iniciando…", "Starting…")
+        .Stop => l.t("Deteniendo…", "Stopping…")
+        .Restart => l.t("Reiniciando…", "Restarting…")
+        .Delete => l.t("Borrando…", "Deleting…")
+        .Pause => l.t("Pausando…", "Pausing…")
+        .Resume => l.t("Reanudando…", "Resuming…")
+    }
+}
+
+fn select_all_checkbox(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let ids = s.selectable()
+    let state = s.checkbox_of(ids)
+    look.checkbox(mut v, "tick", s.t("Elegir todo", "Select all"), state, p, .Select { ids, on: !(state is .On) })
+}
+
+fn selection_bar(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let ids = s.visible_selection()
+    if ids.is_empty() { return }
+    v.space()
+    v.row("bulk", ui.Box { w: .Hug, h: .Fixed(TOOLBAR_H), gap: 10.0, align: .Center }) { mut v =>
+        look.plain_text(mut v, "count", if ids.len() == 1 { s.t("1 elegido", "1 selected") } else { s.t("${ids.len()} elegidos", "${ids.len()} selected") }, 12.5, ui.FACE_REGULAR, p.muted)
+        let target = match s.page { .Images => Target.Images(ids), .Volumes => Target.Volumes(ids), _ => Target.Containers(ids) }
+        if s.page is .Containers {
+            let group = v.style(ui.Style { bg: .Some(p.panel), border_w: 1.0, border: .Some(p.line), corners: .Capsule })
+            v.row("verbs", ui.Box { w: .Hug, h: .Fixed(TOOLBAR_H), gap: 2.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: group }) { mut v =>
+                let can_start = !s.ordered_targets(.Start, target).is_empty() || !s.ordered_targets(.Resume, target).is_empty()
+                selection_button(mut v, "start", s.t("Iniciar los elegidos", "Start selected"), look.ICON_PLAY, p.good, can_start, p, .RunVerb { verb: .Start, on: target.clone() })
+                selection_button(mut v, "pause", s.t("Pausar los elegidos", "Pause selected"), look.ICON_PAUSE, p.text, !s.ordered_targets(.Pause, target).is_empty(), p, .RunVerb { verb: .Pause, on: target.clone() })
+                selection_button(mut v, "stop", s.t("Detener los elegidos", "Stop selected"), look.ICON_STOP, p.stop, !s.ordered_targets(.Stop, target).is_empty(), p, .RunVerb { verb: .Stop, on: target.clone() })
+            }
+        }
+        look.button(mut v, "delete", s.t("Borrar", "Delete"), .Danger, p, .ConfirmDelete(target))
+        look.icon_button(mut v, "clear", s.t("Quitar la selección", "Clear selection"), look.ICON_CLOSE, ROW_BUTTON, p.muted, p, .ClearSelection)
+    }
+}
+
+fn selection_button(mut v: ui.View<Msg>, key: str, label: str, icon: str, ink: ui.Color, on: bool, p: look.Palette, move msg: Msg) {
+    if on { look.icon_button(mut v, key, label, icon, 30.0, ink, p, move msg) } else { look.glyph(mut v, key, icon, 30.0, p.neutral.with_alpha(0.7)) }
+}

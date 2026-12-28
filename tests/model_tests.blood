@@ -1,0 +1,91 @@
+/// Tests for `src/model.blood`.
+namespace runbay
+
+const LIST: str = r#"[
+ {"Id":"aaa111","Names":["/shop-api-1"],"Image":"alpine:latest","Created":1,"State":"running","Status":"Up 3 hours (healthy)",
+  "Ports":[{"IP":"::","PrivatePort":80,"PublicPort":18080,"Type":"tcp"},{"IP":"0.0.0.0","PrivatePort":80,"PublicPort":18080,"Type":"tcp"},{"PrivatePort":443,"Type":"tcp"}],
+  "Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"api","com.docker.compose.depends_on":"zdb:service_healthy:false,queue:service_started:true"}},
+ {"Id":"bbb222","Names":["/standalone"],"Image":"redis","Created":2,"State":"exited","Status":"Exited (137) 21 hours ago","Ports":null,"Labels":{}},
+ {"Id":"ccc333","Names":["/shop-zdb-1"],"Image":"postgres","Created":3,"State":"created","Status":"Created","Ports":[],
+  "Labels":{"com.docker.compose.project":"shop","com.docker.compose.service":"zdb","com.docker.compose.depends_on":""}}
+]"#
+
+test "the list is read and sorted, with containers without a project last" {
+    let all = read_containers(std.bytes.of_str(LIST))?
+    assert all.len() == 3
+    assert (all[0].name == "shop-api-1", all[0].service == "api", all[0].project == "shop") == (true, true, true)
+    assert all[0].ports == [Port { host: 18080, container_port: 80 }]
+    assert all[0].depends_on == ["zdb", "queue"]
+    assert all[1].service == "zdb"
+    assert all[1].depends_on.is_empty()
+    assert all[2].service == "standalone"
+    assert all[2].project.is_empty()
+}
+
+test "the status is told in Spanish" {
+    let all = read_containers(std.bytes.of_str(LIST))?
+    assert status_text(all[0], .Es) == "En ejecución"
+    assert status_text(all[1], .Es) == "Sin iniciar"
+    assert status_text(all[2], .Es) == "Código 137 · hace 21 h"
+    let c = all[2].clone()
+    c.status = "Exited (0) About a minute ago"
+    assert status_text(c, .Es) == "Detenido hace 1 min"
+    assert status_text(c, .En) == "Stopped 1 min ago"
+    c.phase = .Running
+    c.status = "Up About an hour (unhealthy)"
+    assert status_text(c, .Es) == "Con problemas"
+    assert c.needs_attention()
+}
+
+test "Docker's durations are translated" {
+    assert translate_duration("Less than a second", .Es) == "menos de 1 s"
+    assert translate_duration("2 weeks", .Es) == "2 semanas"
+    assert translate_duration("2 weeks", .En) == "2 weeks"
+    assert translate_duration("something really odd", .Es) == "something really odd"
+}
+
+test "CPU comes from two samples, and memory leaves out the cache" {
+    let body = r#"{"cpu_stats":{"cpu_usage":{"total_usage":2000},"system_cpu_usage":120000,"online_cpus":12},"memory_stats":{"usage":1000,"stats":{"inactive_file":400},"limit":9000}}"#
+    let new = read_sample("x", std.bytes.of_str(body))?
+    assert new.mem == 600
+    let old = Sample { cpu_ns: 1000, system_ns: 108000, ..new.clone() }
+    assert (cpu_between(old, new) - 100.0).abs() < 0.01
+    assert cpu_between(new, old) == 0.0
+}
+
+test "a container that has just stopped has no counters and breaks nothing" {
+    let s = read_sample("x", std.bytes.of_str(r#"{"cpu_stats":{"cpu_usage":{"total_usage":0}},"memory_stats":{}}"#))?
+    assert (s.mem, s.system_ns) == (0, 0)
+}
+
+test "logs lose their heads and colors" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes([1, 0, 0, 0, 0, 0, 0, 15])
+    raw.push_str("\u{1b}[32mok\u{1b}[0m\r\n\ta")
+    raw.push_bytes([2, 0, 0, 0, 0, 0, 0, 7])
+    raw.push_str("ñandú")
+    let lines = read_logs(raw, false)
+    assert lines == ["ok", "    añandú"]
+    assert read_logs(std.bytes.of_str("a\nb\n"), true) == ["a", "b"]
+    assert read_logs([], false).is_empty()
+}
+
+test "a truncated log block does not run past the end" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_bytes([1, 0, 0, 0, 0, 0, 1, 0])
+    raw.push_str("short")
+    assert read_logs(raw, false) == ["short"]
+}
+
+test "amounts" {
+    assert size_text(121_000_000) == "115 MB"
+    assert size_text(16_671_506_432) == "15.5 GB"
+    assert cpu_text(0.04) == "0.0 %"
+    assert cpu_text(1.84) == "1.8 %"
+    assert cpu_text(132.4) == "132 %"
+}
+
+test "when a container was started, if it ever was" {
+    assert read_started(std.bytes.of_str(r#"{"Id":"a","State":{"Status":"running","StartedAt":"2026-12-27T18:30:00.123456789Z"}}"#))? == .Some(1798396200)
+    assert read_started(std.bytes.of_str(r#"{"State":{"StartedAt":"0001-01-01T00:00:00Z"}}"#))? is .None
+}

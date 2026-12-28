@@ -1,0 +1,99 @@
+/// The floating panel: a small window with the usage of each container, which replaces the main window and
+/// can stay on top of the others.
+///
+/// Usage bars move in steps of 5 %; animating every tenth would keep the window drawing all the time.
+namespace runbay
+
+pub const MINI_W: f32 = 320.0
+const MINI_HEAD: f32 = 42.0
+const MINI_CARDS: f32 = 62.0
+const MINI_ROW: f32 = 46.0
+const MINI_NOTICE: f32 = 40.0
+const MINI_ROWS: u64 = 7
+
+pub fn mini_height(s: State) -> f32 {
+    let extra = if s.notice.is_empty() { 0.0 } else { MINI_NOTICE }
+    if !(s.docker_status is .Up) { return MINI_HEAD + 150.0 + extra }
+    let rows = std.num.max(std.num.min(s.containers.len(), MINI_ROWS), 1)
+    MINI_HEAD + MINI_CARDS + 20.0 + rows.to_f32() * MINI_ROW + 6.0 + extra
+}
+
+pub fn draw_mini(s: State, mut v: ui.View<Msg>) {
+    let p = look.palette(s.light, s.prefs.tone)
+    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg) }) }) { mut v =>
+        mini_head(s, p, mut v)
+        if !s.notice.is_empty() {
+            let st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.bg, p.bad, 0.14)) })
+            v.row("notice", ui.Box { h: .Fixed(MINI_NOTICE), gap: 4.0, align: .Center, pad: ui.Insets { left: 14.0, right: 6.0 }, style: st }) { mut v =>
+                look.fitted_text(mut v, "text", s.notice, 12.0, ui.FACE_REGULAR, p.text, MINI_W - 60.0)
+                v.space()
+                look.icon_button(mut v, "hide", s.t("Cerrar el aviso", "Dismiss"), look.ICON_CLOSE, 28.0, p.muted, p, .HideNotice)
+            }
+        }
+        if !(s.docker_status is .Up) { offline(s, p, mut v); return }
+        let now = s.total_usage()
+        let half = (MINI_W - 10.0 * 3.0) / 2.0
+        v.row("cards", ui.Box { h: .Fixed(MINI_CARDS + 20.0), gap: 10.0, pad: ui.Insets.all(10.0) }) { mut v =>
+            load_card(s, mut v, "cpu", "CPU", cpu_text(now.cpu), "", cpu_series(s), 5.0, p.accent, p.accent_wash, half, MINI_CARDS, 0.0, p)
+            load_card(s, mut v, "mem", s.t("Memoria", "Memory"), size_text(now.mem), "", mem_series_mb(s), 64.0, p.second, p.second_wash, half, MINI_CARDS, 0.0, p)
+        }
+        if s.containers.is_empty() {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => look.plain_text(mut v, "text", s.t("Todavía no hay contenedores.", "There are no containers yet."), 12.5, ui.FACE_REGULAR, p.muted) }
+            return
+        }
+        v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+            for c in s.containers { if c.is_active() { mini_row(s, c, p, mut v) } }
+            for c in s.containers { if !c.is_active() { mini_row(s, c, p, mut v) } }
+        }
+    }
+}
+
+fn mini_head(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let up: u64 = 0
+    for c in s.containers { if c.is_active() { up += 1 } }
+    v.row("head", ui.Box { h: .Fixed(MINI_HEAD), gap: 2.0, align: .Center, pad: ui.Insets { left: 14.0, right: 6.0 }, style: v.style(ui.Style { bg: .Some(p.side) }) }) { mut v =>
+        status_dot(mut v, if s.docker_status is .Up { .Some(p.good) } else { .Some(p.bad) }, p)
+        v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
+        look.plain_text(mut v, "title", if s.docker_status is .Up { s.t("$up en ejecución", "$up running") } else { "Docker" }, 13.0, ui.FACE_SEMIBOLD, p.text)
+        v.space()
+        look.icon_button(mut v, "open", s.t("Volver a la ventana grande", "Back to the full window"), look.ICON_EXPAND, 30.0, p.muted, p, .SwapWindow)
+        look.icon_button(mut v, "pin", if s.prefs.pinned { s.t("Dejar de fijar", "Unpin") } else { s.t("Fijar encima de las demás ventanas", "Keep above other windows") }, if s.prefs.pinned { look.ICON_PINNED } else { look.ICON_PIN }, 30.0, if s.prefs.pinned { p.accent } else { p.muted }, p, .TogglePin)
+        v.describe(if s.prefs.pinned { ui.SELECTED } else { 0 }, "")
+        look.icon_button(mut v, "close", s.t("Cerrar Runbay", "Close Runbay"), look.ICON_CLOSE, 30.0, p.muted, p, .CloseApp)
+    }
+    v.on_input { move e => match e.kind {
+        .Down { button, .. } => if button is .Left { .Send(.DragPanel) } else { .Pass }
+        _ => .Pass
+    } }
+}
+
+fn mini_row(s: State, c: Container, p: look.Palette, mut v: ui.View<Msg>) {
+    let on = c.is_active()
+    let use = s.usage_of(c.id)
+    let doing = s.busy_with(c.id).is_some()
+    let name_w = MINI_W - 14.0 * 2.0 - 8.0 - 58.0 - 58.0 - 28.0 - 8.0 * 4.0
+    v.row("m_${c.id}", ui.Box { h: .Fixed(MINI_ROW), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(p.raised.with_alpha(0.6)) }) }) { mut v =>
+        status_dot(mut v, if c.needs_attention() { .Some(p.bad) } else if on { .Some(p.good) } else { .None }, p)
+        v.col("body", ui.Box { w: .Fixed(name_w), gap: 0.0 }) { mut v =>
+            look.fitted_text(mut v, "name", c.service, 12.5, ui.FACE_MEDIUM, if on { p.text } else { p.muted }, name_w)
+            if !c.project.is_empty() { look.fitted_text(mut v, "project", c.project, 11.0, ui.FACE_REGULAR, p.muted, name_w) }
+        }
+        v.space()
+        v.col("cpu", ui.Box { w: .Fixed(58.0), gap: 4.0 }) { mut v =>
+            if use is .Some(u) {
+                look.right_aligned_cell(mut v, "text", cpu_text(u.cpu), 12.0, p.text, 58.0)
+                let part = std.f32.floor(std.num.min(u.cpu, 100.0) / 5.0 + 0.5) / 20.0
+                look.proportion_bar(mut v, "bar", v.spring("part", part, motion.REFLOW), 58.0, 3.0, p.accent, p)
+            }
+        }
+        look.right_aligned_cell(mut v, "mem", if use is .Some(u) { size_text(u.mem) } else { "" }, 12.0, p.text, 58.0)
+        v.row("action", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+            if doing { ui.kit.spinner(mut v, "busy", 12.0, p.accent); return }
+            if on && !(c.phase is .Paused) {
+                look.icon_button(mut v, "stop", s.t("Detener ${c.name}", "Stop ${c.name}"), look.ICON_STOP, 28.0, p.stop, p, .RunVerb { verb: .Stop, on: .Containers([c.id.clone()]) })
+            } else {
+                look.icon_button(mut v, "start", s.t("Iniciar ${c.name}", "Start ${c.name}"), look.ICON_PLAY, 28.0, p.good, p, .RunVerb { verb: .Start, on: .Containers([c.id.clone()]) })
+            }
+        }
+    }
+}

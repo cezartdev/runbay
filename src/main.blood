@@ -1,0 +1,343 @@
+/// Startup, windows and event loop.
+///
+/// - `--engine` runs the engine without windows (`engine.blood`). Otherwise, if the app is already open, that
+///   copy is asked to show itself and this one exits.
+/// - Worker threads never touch the state: they send outcomes and wake the loop.
+/// - The main window and the floating panel replace each other. Both exist for a few frames, so that the new
+///   one has its size and is drawn before the old one goes away.
+/// - Two action workers, so that a slow stop does not hold up the next action.
+namespace runbay
+
+pub fn main() -> u8 {
+    let code: u8 = 0
+    provide { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, proc.Proc, engine.Io, std.tasks.PoolTasks, std.sys.Host } {
+        proc.ensure_min_threads()
+        proc.force_wsl_utf8()
+        if std.os.args().contains("--engine") {
+            run_engine()
+            sys.Win32.exit_process(0)
+        }
+        if tray.reveal_running_instance() { sys.Win32.exit_process(0) }
+        let host = std.sys.Env.var("DOCKER_HOST") ?? ""
+        let desk = DockerSession {
+            pipes: pipe.docker_pipes(.Some(host.clone())), docker_host_forced: host.starts_with("npipe://"), use_own_engine: std.sync.Atomic.new<u64>(if load_prefs().engine is .Runbay { 1 } else { 0 })
+            event_pipe: std.sync.Atomic.new<u64>(0), event_pipe_is_own: std.sync.Atomic.new<u64>(0), hwnd: std.sync.Atomic.new<u64>(0)
+        }
+        let queries = std.sync.Channel.unbounded<Query>()
+        let actions = std.sync.Channel.unbounded<Action>()
+        let outcomes = std.sync.Channel.unbounded<Outcome>()
+        let asks = std.sync.Channel.unbounded<tray.TrayRequest>()
+        let chores = std.sync.Channel.unbounded<installer.Job>()
+        let _ = chores.send(.Survey)
+        let folders = installer.folders()
+        let ui_closer = desktop.new_closer()
+        let corner = tray.TrayIcon { hwnd: std.sync.Atomic.new<u64>(0) }
+        scope {
+            let watch = fork { watcher(desk, outcomes) }
+            let reader = fork { query_worker(desk, queries, outcomes) }
+            let actor_a = fork { action_worker(desk, actions, outcomes) }
+            let actor_b = fork { action_worker(desk, actions, outcomes) }
+            let icon = fork { tray.run(corner, asks, desk.hwnd) }
+            let closer = fork { desktop.run(ui_closer) }
+            let hand = fork { installer.setup_worker(desk, folders, chores, outcomes) }
+            code = window(desk, corner, ui_closer, queries, actions, outcomes, asks, chores)
+            tray.remove_icon(corner)
+            actions.close()
+            actor_a.join_ok()
+            actor_b.join_ok()
+            sys.Win32.exit_process(code.to_u32())
+            queries.close()
+            reader.join_ok()
+            watch.join_ok()
+            icon.join_ok()
+            closer.join_ok()
+            chores.close()
+            hand.join_ok()
+        }
+        std.sync.Channel.release(move queries)
+        std.sync.Channel.release(move actions)
+        std.sync.Channel.release(move outcomes)
+        std.sync.Channel.release(move asks)
+        std.sync.Channel.release(move chores)
+    }
+    code
+}
+
+priv fn run_engine() needs { engine.Io, proc.Proc, sys.Win32, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+    let names: Vec<str> = [engine.PIPE]
+    if !installer.has_desktop(installer.folders()) { names.push(engine.COMMON_PIPE.clone()) }
+    let dir = data_dir()
+    let gateway = engine.HostGateway { listener: std.sync.Atomic.new<u64>(0), port: std.sync.Atomic.new<u64>(0) }
+    let host_calls = std.sync.Channel.unbounded<engine.HostCall>()
+    scope {
+        let one = fork { engine.host_call_worker(gateway, host_calls) }
+        let two = fork { engine.host_call_worker(gateway, host_calls) }
+        let _ = engine.serve(dir, names, gateway, host_calls) { => load_prefs().stop_when_idle }
+        sys.Win32.exit_process(0)
+        one.join_ok()
+        two.join_ok()
+    }
+    std.sync.Channel.release(move host_calls)
+}
+
+@derive(Copy, Eq)
+priv enum Win { Main, Mini, Menu }
+
+priv struct Handles { main: std.sync.Atomic<u64>, mini: std.sync.Atomic<u64>, menu: std.sync.Atomic<u64> }
+
+priv fn is_any_window_visible(handles: Handles) -> bool needs { sys.Win32 } {
+    if handles.mini.load(.Relaxed) != 0 { return true }
+    let main = handles.main.load(.Relaxed)
+    main != 0 && sys.Win32.is_iconic(main) == 0
+}
+
+priv fn paint(hwnd: u64, s: State) needs { sys.Win32 } {
+    let (caption, border) = look.window_frame_colors(s.light, s.prefs.tone)
+    sys.paint_frame(hwnd, caption, border)
+}
+
+const SWAP_WARMUP_FRAMES: u64 = 3
+
+priv fn window(
+    desk: DockerSession, corner: tray.TrayIcon, ui_closer: desktop.UiCloser, queries: std.sync.Channel<Query>, actions: std.sync.Channel<Action>, outcomes: std.sync.Channel<Outcome>, asks: std.sync.Channel<tray.TrayRequest>, chores: std.sync.Channel<installer.Job>
+) -> u8 needs { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, std.sys.Env, std.sys.Fs } {
+    let s = State { prefs: load_prefs(), system_light: sys.is_light_theme(), system_lang: if sys.is_windows_in_spanish() { .Es } else { .En }, autostart: sys.autostart(), docker_host_forced: desk.docker_host_forced }
+    s.apply_prefs()
+    s.panel_mode = s.prefs.open_panel
+    let effects: Vec<Effect> = []
+    let opened = false
+    let handles = Handles { main: std.sync.Atomic.new<u64>(0), mini: std.sync.Atomic.new<u64>(0), menu: std.sync.Atomic.new<u64>(0) }
+    let mini_at = sys.ScreenPoint { x: 0, y: 0 }
+    let moved = false
+    let title_bar_w: f32 = 0.0
+    let main_placement: Option<Vec<u32>> = .None
+    let logo_side: u64 = 0
+    let swap_frames: u64 = 0
+    let frame_colors = look.window_frame_colors(s.light, s.prefs.tone)
+    let edge_drag: Option<sys.EdgeDrag> = .None
+    let main_just_opened = false
+    let arrows = false
+    let needs_front = false
+    let menu_at = sys.ScreenPoint { x: 0, y: 0 }
+    let menu_h: f32 = 0.0
+    let menu_ahead = false
+    let menu_announced = false
+    let runner = ui.app.Runner.open<Win, Msg>()
+    defer runner.close()
+    runner.font(look.ICONS, sys.icon_font(), 2)
+    runner.font(look.THIN_ICONS, sys.icon_font())
+    while runner.next(mut s, { s, mut shell =>
+        let theme: ui.tokens.Theme = if s.light { .Light } else { .Dark }
+        if s.has_main() {
+            shell.window_with(Win.Main, sys.TITLE, ui.app.WindowSpec {
+                kind: .Standard { initial_size: ui.app.Size { w: 1400.0, h: 840.0 }, min: .Some(ui.app.Size { w: 980.0, h: 596.0 }), toolbar: .Unified {}, visible: !s.hidden }
+                theme
+                capacity: 512
+            })
+            shell.on_close(.CloseApp)
+            shell.on_change() { _ => .Resized }
+        }
+        if s.has_mini() {
+            shell.window_with(Win.Mini, sys.MINI_TITLE, ui.app.WindowSpec {
+                kind: .FloatingPanel { size: ui.app.Size { w: MINI_W, h: mini_height(s) }, focus: .Activating, visible: !s.hidden }
+                theme
+                capacity: 256
+            })
+            shell.on_close(.CloseApp)
+        }
+        if s.has_menu() {
+            shell.window_with(Win.Menu, sys.MENU_TITLE, ui.app.WindowSpec {
+                kind: .FloatingPanel { size: ui.app.Size { w: MENU_W, h: menu_height(s) }, focus: .Activating, visible: s.menu_open }
+                theme
+                capacity: 128
+            })
+            shell.on_close(.CloseMenu)
+        }
+        shell.every("clock", std.time.seconds(1), .Tick)
+    }, { id, s, mut v =>
+        opened = true
+        match id {
+            .Main => {
+                if handles.main.load(.Relaxed) == 0 {
+                    let hwnd = sys.own_window(sys.TITLE)
+                    if hwnd != 0 { if s.swapping_windows { sys.make_transparent(hwnd) }; sys.set_up_main(hwnd); handles.main.store(hwnd, .Relaxed); title_bar_w = 0.0; main_just_opened = true }
+                }
+                let main = handles.main.load(.Relaxed)
+                if main != 0 && title_bar_w != v.vp().w {
+                    title_bar_w = v.vp().w
+                    sys.title_bar(main, title_bar_w, TITLE_BAR_H, TITLE_BUTTON_W)
+                }
+                draw_main(s, mut v)
+            }
+            .Mini => {
+                if handles.mini.load(.Relaxed) == 0 {
+                    let hwnd = sys.own_window(sys.MINI_TITLE)
+                    if hwnd != 0 { if s.swapping_windows { sys.make_transparent(hwnd) }; paint(hwnd, s); mini_at = sys.set_up_mini(hwnd, s.prefs.pinned, s.prefs.panel_at); handles.mini.store(hwnd, .Relaxed) }
+                }
+                draw_mini(s, mut v)
+            }
+            .Menu => {
+                if handles.menu.load(.Relaxed) == 0 {
+                    let hwnd = sys.own_window(sys.MENU_TITLE)
+                    if hwnd != 0 { paint(hwnd, s); menu_h = menu_height(s); sys.place_menu(hwnd, menu_at, MENU_W, menu_h); handles.menu.store(hwnd, .Relaxed) }
+                }
+                draw_menu(s, mut v)
+            }
+        }
+    }, { mut s, move msg, mut cmds =>
+        if msg is .Tick {
+            if (s.hidden || !is_any_window_visible(handles)) && !s.menu_open { return }
+            s.system_light = sys.is_light_theme()
+            s.apply_prefs()
+        }
+        let big = !s.panel_mode
+        update(mut s, move msg, mut cmds, mut effects)
+        if menu_announced && !s.menu_open { menu_announced = false; sys.announce_menu(handles.menu.load(.Relaxed), false) }
+        if big && s.panel_mode && !s.swapping_windows { main_placement = sys.placement(handles.main.load(.Relaxed)) }
+    }) {
+        let changed = false
+        s.clock = sys.time_of_day()
+        ui_closer.enabled.store(if s.prefs.hide_desktop_ui && (!s.uses_own_engine() || (s.setup_job is .Some(job) && job is .Import { .. })) { 1 } else { 0 }, .Release)
+        desk.switch_engine(s.uses_own_engine())
+        while outcomes.try_recv() is .Ok(got) {
+            receive(mut s, move got, mut effects)
+            changed = true
+        }
+        while asks.try_recv() is .Ok(ask) {
+            let msg: Msg = match ask { .Open => .Reveal(.Last), .Menu(_) => .OpenMenu }
+            if ask is .Menu(at) { menu_at = at; menu_h = 0.0; menu_ahead = false; s.system_light = sys.is_light_theme(); s.apply_prefs() }
+            runner.send(mut s, if s.has_main() { Win.Main } else { .Mini }, move msg) { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds, mut effects) }
+            changed = true
+        }
+        if changed { runner.invalidate_all() }
+        if !s.has_main() { handles.main.store(0, .Relaxed) }
+        if !s.has_mini() { handles.mini.store(0, .Relaxed) }
+        if !s.has_menu() { handles.menu.store(0, .Relaxed) }
+        let popup = handles.menu.load(.Relaxed)
+        if menu_announced != (s.menu_open && popup != 0) {
+            menu_announced = !menu_announced
+            sys.announce_menu(popup, menu_announced)
+        }
+        if s.menu_open && popup != 0 {
+            if menu_h != menu_height(s) { menu_h = menu_height(s); paint(popup, s); sys.place_menu(popup, menu_at, MENU_W, menu_h) }
+            if sys.Win32.foreground() == popup {
+                menu_ahead = true
+            } else if menu_ahead {
+                s.menu_open = false
+                runner.invalidate_all()
+            } else if sys.Win32.is_visible(popup) != 0 { sys.bring_to_front(popup) }
+        }
+        let shown = handles.main.load(.Relaxed)
+        if main_just_opened {
+            main_just_opened = false
+            if !s.swapping_windows && main_placement is .Some(place) { sys.restore(shown, place) }
+        }
+        if shown == 0 { edge_drag = .None } else {
+            if edge_drag is .None { edge_drag = sys.started_edge_drag(shown) }
+            if edge_drag is .Some(q) && !sys.follow_edge_drag(shown, q) { edge_drag = .None }
+        }
+        let wide = s.over_column_edge || s.column_drag is .Some(_)
+        if arrows != wide {
+            arrows = wide
+            let _ = runner.with_window(Win.Main) { mut w => { let _ = w.set_cursor(if wide { .ResizeEW } else { .Default }) } }
+        }
+        let side = if shown == 0 { 0 } else { sys.points_to_pixels(shown, LOGO_SIZE) }
+        if side != logo_side {
+            logo_side = side
+            s.logo = .None
+            let pixels: Vec<u8> = if side == 0 { [] } else { sys.icon_pixels(side) }
+            if !pixels.is_empty() { let _ = runner.with_window(Win.Main) { mut w => s.logo = .Some(w.upload_image(pixels, side, side)) } }
+            runner.invalidate_all()
+        }
+        let mini = handles.mini.load(.Relaxed)
+        let wanted = look.window_frame_colors(s.light, s.prefs.tone)
+        if frame_colors != wanted {
+            frame_colors = wanted
+            if mini != 0 { paint(mini, s) }
+            if popup != 0 { paint(popup, s) }
+        }
+        if mini != 0 && !s.swapping_windows && sys.Win32.is_iconic(mini) == 0 && sys.window_position(mini) is .Some(at) && at != mini_at {
+            mini_at = at
+            moved = true
+        } else if moved {
+            moved = false
+            s.prefs.panel_at = .Some(mini_at)
+            effects.push(.Save)
+        }
+        if s.swapping_windows && handles.main.load(.Relaxed) != 0 && mini != 0 {
+            if swap_frames == 0 && !s.panel_mode && main_placement is .Some(place) { sys.restore(handles.main.load(.Relaxed), place) }
+            swap_frames += 1
+            if swap_frames > SWAP_WARMUP_FRAMES {
+                swap_frames = 0
+                let main = handles.main.load(.Relaxed)
+                if s.panel_mode {
+                    main_placement = sys.placement(main)
+                    sys.swap_windows(main, mini)
+                    handles.main.store(0, .Relaxed)
+                } else {
+                    sys.swap_windows(mini, main)
+                    handles.mini.store(0, .Relaxed)
+                }
+                s.swapping_windows = false
+            }
+            runner.invalidate_all()
+            runner.wake_now()
+        }
+        let main = handles.main.load(.Relaxed)
+        desk.hwnd.store(if main != 0 { main } else { handles.mini.load(.Relaxed) }, .Release)
+        for e in move std.mem.take(mut effects) {
+            match move e {
+                .Ask(q) => { let _ = queries.send(move q) }
+                .Run(a) => { let _ = actions.send(move a) }
+                .Open(url) => {
+                    if url == DOCKER_DESKTOP_URL { ui_closer.allow_ui() }
+                    sys.open_url(url)
+                }
+                .Copy(text) => { let _ = runner.with_window(Win.Main) { mut w => { let _ = w.clipboard_write(text) } } }
+                .Power(what) => {
+                    let verb = match what { .Start => "start", .Stop => "stop", .Restart => "restart" }
+                    if s.prefs.hide_desktop_ui && what is .Restart { let _ = desktop.close_ui() }
+                    if !(what is .Stop) { ui_closer.expect_startup() }
+                    if !sys.docker_desktop(verb) {
+                        ui_closer.allow_ui()
+                        s.docker_status = if what is .Start { .Down } else { .Up }
+                        s.notice = s.t("No se encontró el programa docker.", "The docker program was not found.")
+                        runner.invalidate_all()
+                    }
+                }
+                .Setup(job) => {
+                    if job is .Import { .. } { ui_closer.expect_startup() }
+                    let _ = chores.send(job)
+                }
+                .InstallWsl => {
+                    let old = s.setup_error is .Some(why) && why is .OldWsl
+                    if sys.launch_as_admin("wsl.exe", if old { "--update" } else { "--install --no-distribution" }) {
+                        s.setup_error = .None
+                        s.notice = ""
+                        s.setup_message = s.t("Cuando termine, puede que haya que reiniciar Windows. Después, elige otra vez el motor.", "When it finishes you may have to restart Windows. Then choose the engine again.")
+                    }
+                    runner.invalidate_all()
+                }
+                .Save => if !save_prefs(s.prefs) {
+                    s.notice = s.t("No se pudo guardar la configuración: se perderá al cerrar.", "The settings could not be saved: they will be lost on exit.")
+                    runner.invalidate_all()
+                }
+                .Autostart(on) => if !sys.set_autostart(on) {
+                    s.autostart = !on
+                    s.notice = s.t("Windows no dejó cambiar los programas de inicio.", "Windows did not allow changing the startup programs.")
+                    runner.invalidate_all()
+                }
+                .Pin(on) => { let _ = runner.with_window(Win.Mini) { mut w => { let _ = w.set_window_level(if on { .Floating } else { .Normal }) } } }
+                .DragPanel => if mini != 0 { sys.start_window_drag(mini) }
+                .BringToFront => needs_front = true
+            }
+        }
+        let seen = if s.panel_mode { mini } else { main }
+        if needs_front && (s.swapping_windows || (seen != 0 && sys.Win32.is_visible(seen) != 0)) {
+            needs_front = false
+            if !s.swapping_windows { sys.bring_to_front(seen) }
+        }
+    }
+    if moved { s.prefs.panel_at = .Some(mini_at); let _ = save_prefs(s.prefs) }
+    if opened { 0 } else { 2 }
+}

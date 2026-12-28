@@ -1,0 +1,112 @@
+/// The logs panel. It only draws the rows that are visible, counted from the end.
+///
+/// Rows are measured in bytes and are only cut at the start of a UTF-8 character.
+namespace runbay
+
+const LOG_SIZE: f32 = 12.0
+const LOG_ROW: f32 = 18.0
+const LOG_HEAD: f32 = 46.0
+const LOG_PAD: f32 = 14.0
+
+@derive(Copy, Eq, Show)
+pub struct LogRow {
+    pub line: u64
+    pub from: u64
+    pub to: u64
+}
+
+priv fn is_char_start(b: u8) -> bool { (b & 0xc0) != 0x80 }
+
+priv fn row_count(line: str, cols: u64) -> u64 {
+    if line.len() <= cols { return 1 }
+    let chars: u64 = 0
+    for i in 0..line.len() { if is_char_start(line.byte(i)) { chars += 1 } }
+    std.num.max((chars + cols - 1) / cols, 1)
+}
+
+pub fn total_rows(lines: Vec<str>, cols: u64) -> u64 {
+    let n: u64 = 0
+    for line in lines { n += row_count(line, cols) }
+    n
+}
+
+pub fn visible_rows(lines: Vec<str>, cols: u64, back: u64, room: u64) -> Vec<LogRow> {
+    let out: Vec<LogRow> = []
+    let skip = back
+    let i = lines.len()
+    while i > 0 && out.len() < room {
+        i -= 1
+        let count = row_count(lines[i], cols)
+        if skip >= count { skip -= count; continue }
+        let rows = split_rows(i, lines[i], cols)
+        let r = rows.len() - skip
+        skip = 0
+        while r > 0 && out.len() < room {
+            r -= 1
+            out.push(rows[r])
+        }
+    }
+    out.reverse()
+    out
+}
+
+priv fn split_rows(line: u64, text: str, cols: u64) -> Vec<LogRow> {
+    let rows: Vec<LogRow> = []
+    let from: u64 = 0
+    let chars: u64 = 0
+    for i in 0..text.len() {
+        if !is_char_start(text.byte(i)) { continue }
+        if chars == cols { rows.push(LogRow { line, from, to: i }); from = i; chars = 0 }
+        chars += 1
+    }
+    rows.push(LogRow { line, from, to: text.len() })
+    rows
+}
+
+fn logs_panel(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let .Some(at) = s.find(s.logs_container) else { return }
+    let c = s.containers[at].clone()
+    let char_w = std.num.max(v.measure_text("0000000000", ui.Font.sized(LOG_SIZE, ui.FACE_MONO)) / 10.0, 1.0)
+    let cols = std.num.max((w - LOG_PAD * 2.0) / char_w, 10.0).to_u64()
+    let body_h = h - LOG_HEAD - 1.0
+    let room = std.num.max((body_h - 12.0) / LOG_ROW, 1.0).to_u64()
+    let total = total_rows(s.logs, cols)
+    let most = if total > room { total - room } else { 0 }
+    let back = std.num.min(s.logs_scrolled_back, most)
+    v.col("logs", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true, ..look.panel_style(p) }) }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(LOG_HEAD), gap: 8.0, align: .Center, pad: ui.Insets { left: LOG_PAD, right: 7.0 } }) { mut v =>
+            look.fitted_text(mut v, "name", c.name, 13.5, ui.FACE_SEMIBOLD, p.text, w * 0.45)
+            let note = if !c.is_active() { s.t("Detenido", "Stopped") } else if back > 0 { s.t("En pausa mientras lees más arriba", "Paused while you read further up") } else { s.t("En vivo", "Live") }
+            look.plain_text(mut v, "note", note, 12.0, ui.FACE_REGULAR, p.muted)
+            v.space()
+            if back > 0 { look.button(mut v, "end", s.t("Ir al final", "Jump to end"), .Plain, p, .ScrollLogs(0)) }
+            if !s.logs.is_empty() { look.button(mut v, "copy", s.t("Copiar", "Copy"), .Ghost, p, .CopyLogs) }
+            look.icon_button(mut v, "close", s.t("Cerrar los logs", "Close logs"), look.ICON_CLOSE, ROW_BUTTON, p.muted, p, .CloseLogs)
+        }
+        look.hairline(mut v, "line", p)
+        if s.logs.is_empty() {
+            let text = if s.logs_ready { s.t("Este contenedor no ha escrito nada.", "This container has not written anything.") } else { s.t("Leyendo…", "Reading…") }
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => look.plain_text(mut v, "text", text, 13.0, ui.FACE_REGULAR, p.muted) }
+            return
+        }
+        v.col("body", ui.Box { h: .Fill, pad: ui.Insets.xy(LOG_PAD, 6.0) }) { mut v =>
+            let st = v.style(ui.Style { font: ui.Font.sized(LOG_SIZE, ui.FACE_MONO), color: .Some(p.text) })
+            let rows = visible_rows(s.logs, cols, back, room)
+            for i in 0..rows.len() {
+                let r = rows[i]
+                v.text_box("r$i", s.logs[r.line][r.from..r.to], .Fill, .Fixed(LOG_ROW), st)
+            }
+        }
+        v.on_input { move e => match e.kind {
+            .Wheel { dy, .. } => {
+                let steps = std.num.max((dy.abs() + LOG_ROW / 2.0) / LOG_ROW, 1.0).to_u64()
+                let next = if dy < 0.0 { std.num.min(back + steps, most) } else if back > steps { back - steps } else { 0 }
+                if next == back { .Take } else { .Send(.ScrollLogs(next)) }
+            }
+            _ => .Pass
+        } }
+        v.key(.PageUp, ui.Mods {}, .ScrollLogs(std.num.min(back + room, most)))
+        v.key(.PageDown, ui.Mods {}, .ScrollLogs(if back > room { back - room } else { 0 }))
+        v.key(.End, ui.Mods {}, .ScrollLogs(0))
+    }
+}

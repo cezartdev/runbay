@@ -1,0 +1,447 @@
+/// What the app asks Windows directly.
+///
+/// - Windows structures are passed as arrays of words, in the order of their fields; `POINT` goes by value,
+///   packed in 64 bits.
+/// - Windows does not let the app's loop run while it resizes a window, and the background would show instead
+///   of the interface. So the main window's edges are moved by the app: `main_proc` notes the edge and
+///   `follow_edge_drag` moves it, right after Windows composes a frame.
+/// - Windows only animates windows with a caption, a system menu and a minimize box, so `swap_windows` adds
+///   them for the animation and removes only what it added.
+/// - The hidden icons flyout stays open while a menu is open, but Windows has to be told that there is one.
+/// - `ShellExecute` returns more than 32 when it could start the program.
+namespace runbay.sys
+
+pub const TITLE: str = "Runbay"
+pub const MINI_TITLE: str = "Runbay · Panel"
+pub const MENU_TITLE: str = "Runbay · Menu"
+
+const DWMWA_CORNERS: u32 = 33
+const DWMWCP_ROUND: u32 = 2
+const DWMWA_BORDER_COLOR: u32 = 34
+const DWMWA_CAPTION_COLOR: u32 = 35
+const HKEY_CURRENT_USER: u64 = 0xFFFFFFFF80000001
+const HKEY_LOCAL_MACHINE: u64 = 0xFFFFFFFF80000002
+const RRF_RT_REG_SZ: u32 = 2
+const RRF_RT_REG_DWORD: u32 = 16
+const REG_SZ: u32 = 1
+const ERROR_FILE_NOT_FOUND: i32 = 2
+const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+const RUN_NAME: str = "Runbay"
+const PRIMARY_LANG_MASK: u16 = 0x3ff
+const LANG_SPANISH: u16 = 0x0a
+const SW_HIDE: i32 = 0
+const SW_SHOWNORMAL: i32 = 1
+const SW_SHOWMINNOACTIVE: i32 = 7
+const SW_SHOWNA: i32 = 8
+const SW_RESTORE: i32 = 9
+const GWL_STYLE: i32 = -16
+const WS_FRAMED: u64 = 0xCA0000
+const WM_NCCALCSIZE: u32 = 0x83
+const WM_NCPAINT: u32 = 0x85
+const WM_NCACTIVATE: u32 = 0x86
+const DWMWA_TRANSITIONS_OFF: u32 = 3
+const IMAGE_ICON: u32 = 1
+const GWL_EXSTYLE: i32 = -20
+const WS_EX_TOOLWINDOW: u64 = 0x80
+const WS_EX_APPWINDOW: u64 = 0x40000
+const WS_EX_LAYERED: u64 = 0x80000
+const LWA_ALPHA: u32 = 2
+const SWP_FRAME_ONLY: u32 = 0x37
+const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042
+const SWP_NOSIZE_NOACTIVATE: u32 = 0x11
+const HWND_TOPMOST: u64 = 0xFFFFFFFFFFFFFFFF
+const HWND_NOTOPMOST: u64 = 0xFFFFFFFFFFFFFFFE
+const SPI_GETWORKAREA: u32 = 0x30
+const WM_NCLBUTTONDOWN: u32 = 0xA1
+const HTCAPTION: u64 = 2
+const HT_FIRST_EDGE: u64 = 10
+const HT_LAST_EDGE: u64 = 17
+const WM_GETMINMAXINFO: u32 = 0x24
+const VK_LBUTTON: i32 = 1
+const SWP_NOZORDER_NOACTIVATE: u32 = 0x14
+const MONITOR_NEAREST: u32 = 2
+const EVENT_MENU_OPEN: u32 = 6
+const EVENT_MENU_CLOSED: u32 = 7
+const OBJID_CLIENT: i32 = -4
+
+@target(os: "windows")
+pub shareable extern service Win32 {
+    fn create_file(@ptr name: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn read_file(file: u64, @ptr mut into: [u8], len: u32, mut got: u32, overlapped: u64) -> i32 = "ReadFile";
+    fn write_file(file: u64, @ptr bytes: [u8], len: u32, mut sent: u32, overlapped: u64) -> i32 = "WriteFile";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn wait_pipe(@ptr name: [u16], timeout_ms: u32) -> i32 = "WaitNamedPipeW";
+    fn exit_process(code: u32) = "ExitProcess";
+    fn process_id() -> u32 = "GetCurrentProcessId";
+    fn find_window(parent: u64, after: u64, class: u64, @ptr title: [u16]) -> u64 = "FindWindowExW";
+    fn window_thread(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    fn post_message(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> i32 = "PostMessageW";
+    fn is_iconic(hwnd: u64) -> i32 = "IsIconic";
+    fn placement(hwnd: u64, @ptr mut place: [u32]) -> i32 = "GetWindowPlacement";
+    fn set_placement(hwnd: u64, @ptr place: [u32]) -> i32 = "SetWindowPlacement";
+    fn set_layered(hwnd: u64, key: u32, alpha: u32, flags: u32) -> i32 = "SetLayeredWindowAttributes";
+    fn pause(ms: u32) = "Sleep";
+    fn local_time(@ptr mut time: [u16]) = "GetLocalTime";
+    fn module(name: u64) -> u64 = "GetModuleHandleW";
+    fn dpi(hwnd: u64) -> u32 = "GetDpiForWindow";
+    fn load_image(module: u64, id: u64, kind: u32, w: i32, h: i32, flags: u32) -> u64 = "LoadImageW";
+    fn icon_info(icon: u64, @ptr mut info: [u64]) -> i32 = "GetIconInfo";
+    fn screen_dc(hwnd: u64) -> u64 = "GetDC";
+    fn drop_dc(hwnd: u64, dc: u64) -> i32 = "ReleaseDC";
+    fn bitmap_bits(dc: u64, bitmap: u64, from: u32, rows: u32, @ptr mut bits: [u8], @ptr mut head: [i32], usage: u32) -> i32 = "GetDIBits";
+    fn drop_object(object: u64) -> i32 = "DeleteObject";
+    fn drop_icon(icon: u64) -> i32 = "DestroyIcon";
+    fn wrap(hwnd: u64, proc: std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>, id: u64, data: u64) -> i32 = "SetWindowSubclass";
+    fn wrapped(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> u64 = "DefSubclassProc";
+    @c_symbol("runbay_panel_proc")
+    fn panel_proc() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>
+    @c_symbol("runbay_main_proc")
+    fn main_proc() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>
+    fn wrap_data(hwnd: u64, proc: std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>, id: u64, mut data: u64) -> i32 = "GetWindowSubclass";
+    fn next_frame() -> i32 = "DwmFlush";
+    fn set_capture(hwnd: u64) -> u64 = "SetCapture";
+    fn release_capture() -> i32 = "ReleaseCapture";
+    fn key_state(key: i32) -> i16 = "GetKeyState";
+    fn cursor(@ptr mut at: [i32]) -> i32 = "GetCursorPos";
+    fn ask_limits(hwnd: u64, message: u32, wparam: u64, @ptr mut limits: [i32]) -> u64 = "SendMessageW";
+    fn foreground() -> u64 = "GetForegroundWindow";
+    fn tell(event: u32, hwnd: u64, object: i32, child: i32) = "NotifyWinEvent";
+    fn is_visible(hwnd: u64) -> i32 = "IsWindowVisible";
+    fn monitor_info(monitor: u64, @ptr mut info: [i32]) -> i32 = "GetMonitorInfoW";
+    fn window_rect(hwnd: u64, @ptr mut rect: [i32]) -> i32 = "GetWindowRect";
+    fn set_window_pos(hwnd: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn show_window(hwnd: u64, how: i32) -> i32 = "ShowWindow";
+    fn set_foreground(hwnd: u64) -> i32 = "SetForegroundWindow";
+    fn system_rect(action: u32, param: u32, @ptr mut rect: [i32], save: u32) -> i32 = "SystemParametersInfoW";
+    fn window_long(hwnd: u64, index: i32) -> u64 = "GetWindowLongPtrW";
+    fn set_window_long(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
+    fn set_attribute(hwnd: u64, attribute: u32, @ptr value: [u32], size: u32) -> i32 = "DwmSetWindowAttribute";
+    fn shell_execute(hwnd: u64, verb: u64, @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW";
+    fn shell_execute_as(hwnd: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW";
+    fn reg_text(key: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut text: [u16], mut size: u32) -> i32 = "RegGetValueW";
+    fn tell_all(hwnd: u64, message: u32, wparam: u64, @ptr what: [u16], flags: u32, ms: u32, result: u64) -> u64 = "SendMessageTimeoutW";
+    fn cancel(file: u64, overlapped: u64) -> i32 = "CancelIoEx";
+    fn reg_value(key: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, kind: u64, mut value: u32, mut size: u32) -> i32 = "RegGetValueW";
+    fn set_reg_value(key: u64, @ptr path: [u16], @ptr name: [u16], kind: u32, @ptr data: [u16], size: u32) -> i32 = "RegSetKeyValueW";
+    fn delete_reg_value(key: u64, @ptr path: [u16], @ptr name: [u16]) -> i32 = "RegDeleteKeyValueW";
+    fn module_file(module: u64, @ptr mut path: [u16], len: u32) -> u32 = "GetModuleFileNameW";
+    fn ui_language() -> u16 = "GetUserDefaultUILanguage";
+    fn monitor_at(point: i64, flags: u32) -> u64 = "MonitorFromPoint";
+    fn set_titlebar(hwnd: u64, height: f32, flags: u32, @ptr free: [f32], count: u32) -> u32 = "blood_win_set_titlebar";
+}
+
+pub fn utf16z(text: str) -> Vec<u16> {
+    let out = std.utf16.utf8_to_utf16(text)
+    out.push(0)
+    out
+}
+
+pub fn own_window(name: str) -> u64 needs { Win32 } {
+    let title = utf16z(name)
+    let own = Win32.process_id()
+    let hwnd = Win32.find_window(0, 0, 0, title)
+    while hwnd != 0 {
+        let pid: u32 = 0
+        let _ = Win32.window_thread(hwnd, mut pid)
+        if pid == own { return hwnd }
+        hwnd = Win32.find_window(0, hwnd, 0, title)
+    }
+    0
+}
+
+pub fn wake(hwnd: u64) needs { Win32 } {
+    if hwnd != 0 { let _ = Win32.post_message(hwnd, 0, 0, 0) }
+}
+
+fn to_colorref(rgb: u32) -> u32 {
+    ((rgb & 0xff) << 16) | (rgb & 0xff00) | (rgb >> 16)
+}
+
+pub fn paint_frame(hwnd: u64, caption: u32, border: u32) needs { Win32 } {
+    let _ = Win32.set_attribute(hwnd, DWMWA_CAPTION_COLOR, [to_colorref(caption)], 4)
+    let _ = Win32.set_attribute(hwnd, DWMWA_BORDER_COLOR, [to_colorref(border)], 4)
+}
+
+pub const CAPTION_BUTTONS: f32 = 138.0
+
+pub fn title_bar(hwnd: u64, width: f32, height: f32, free: f32) needs { Win32 } {
+    let _ = Win32.set_titlebar(hwnd, height, 0, [width - CAPTION_BUTTONS - free, 0.0, free, height], 1)
+}
+
+@derive(Copy, Eq, Show)
+pub struct ScreenPoint { pub x: i32, pub y: i32 }
+
+pub fn window_position(hwnd: u64) -> Option<ScreenPoint> needs { Win32 } {
+    let r: Vec<i32> = [0, 0, 0, 0]
+    if Win32.window_rect(hwnd, mut r) == 0 { return .None }
+    .Some(ScreenPoint { x: r[0], y: r[1] })
+}
+
+pub fn set_up_mini(hwnd: u64, pinned: bool, at: Option<ScreenPoint>) -> ScreenPoint needs { Win32 } {
+    let _ = Win32.set_attribute(hwnd, DWMWA_CORNERS, [DWMWCP_ROUND], 4)
+    let _ = Win32.wrap(hwnd, Win32.panel_proc(), 1, 0)
+    let _ = Win32.show_window(hwnd, SW_HIDE)
+    let _ = Win32.set_window_long(hwnd, GWL_EXSTYLE, (Win32.window_long(hwnd, GWL_EXSTYLE) & (WS_EX_TOOLWINDOW ^ 0xFFFFFFFFFFFFFFFF)) | WS_EX_APPWINDOW)
+    let area: Vec<i32> = [0, 0, 0, 0]
+    let own: Vec<i32> = [0, 0, 0, 0]
+    let _ = Win32.system_rect(SPI_GETWORKAREA, 0, mut area, 0)
+    let _ = Win32.window_rect(hwnd, mut own)
+    let to = ScreenPoint { x: area[2] - (own[2] - own[0]) - 16, y: area[1] + 16 }
+    if at is .Some(old) && on_screen(old.x + (own[2] - own[0]) / 2, old.y + 20) { to = old }
+    let _ = Win32.set_window_pos(hwnd, if pinned { HWND_TOPMOST } else { HWND_NOTOPMOST }, to.x, to.y, 0, 0, SWP_NOSIZE_NOACTIVATE)
+    let _ = Win32.show_window(hwnd, SW_SHOWNA)
+    to
+}
+
+pub fn cursor_position() -> ScreenPoint needs { Win32 } {
+    let at: Vec<i32> = [0, 0]
+    let _ = Win32.cursor(mut at)
+    ScreenPoint { x: at[0], y: at[1] }
+}
+
+pub fn place_menu(hwnd: u64, at: ScreenPoint, w: f32, h: f32) needs { Win32 } {
+    let info = Vec.filled<i32>(10, 0)
+    info[0] = 40
+    let _ = Win32.monitor_info(Win32.monitor_at(packed_point(at.x, at.y), MONITOR_NEAREST), mut info)
+    let free = [info[5], info[6], info[7], info[8]]
+    let (pw, ph) = (points_to_pixels(hwnd, w).to_i32(), points_to_pixels(hwnd, h).to_i32())
+    let x = std.num.max(std.num.min(at.x, free[2] - pw - MENU_MARGIN), free[0] + MENU_MARGIN)
+    let y = std.num.max(std.num.min(if at.y - ph >= free[1] { at.y - ph } else { at.y }, free[3] - ph - MENU_MARGIN), free[1] + MENU_MARGIN)
+    let _ = Win32.set_window_pos(hwnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE_NOACTIVATE)
+}
+
+pub fn announce_menu(hwnd: u64, open: bool) needs { Win32 } {
+    if hwnd != 0 { Win32.tell(if open { EVENT_MENU_OPEN } else { EVENT_MENU_CLOSED }, hwnd, OBJID_CLIENT, 0) }
+}
+
+const MENU_MARGIN: i32 = 8
+
+priv fn packed_point(x: i32, y: i32) -> i64 { (y.to_i64() << 32) | (x.to_i64() & 0xFFFFFFFF) }
+
+priv fn on_screen(x: i32, y: i32) -> bool needs { Win32 } {
+    Win32.monitor_at(packed_point(x, y), 0) != 0
+}
+
+pub fn placement(hwnd: u64) -> Option<Vec<u32>> needs { Win32 } {
+    let place = Vec.filled<u32>(PLACEMENT_WORDS, 0)
+    place[0] = PLACEMENT_WORDS.to_u32() * 4
+    if Win32.placement(hwnd, mut place) == 0 { .None } else { .Some(place) }
+}
+
+pub fn restore(hwnd: u64, place: Vec<u32>) needs { Win32 } { let _ = Win32.set_placement(hwnd, place) }
+
+const PLACEMENT_WORDS: u64 = 11
+
+priv fn set_alpha(hwnd: u64, part: f32) needs { Win32 } {
+    let _ = Win32.set_layered(hwnd, 0, (part * 255.0).to_u32(), LWA_ALPHA)
+}
+
+priv fn set_layered(hwnd: u64, on: bool) needs { Win32 } {
+    let style = Win32.window_long(hwnd, GWL_EXSTYLE)
+    let _ = Win32.set_window_long(hwnd, GWL_EXSTYLE, if on { style | WS_EX_LAYERED } else { style & (WS_EX_LAYERED ^ 0xFFFFFFFFFFFFFFFF) })
+}
+
+pub fn make_transparent(hwnd: u64) needs { Win32 } {
+    set_layered(hwnd, true)
+    set_alpha(hwnd, 0.0)
+}
+
+const SWAP_ANIMATION_MS: u32 = 260
+
+pub fn swap_windows(old: u64, new: u64) needs { Win32 } {
+    let styles = (Win32.window_long(old, GWL_STYLE), Win32.window_long(new, GWL_STYLE))
+    set_frame_style(old, styles.0 | WS_FRAMED)
+    set_frame_style(new, styles.1 | WS_FRAMED)
+    let _ = Win32.set_attribute(new, DWMWA_TRANSITIONS_OFF, [1], 4)
+    let _ = Win32.show_window(new, SW_SHOWMINNOACTIVE)
+    let _ = Win32.set_attribute(new, DWMWA_TRANSITIONS_OFF, [0], 4)
+    set_alpha(new, 1.0)
+    set_layered(new, false)
+    let _ = Win32.show_window(new, SW_RESTORE)
+    let _ = Win32.set_foreground(new)
+    let _ = Win32.show_window(old, SW_SHOWMINNOACTIVE)
+    let wants: Vec<i32> = [1, 0, 0, 0]
+    let _ = Win32.system_rect(SPI_GETCLIENTAREAANIMATION, 0, mut wants, 0)
+    if wants[0] != 0 { Win32.pause(SWAP_ANIMATION_MS) }
+    set_frame_style(new, Win32.window_long(new, GWL_STYLE) & ((WS_FRAMED & (styles.1 ^ 0xFFFFFFFFFFFFFFFF)) ^ 0xFFFFFFFFFFFFFFFF))
+}
+
+priv fn set_frame_style(hwnd: u64, style: u64) needs { Win32 } {
+    if Win32.window_long(hwnd, GWL_STYLE) == style { return }
+    let _ = Win32.set_window_long(hwnd, GWL_STYLE, style)
+    let _ = Win32.set_window_pos(hwnd, 0, 0, 0, 0, 0, SWP_FRAME_ONLY)
+}
+
+@c_fn("runbay_panel_proc")
+pub fn panel_proc(hwnd: u64, message: u32, wparam: u64, lparam: u64, _id: u64, _data: u64) -> u64 needs { Win32 } {
+    if message == WM_NCCALCSIZE || message == WM_NCPAINT { return 0 }
+    Win32.wrapped(hwnd, message, wparam, if message == WM_NCACTIVATE { 0xFFFFFFFFFFFFFFFF } else { lparam })
+}
+
+pub struct EdgeDrag { edge: u64, rect: Vec<i32>, at: ScreenPoint, least: (i32, i32) }
+
+@c_fn("runbay_main_proc")
+pub fn main_proc(hwnd: u64, message: u32, wparam: u64, lparam: u64, id: u64, _data: u64) -> u64 needs { Win32 } {
+    if message == WM_NCLBUTTONDOWN && wparam >= HT_FIRST_EDGE && wparam <= HT_LAST_EDGE {
+        let _ = Win32.wrap(hwnd, Win32.main_proc(), id, wparam)
+        let _ = Win32.set_capture(hwnd)
+        return 0
+    }
+    Win32.wrapped(hwnd, message, wparam, lparam)
+}
+
+pub fn set_up_main(hwnd: u64) needs { Win32 } { let _ = Win32.wrap(hwnd, Win32.main_proc(), 1, 0) }
+
+pub fn started_edge_drag(hwnd: u64) -> Option<EdgeDrag> needs { Win32 } {
+    let edge: u64 = 0
+    if Win32.wrap_data(hwnd, Win32.main_proc(), 1, mut edge) == 0 || edge == 0 { return .None }
+    let _ = Win32.wrap(hwnd, Win32.main_proc(), 1, 0)
+    let rect: Vec<i32> = [0, 0, 0, 0]
+    let _ = Win32.window_rect(hwnd, mut rect)
+    let limits: Vec<i32> = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Win32.ask_limits(hwnd, WM_GETMINMAXINFO, 0, mut limits)
+    .Some(EdgeDrag { edge, rect, at: cursor_position(), least: (limits[6], limits[7]) })
+}
+
+pub fn follow_edge_drag(hwnd: u64, q: EdgeDrag) -> bool needs { Win32 } {
+    if Win32.key_state(VK_LBUTTON) >= 0 { let _ = Win32.release_capture(); return false }
+    let now = cursor_position()
+    let to = dragged_rect(q, now.x - q.at.x, now.y - q.at.y)
+    let is: Vec<i32> = [0, 0, 0, 0]
+    let _ = Win32.window_rect(hwnd, mut is)
+    if is != to {
+        let _ = Win32.next_frame()
+        let _ = Win32.set_window_pos(hwnd, 0, to[0], to[1], to[2] - to[0], to[3] - to[1], SWP_NOZORDER_NOACTIVATE)
+    }
+    true
+}
+
+fn dragged_rect(q: EdgeDrag, dx: i32, dy: i32) -> Vec<i32> {
+    let r = q.rect.clone()
+    if q.edge == 10 || q.edge == 13 || q.edge == 16 { r[0] = std.num.min(r[0] + dx, r[2] - q.least.0) }
+    if q.edge == 11 || q.edge == 14 || q.edge == 17 { r[2] = std.num.max(r[2] + dx, r[0] + q.least.0) }
+    if q.edge == 12 || q.edge == 13 || q.edge == 14 { r[1] = std.num.min(r[1] + dy, r[3] - q.least.1) }
+    if q.edge == 15 || q.edge == 16 || q.edge == 17 { r[3] = std.num.max(r[3] + dy, r[1] + q.least.1) }
+    r
+}
+
+pub fn bring_to_front(hwnd: u64) needs { Win32 } {
+    if hwnd == 0 { return }
+    if Win32.is_iconic(hwnd) != 0 { let _ = Win32.show_window(hwnd, SW_RESTORE) }
+    let _ = Win32.set_foreground(hwnd)
+}
+
+pub fn points_to_pixels(hwnd: u64, points: f32) -> u64 needs { Win32 } {
+    std.f32.floor(points * Win32.dpi(hwnd).to_f32() / 96.0 + 0.5).to_u64()
+}
+
+pub fn icon_pixels(side: u64) -> Vec<u8> needs { Win32 } {
+    let px = side.to_i32()
+    let icon = Win32.load_image(Win32.module(0), 1, IMAGE_ICON, px, px, 0)
+    if icon == 0 { return [] }
+    let info: Vec<u64> = [0, 0, 0, 0]
+    let bits = Vec.filled<u8>(side * side * 4, 0)
+    let rows: i32 = 0
+    if Win32.icon_info(icon, mut info) != 0 {
+        let head: Vec<i32> = [40, px, -px, 0x200001, 0, 0, 0, 0, 0, 0, 0, 0]
+        let dc = Win32.screen_dc(0)
+        rows = Win32.bitmap_bits(dc, info[3], 0, side.to_u32(), mut bits, mut head, 0)
+        let _ = Win32.drop_dc(0, dc)
+        for bitmap in [info[2], info[3]] { let _ = Win32.drop_object(bitmap) }
+    }
+    let _ = Win32.drop_icon(icon)
+    if rows != px { return [] }
+    for i in 0..side * side { let blue = bits[i * 4]; bits[i * 4] = bits[i * 4 + 2]; bits[i * 4 + 2] = blue }
+    bits
+}
+
+pub fn start_window_drag(hwnd: u64) needs { Win32 } {
+    let _ = Win32.release_capture()
+    let _ = Win32.post_message(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0)
+}
+
+pub fn time_of_day() -> u64 needs { Win32 } {
+    let t: Vec<u16> = [0, 0, 0, 0, 0, 0, 0, 0]
+    Win32.local_time(mut t)
+    t[4].to_u64() * 3600 + t[5].to_u64() * 60 + t[6].to_u64()
+}
+
+pub fn icon_font() -> str needs { Win32 } {
+    let value: u32 = 0
+    let size: u32 = 4
+    let status = Win32.reg_value(HKEY_LOCAL_MACHINE, utf16z("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Fonts"), utf16z("Segoe Fluent Icons (TrueType)"), RRF_RT_REG_SZ, 0, mut value, mut size)
+    if status == ERROR_FILE_NOT_FOUND { "Segoe MDL2 Assets" } else { "Segoe Fluent Icons" }
+}
+
+pub fn is_light_theme() -> bool needs { Win32 } {
+    let path = utf16z("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize")
+    let value: u32 = 0
+    let size: u32 = 4
+    let status = Win32.reg_value(HKEY_CURRENT_USER, path, utf16z("AppsUseLightTheme"), RRF_RT_REG_DWORD, 0, mut value, mut size)
+    status == 0 && value != 0
+}
+
+pub fn open_url(url: str) needs { Win32 } {
+    let _ = Win32.shell_execute(0, 0, utf16z(url), utf16z(""), 0, SW_SHOWNORMAL)
+}
+
+pub fn docker_desktop(verb: str) -> bool needs { Win32 } {
+    Win32.shell_execute(0, 0, utf16z("docker.exe"), utf16z("desktop $verb --detach"), 0, SW_HIDE) > 32
+}
+
+pub fn launch_program(path: str) -> bool needs { Win32 } { Win32.shell_execute(0, 0, utf16z(path), utf16z(""), 0, SW_SHOWNORMAL) > 32 }
+
+pub fn launch_as_admin(path: str, args: str) -> bool needs { Win32 } { Win32.shell_execute_as(0, utf16z("runas"), utf16z(path), utf16z(args), 0, SW_SHOWNORMAL) > 32 }
+
+pub fn add_to_path(dir: str) -> bool needs { Win32 } {
+    let old = Vec.filled<u16>(MAX_ENV_VALUE, 0)
+    let size = MAX_ENV_VALUE.to_u32() * 2
+    let status = Win32.reg_text(HKEY_CURRENT_USER, utf16z(ENVIRONMENT), utf16z("Path"), RRF_ANY_NOEXPAND, 0, mut old, mut size)
+    if status != 0 && status != ERROR_FILE_NOT_FOUND { return false }
+    let n: u64 = 0
+    while n < old.len() && old[n] != 0 { n += 1 }
+    let text = try { std.sys.utf16_to_utf8([old[i] for i in 0..n])? } catch { std.sys.Utf16Invalid { .. } => return false }
+    let .Some(new) = path_including(text, dir) else { return true }
+    let data = utf16z(new)
+    if Win32.set_reg_value(HKEY_CURRENT_USER, utf16z(ENVIRONMENT), utf16z("Path"), REG_EXPAND_SZ, data, data.len().to_u32() * 2) != 0 { return false }
+    let _ = Win32.tell_all(HWND_BROADCAST, WM_SETTINGCHANGE, 0, utf16z(ENVIRONMENT), 2, 2000, 0)
+    true
+}
+
+fn path_including(path: str, dir: str) -> Option<str> {
+    if path.split(";").any({ x => x.trim().lower() == dir.lower() }) { return .None }
+    .Some(if path.is_empty() { dir.clone() } else if path.ends_with(";") { "$path$dir" } else { "$path;$dir" })
+}
+
+pub fn is_windows_in_spanish() -> bool needs { Win32 } { (Win32.ui_language() & PRIMARY_LANG_MASK) == LANG_SPANISH }
+
+pub fn autostart() -> bool needs { Win32 } {
+    let value: u32 = 0
+    let size: u32 = 4
+    Win32.reg_value(HKEY_CURRENT_USER, utf16z(RUN_KEY), utf16z(RUN_NAME), RRF_RT_REG_SZ, 0, mut value, mut size) != ERROR_FILE_NOT_FOUND
+}
+
+pub fn exe_path() -> str needs { Win32 } {
+    let path = Vec.filled<u16>(MAX_PATH, 0)
+    let n = Win32.module_file(0, mut path, MAX_PATH.to_u32()).to_u64()
+    if n == 0 || n >= MAX_PATH { "" } else { std.sys.utf16_to_utf8([path[i] for i in 0..n]) ?? "" }
+}
+
+pub fn set_autostart(on: bool) -> bool needs { Win32 } {
+    if !on {
+        let status = Win32.delete_reg_value(HKEY_CURRENT_USER, utf16z(RUN_KEY), utf16z(RUN_NAME))
+        return status == 0 || status == ERROR_FILE_NOT_FOUND
+    }
+    let path = exe_path()
+    if path.is_empty() { return false }
+    let line = utf16z("\"$path\"")
+    Win32.set_reg_value(HKEY_CURRENT_USER, utf16z(RUN_KEY), utf16z(RUN_NAME), REG_SZ, line, line.len().to_u32() * 2) == 0
+}
+
+const MAX_PATH: u64 = 1024
+const MAX_ENV_VALUE: u64 = 32768
+const ENVIRONMENT: str = "Environment"
+const RRF_ANY_NOEXPAND: u32 = 0x1000FFFF
+const REG_EXPAND_SZ: u32 = 2
+const HWND_BROADCAST: u64 = 0xFFFF
+const WM_SETTINGCHANGE: u32 = 0x1A

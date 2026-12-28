@@ -1,0 +1,186 @@
+/// Table columns: which ones each page has, how wide they are and how rows are sorted by them.
+///
+/// Widths the user has set are kept; the other columns share the space left. Missing values always sort
+/// last, and a project counts as the sum of what its containers use.
+namespace runbay
+
+@derive(Copy, Eq, Show)
+pub enum Column { Name, Status, Id, Image, Ports, Cpu, Mem, Started, Tag, Users, Age, Size }
+
+pub fn Column.key(c: Column) -> str {
+    match c {
+        .Name => "name", .Status => "status", .Id => "id", .Image => "image", .Ports => "ports", .Cpu => "cpu", .Mem => "mem", .Started => "started"
+        .Tag => "tag", .Users => "users", .Age => "age", .Size => "size"
+    }
+}
+
+pub fn Page.columns(page: Page) -> Vec<Column> {
+    match page {
+        .Containers => [.Name, .Status, .Id, .Image, .Ports, .Cpu, .Mem, .Started]
+        .Images => [.Name, .Tag, .Id, .Age, .Size]
+        .Volumes => [.Name, .Users, .Age, .Size]
+        .Settings => []
+    }
+}
+
+priv fn Column.natural_width(c: Column) -> f32 {
+    match c {
+        .Name => 130.0, .Status => 152.0, .Id => 88.0, .Image => 142.0, .Ports => 76.0, .Cpu => 66.0, .Mem => 70.0, .Started => 92.0
+        .Tag => 130.0, .Users => 200.0, .Age => 108.0, .Size => 84.0
+    }
+}
+
+fn Column.is_right_aligned(c: Column) -> bool { c is .Cpu | .Mem | .Size }
+
+fn Column.starts_descending(c: Column) -> bool { c is .Cpu | .Mem | .Size | .Started | .Age }
+
+fn column_title(s: State, c: Column) -> str {
+    match c {
+        .Name => s.t("Nombre", "Name")
+        .Status => s.t("Estado", "Status")
+        .Id => if s.page is .Containers { s.t("Id", "Container ID") } else { "Id" }
+        .Image => s.t("Imagen", "Image")
+        .Ports => s.t("Puertos", "Port(s)")
+        .Cpu => "CPU (%)"
+        .Mem => s.t("Memoria", "Memory")
+        .Started => s.t("Último inicio", "Last started")
+        .Tag => s.t("Etiqueta", "Tag")
+        .Users => s.t("Lo usa", "Used by")
+        .Age => if s.page is .Images { s.t("Creada", "Created") } else { s.t("Creado", "Created") }
+        .Size => s.t("Tamaño", "Size")
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct ColumnWidth { pub col: Column, pub w: f32 }
+
+@derive(Eq, Show)
+pub struct TableLayout {
+    pub sort_by: Column = .Name
+    pub down: bool = false
+    pub widths: Vec<ColumnWidth> = []
+}
+
+const MIN_COLUMN_W: f32 = 48.0
+const MAX_COLUMN_W: f32 = 900.0
+
+pub fn TableLayout.toggle_sort(mut g: TableLayout, col: Column) {
+    g.down = if g.sort_by == col { !g.down } else { col.starts_descending() }
+    g.sort_by = col
+}
+
+pub fn TableLayout.set_width(mut g: TableLayout, col: Column, w: f32) {
+    g.widths.retain { x => x.col != col }
+    g.widths.push(ColumnWidth { col, w: std.f32.floor(std.num.max(std.num.min(w, MAX_COLUMN_W), MIN_COLUMN_W) + 0.5) })
+}
+
+pub fn TableLayout.fit_widths(g: TableLayout, cols: Vec<Column>, room: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let shares: Vec<f32> = []
+    let spare = room
+    let all: f32 = 0.0
+    for c in cols {
+        let set = g.widths.find_index { x => x.col == c }
+        let w = if set is .Some(i) { g.widths[i].w } else { c.natural_width() }
+        let share: f32 = if set is .Some(_) { 0.0 } else if c is .Name { 2.0 } else { 1.0 }
+        out.push(w)
+        shares.push(share)
+        spare -= w
+        all += share
+    }
+    if spare > 0.0 && all > 0.0 { for i in 0..out.len() { out[i] += std.f32.floor(spare * shares[i] / all) } }
+    out
+}
+
+@derive(Eq, Show)
+pub enum SortValue { Text(str), Number(f64), Missing }
+
+pub fn sorted(ranks: Vec<SortValue>, down: bool) -> Vec<u64> {
+    let at = [i for i in 0..ranks.len()]
+    at.sort_by { (a: u64, b: u64) -> std.Ordering => compare(ranks[a], ranks[b], down) }
+    at
+}
+
+priv fn compare(a: SortValue, b: SortValue, down: bool) -> std.Ordering {
+    let order: std.Ordering = match a {
+        .Text(x) => if b is .Text(y) { x.cmp(y) } else { return .Less }
+        .Number(x) => if b is .Number(y) { if x < y { .Less } else if x > y { .Greater } else { .Equal } } else { return .Less }
+        .Missing => return if b is .Missing { .Equal } else { .Greater }
+    }
+    if down { order.reverse() } else { order }
+}
+
+priv fn recency(age: Option<i64>) -> SortValue { if age is .Some(n) { .Number(-n.to_f64()) } else { .Missing } }
+
+priv fn State.container_rank(s: State, c: Container, col: Column) -> SortValue {
+    match col {
+        .Status => .Number(if c.phase is .Running { 0.0 } else if c.is_active() { 1.0 } else { 2.0 })
+        .Id => .Text(c.id.clone())
+        .Image => .Text(c.image.lower())
+        .Ports => if c.ports.is_empty() { .Missing } else { .Number(c.ports[0].host.to_f64()) }
+        .Cpu => if s.usage_of(c.id) is .Some(u) { .Number(u.cpu.to_f64()) } else { .Missing }
+        .Mem => if s.usage_of(c.id) is .Some(u) { .Number(u.mem.to_f64()) } else { .Missing }
+        .Started => recency(c.started)
+        _ => .Text(c.service.lower())
+    }
+}
+
+pub struct Group { pub project: str, pub at: Vec<u64> }
+
+pub fn State.groups(s: State) -> Vec<Group> {
+    let grid = s.prefs.grids[page_index(.Containers)].clone()
+    let found: Vec<Group> = []
+    for i in 0..s.containers.len() {
+        if !s.matches_filters(s.containers[i]) { continue }
+        let project = s.containers[i].project.clone()
+        if found.find_index({ g => g.project == project }) is .Some(k) { found[k].at.push(i) } else { found.push(Group { project, at: [i] }) }
+    }
+    let ranks: Vec<SortValue> = []
+    for k in 0..found.len() {
+        let own = [s.container_rank(s.containers[i], grid.sort_by) for i in found[k].at]
+        let order = sorted(own, grid.down)
+        found[k].at = [found[k].at[j] for j in order]
+        ranks.push(match grid.sort_by {
+            .Name => if found[k].project.is_empty() { .Missing } else { .Text(found[k].project.lower()) }
+            .Cpu | .Mem => {
+                let sum: Option<f64> = .None
+                for r in own { if r is .Number(x) { sum = .Some((sum ?? 0.0) + x) } }
+                if sum is .Some(x) { .Number(x) } else { .Missing }
+            }
+            _ => own[order[0]].clone()
+        })
+    }
+    [Group { project: found[k].project.clone(), at: found[k].at.clone() } for k in sorted(ranks, grid.down)]
+}
+
+pub fn State.sorted_images(s: State) -> Vec<Image> {
+    let grid = s.prefs.grids[page_index(.Images)].clone()
+    let shown = [i.clone() for i in s.images if s.shows_image(i)]
+    let ranks: Vec<SortValue> = []
+    for i in shown {
+        ranks.push(match grid.sort_by {
+            .Tag => if i.tag.is_empty() { .Missing } else { .Text(i.tag.lower()) }
+            .Id => .Text(i.id.clone())
+            .Age => recency(.Some(i.age))
+            .Size => .Number(i.size.to_f64())
+            _ => if i.repo.is_empty() { .Missing } else { .Text(i.repo.lower()) }
+        })
+    }
+    [shown[k].clone() for k in sorted(ranks, grid.down)]
+}
+
+pub fn State.sorted_volumes(s: State) -> Vec<Volume> {
+    let grid = s.prefs.grids[page_index(.Volumes)].clone()
+    let shown = [x.clone() for x in s.volumes if s.shows_volume(x)]
+    let ranks: Vec<SortValue> = []
+    for x in shown {
+        let users = s.volume_users(x)
+        ranks.push(match grid.sort_by {
+            .Users => if users.is_empty() { .Missing } else { .Text(users[0].lower()) }
+            .Age => recency(x.age)
+            .Size => if x.size is .Some(n) { .Number(n.to_f64()) } else { .Missing }
+            _ => .Text(x.name.lower())
+        })
+    }
+    [shown[k].clone() for k in sorted(ranks, grid.down)]
+}

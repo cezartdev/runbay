@@ -1,0 +1,7 @@
+{
+  "hosts": ["unix:///var/run/docker.sock"],
+  "log-driver": "local",
+  "host-gateway-ips": ["192.168.127.254"],
+  "features": { "containerd-snapshotter": true },
+  "builder": { "gc": { "enabled": true, "defaultKeepStorage": "10GB" } }
+}

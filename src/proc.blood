@@ -1,0 +1,79 @@
+/// Runs console programs without showing their window.
+///
+/// `wsl.exe` writes UTF-16 unless told otherwise. Blood runs one thread per processor, and on small machines
+/// the threads that wait for Windows would leave no room for the others, so `ensure_min_threads` must be
+/// called before the first one is created. Windows structures are passed as arrays of 64-bit words.
+namespace runbay.proc
+
+const NO_WINDOW: u32 = 0x08000000
+const USE_HANDLES: u64 = 0x100
+const GENERIC_READ: u32 = 0x80000000
+const GENERIC_WRITE: u32 = 0x40000000
+const SHARE_ALL: u32 = 7
+const CREATE_ALWAYS: u32 = 2
+const OPEN_EXISTING: u32 = 3
+const BAD_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+pub const FOREVER: u32 = 0xFFFFFFFF
+
+@target(os: "windows")
+pub shareable extern service Proc {
+    fn create(app: u64, @ptr mut line: [u16], process: u64, thread: u64, inherit: i32, flags: u32, env: u64, dir: u64, @ptr startup_info: [u64], @ptr mut made: [u64]) -> i32 = "CreateProcessW";
+    fn open_file(@ptr name: [u16], access: u32, share: u32, @ptr security: [u64], how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn exit_code(process: u64, mut code: u32) -> i32 = "GetExitCodeProcess";
+    fn end(process: u64, code: u32) -> i32 = "TerminateProcess";
+    fn memory(@ptr mut memory_status: [u64]) -> i32 = "GlobalMemoryStatusEx";
+    fn set_env(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW";
+}
+
+pub fn ensure_min_threads() needs { Proc, std.sys.Env } {
+    if std.sys.Env.var("BLOOD_THREADS") is .None { let _ = Proc.set_env(runbay.sys.utf16z("BLOOD_THREADS"), runbay.sys.utf16z("16")) }
+}
+
+pub fn force_wsl_utf8() needs { Proc } { let _ = Proc.set_env(runbay.sys.utf16z("WSL_UTF8"), runbay.sys.utf16z("1")) }
+
+pub fn spawn(line: str, input: str, output: str) -> u64 needs { Proc, runbay.sys.Win32 } {
+    let security_attributes: Vec<u64> = [24, 0, 1]
+    let from = Proc.open_file(runbay.sys.utf16z(if input.is_empty() { "NUL" } else { input }), GENERIC_READ, SHARE_ALL, security_attributes, OPEN_EXISTING, 0, 0)
+    let to = Proc.open_file(runbay.sys.utf16z(if output.is_empty() { "NUL" } else { output }), GENERIC_WRITE, SHARE_ALL, security_attributes, if output.is_empty() { OPEN_EXISTING } else { CREATE_ALWAYS }, 0, 0)
+    defer {
+        if from != BAD_HANDLE { let _ = runbay.sys.Win32.close_handle(from) }
+        if to != BAD_HANDLE { let _ = runbay.sys.Win32.close_handle(to) }
+    }
+    if from == BAD_HANDLE || to == BAD_HANDLE { return 0 }
+    let startup_info: Vec<u64> = [104, 0, 0, 0, 0, 0, 0, USE_HANDLES << 32, 0, 0, from, to, to]
+    let made: Vec<u64> = [0, 0, 0]
+    let text = runbay.sys.utf16z(line)
+    if Proc.create(0, mut text, 0, 0, 1, NO_WINDOW, 0, 0, startup_info, mut made) == 0 { return 0 }
+    let _ = runbay.sys.Win32.close_handle(made[1])
+    made[0]
+}
+
+pub fn wait(process: u64, ms: u32) -> bool needs { Proc } { Proc.wait(process, ms) == 0 }
+
+pub fn take_exit_code(process: u64) -> u32 needs { Proc, runbay.sys.Win32 } {
+    let code: u32 = 1
+    let _ = Proc.exit_code(process, mut code)
+    let _ = runbay.sys.Win32.close_handle(process)
+    code
+}
+
+pub fn total_memory() -> u64 needs { Proc } {
+    let memory_status: Vec<u64> = [64, 0, 0, 0, 0, 0, 0, 0]
+    let _ = Proc.memory(mut memory_status)
+    memory_status[1]
+}
+
+pub fn run(line: str, input: str, output: str, ms: u32) -> Option<u32> needs { Proc, runbay.sys.Win32 } {
+    let process = spawn(line, input, output)
+    if process == 0 { return .None }
+    if wait(process, ms) { return .Some(take_exit_code(process)) }
+    let _ = Proc.end(process, 1)
+    let _ = runbay.sys.Win32.close_handle(process)
+    .None
+}
+
+pub fn read_output(path: str) -> str needs { std.sys.Fs } {
+    let all = try { std.sys.Fs.read(path)? } catch { std.sys.IoError { .. } => return "" }
+    std.text.from_utf8_lossy(all)
+}

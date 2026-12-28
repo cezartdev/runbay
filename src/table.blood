@@ -1,0 +1,273 @@
+/// Tables: the head, which sorts and resizes columns, the scrolling rows, their scrollbars and the action
+/// buttons that stay fixed on the right.
+///
+/// The UI engine scrolls vertically but shows no scrollbars and does not scroll sideways, so `State` keeps the
+/// position and it is drawn here. It does not allow negative margins either: content is aligned to the end of
+/// a shorter box, so that it sticks out by exactly what has been scrolled.
+///
+/// Row colors are opaque because the fixed part covers the columns that pass under it.
+namespace runbay
+
+const TABLE_HEAD_H: f32 = 36.0
+const SCROLLBAR_W: f32 = 14.0
+const THUMB_W: f32 = 6.0
+const THUMB_MIN: f32 = 32.0
+const TABLE_FOOT: f32 = 30.0
+const MIN_H_WITH_FOOT: f32 = 240.0
+
+@derive(Copy, Eq, Show)
+pub struct Thumb { pub from: f32, pub size: f32 }
+
+pub fn thumb(at: f32, view: f32, total: f32, track: f32) -> Thumb {
+    let most = total - view
+    if most <= 0.0 { return Thumb { from: 0.0, size: track } }
+    let size = std.num.min(std.num.max(track * view / total, THUMB_MIN), track)
+    Thumb { from: (track - size) * std.num.min(at / most, 1.0), size }
+}
+
+pub fn scroll_for_thumb(from: f32, view: f32, total: f32, track: f32) -> f32 {
+    let most = std.num.max(total - view, 0.0)
+    let free = track - thumb(0.0, view, total, track).size
+    if free <= 0.0 { return 0.0 }
+    clamp_scroll(from / free * most, most)
+}
+
+priv fn clamp_scroll(x: f32, most: f32) -> f32 { std.f32.floor(std.num.max(std.num.min(x, most), 0.0) + 0.5) }
+
+fn scrollbar(s: State, mut v: ui.View<Msg>, key: str, across: bool, at: f32, view: f32, total: f32, track: f32, p: look.Palette) {
+    let t = thumb(at, view, total, track)
+    let held = s.scroll_drag is .Some(g) && g.across == across
+    let ink = p.text.with_alpha(if held { 0.6 } else if p.light { 0.4 } else { 0.24 })
+    let st = v.style(ui.Style { bg: .Some(ink), hover_bg: .Some(p.text.with_alpha(if held { 0.6 } else { 0.5 })), corners: .Capsule, inherit_hover: true })
+    let inset = (SCROLLBAR_W - THUMB_W) / 2.0
+    if across {
+        v.row(key, ui.Box { w: .Fixed(track), h: .Fixed(SCROLLBAR_W), pad: ui.Insets { left: t.from, top: inset } }) { mut v => v.rect("thumb", ui.Box { w: .Fixed(t.size), h: .Fixed(THUMB_W), style: st }) }
+    } else {
+        v.col(key, ui.Box { w: .Fixed(SCROLLBAR_W), h: .Fixed(track), pad: ui.Insets { left: inset, top: t.from } }) { mut v => v.rect("thumb", ui.Box { w: .Fixed(THUMB_W), h: .Fixed(t.size), style: st }) }
+    }
+    v.on_input { move e =>
+        let pos = if across { e.x } else { e.y }
+        match e.kind {
+            .Down { button, .. } => {
+                if !(button is .Left) { return .Pass }
+                let inside = if pos >= t.from && pos < t.from + t.size { pos - t.from } else { t.size / 2.0 }
+                .Send(.GrabScrollbar { across, inside, at: scroll_for_thumb(pos - inside, view, total, track) })
+            }
+            .Move => {
+                let .Some(g) = s.scroll_drag else { return .Pass }
+                if g.across != across { return .Pass }
+                .Send(.DragScrollbar { across, at: scroll_for_thumb(pos - g.inside, view, total, track) })
+            }
+            .Up { .. } | .Cancel => if s.scroll_drag is .Some(_) { .Send(.ReleaseScrollbar) } else { .Pass }
+            _ => .Pass
+        }
+    }
+}
+
+@derive(Copy)
+struct ScrollArea { x: f32, y: f32, wide: f32, most: f32 }
+
+fn ScrollArea.on_wheel(r: ScrollArea, e: ui.InputEvent) -> ui.Reply<Msg> {
+    let shift = e.mods.shift
+    match e.kind {
+        .Wheel { dx, dy, .. } => {
+            let (x, y) = (clamp_scroll(r.x + (if shift { dx + dy } else { dx }), r.wide), clamp_scroll(r.y + (if shift { 0.0 } else { dy }), r.most))
+            if x == r.x && y == r.y { .Take } else { .Send(.Scroll { x, y }) }
+        }
+        _ => .Pass
+    }
+}
+
+priv fn scrolling_rows(s: State, mut v: ui.View<Msg>, h: f32, total: f32, wide: f32, p: look.Palette, rows: (mut ui.View<Msg>, ScrollArea) -> ()) {
+    let most = std.num.max(total - h, 0.0)
+    let r = ScrollArea { x: clamp_scroll(s.scroll_x, wide), y: clamp_scroll(s.scroll_y, most), wide, most }
+    v.stack("rows", ui.Box { h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+        v.col("all", ui.Box { h: .Fixed(total - r.y), justify: .End }) { mut v =>
+            v.col("body", ui.Box { h: .Fixed(total) }) { mut v => rows(mut v, r) }
+        }
+        if most > 0.0 {
+            v.row("side", ui.Box { h: .Fill }) { mut v =>
+                v.space()
+                scrollbar(s, mut v, "rail", false, r.y, h, total, h, p)
+            }
+        }
+    }
+    v.on_input { move e => r.on_wheel(e) }
+    if most > 0.0 && s.logs_container.is_empty() {
+        v.key(.PageUp, ui.Mods {}, .Scroll { x: r.x, y: clamp_scroll(r.y - h, most) })
+        v.key(.PageDown, ui.Mods {}, .Scroll { x: r.x, y: clamp_scroll(r.y + h, most) })
+        v.key(.Home, ui.Mods {}, .Scroll { x: r.x, y: 0.0 })
+        v.key(.End, ui.Mods {}, .Scroll { x: r.x, y: most })
+    }
+}
+
+struct RowSummary { shown: u64, all: u64, total: f32, empty: str }
+
+fn table(s: State, mut v: ui.View<Msg>, w: f32, h: f32, n: RowSummary, actions: f32, p: look.Palette, rows: (mut ui.View<Msg>, TableShape, ScrollArea) -> ()) {
+    let g = table_shape(s, w, actions)
+    v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true, ..look.panel_style(p) }) }) { mut v =>
+        table_head(s, g, p, mut v)
+        look.hairline(mut v, "line", p)
+        if n.shown == 0 {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => look.plain_text(mut v, "text", n.empty, 13.5, ui.FACE_REGULAR, p.muted) }
+            return
+        }
+        let foot = h >= MIN_H_WITH_FOOT
+        let across = g.max_scroll() > 0.0
+        let room = h - 2.0 - TABLE_HEAD_H - 1.0 - (if foot { TABLE_FOOT } else { 0.0 }) - (if across { SCROLLBAR_W } else { 0.0 })
+        scrolling_rows(s, mut v, std.num.max(room, ROW), n.total, g.max_scroll(), p) { mut v, r => rows(mut v, g, r) }
+        if across { horizontal_scrollbar(s, mut v, g, p) }
+        if foot { table_foot(s, mut v, n.shown, n.all, p) }
+    }
+}
+
+fn table_foot(s: State, mut v: ui.View<Msg>, shown: u64, all: u64, p: look.Palette) {
+    look.hairline(mut v, "foot_line", p)
+    v.row("foot", ui.Box { h: .Fixed(TABLE_FOOT - 1.0), align: .Center, justify: .End, pad: ui.Insets.xy(ROW_MARGIN, 0.0) }) { mut v =>
+        let text = if shown < all { s.t("Mostrando $shown de $all", "Showing $shown of $all") } else if all == 1 { s.t("1 elemento", "1 item") } else { s.t("$all elementos", "$all items") }
+        look.plain_text(mut v, "text", text, 12.0, ui.FACE_REGULAR, p.muted)
+    }
+}
+
+const LEADING_W: f32 = ROW_MARGIN_LEFT + look.CHECKBOX_W + STATUS_DOT_W + CELL_GAP * 2.0
+const ACTIONS_GAP: f32 = 12.0
+
+@derive(Eq, Show)
+pub struct TableShape {
+    pub widths: Vec<f32>
+    pub right: f32
+    pub view: f32
+    pub total: f32
+    pub x: f32
+}
+
+pub fn TableShape.max_scroll(g: TableShape) -> f32 { std.num.max(g.total - g.view, 0.0) }
+
+pub fn table_shape(s: State, w: f32, actions: f32) -> TableShape {
+    let cols = s.page.columns()
+    let right = ACTIONS_GAP + actions + ROW_MARGIN
+    let view = w - 2.0 - right
+    let gaps = LEADING_W + cols.len().to_f32() * CELL_GAP
+    let widths = s.prefs.grids[page_index(s.page)].fit_widths(cols, view - gaps)
+    let total = gaps
+    for one in widths { total += one }
+    let g = TableShape { widths, right, view, total, x: 0.0 }
+    g.x = clamp_scroll(s.scroll_x, g.max_scroll())
+    g
+}
+
+priv fn scrolled_strip(mut v: ui.View<Msg>, g: TableShape, gap: f32, body: (mut ui.View<Msg>) -> ()) {
+    v.row("strip", ui.Box { w: .Fixed(g.total - g.x), h: .Fill, justify: .End }) { mut v =>
+        v.row("cells", ui.Box { w: .Fixed(g.total), h: .Fill, gap, align: .Center, pad: ui.Insets { left: ROW_MARGIN_LEFT } }) { mut v => body(mut v) }
+    }
+}
+
+fn row_cells(mut v: ui.View<Msg>, g: TableShape, cols: Vec<Column>, lead: (mut ui.View<Msg>) -> (), cell: (mut ui.View<Msg>, Column, f32, bool) -> ()) {
+    scrolled_strip(mut v, g, CELL_GAP) { mut v =>
+        lead(mut v)
+        let at = LEADING_W
+        for i in 0..cols.len() {
+            cell(mut v, cols[i], g.widths[i], at >= g.x && at + g.widths[i] <= g.x + g.view)
+            at += g.widths[i] + CELL_GAP
+        }
+    }
+}
+
+@derive(Copy)
+struct RowColors { bg: ui.Color, hovered: ui.Color }
+
+priv fn row_background(mut v: ui.View<Msg>, b: RowColors) -> ui.StyleId { v.style(ui.Style { bg: .Some(b.bg), hover_bg: .Some(b.hovered), inherit_hover: true }) }
+
+fn table_row(mut v: ui.View<Msg>, key: str, h: f32, b: RowColors, body: (mut ui.View<Msg>) -> ()) {
+    v.stack(key, ui.Box { h: .Fixed(h) }) { mut v =>
+        v.rect("back", ui.Box { h: .Fill, style: row_background(mut v, b) })
+        v.decorative()
+        body(mut v)
+    }
+}
+
+fn pinned_actions(mut v: ui.View<Msg>, g: TableShape, b: RowColors, p: look.Palette, body: (mut ui.View<Msg>) -> ()) {
+    v.row("end", ui.Box { h: .Fill }) { mut v =>
+        v.space()
+        if g.x < g.max_scroll() {
+            v.rect("edge", ui.Box { w: .Fixed(1.0), h: .Fill, style: v.style(ui.Style { bg: .Some(p.line) }) })
+            v.decorative()
+        }
+        v.row("pin", ui.Box { w: .Fixed(g.right), h: .Fill, align: .Center, pad: ui.Insets { left: ACTIONS_GAP }, style: row_background(mut v, b) }) { mut v => body(mut v) }
+    }
+}
+
+priv fn horizontal_scrollbar(s: State, mut v: ui.View<Msg>, g: TableShape, p: look.Palette) {
+    v.row("across", ui.Box { h: .Fixed(SCROLLBAR_W), pad: ui.Insets { left: ROW_MARGIN_LEFT } }) { mut v => scrollbar(s, mut v, "rail", true, g.x, g.view, g.total, g.view - ROW_MARGIN_LEFT, p) }
+}
+
+priv fn table_head(s: State, g: TableShape, p: look.Palette, mut v: ui.View<Msg>) {
+    let cols = s.page.columns()
+    let grid = s.prefs.grids[page_index(s.page)].clone()
+    v.stack("columns", ui.Box { h: .Fixed(TABLE_HEAD_H) }) { mut v =>
+        scrolled_strip(mut v, g, 0.0) { mut v =>
+            select_all_checkbox(s, p, mut v)
+            v.spacer("mark", .Fixed(STATUS_DOT_W + CELL_GAP * 2.0), .Fixed(1.0))
+            for i in 0..cols.len() {
+                column_head(s, cols[i], g.widths[i], if grid.sort_by == cols[i] { .Some(grid.down) } else { .None }, p, mut v)
+                column_edge(s, i, cols[i], g, p, mut v)
+            }
+        }
+        pinned_actions(mut v, g, RowColors { bg: p.panel, hovered: p.panel }, p) { mut v =>
+            if g.right > ACTIONS_GAP + ROW_BUTTON + ROW_MARGIN {
+                v.spacer("in", .Fixed((ROW_BUTTON - look.ICON_SIZE) / 2.0), .Fixed(1.0))
+                look.plain_text(mut v, "actions", s.t("Acciones", "Actions"), 12.0, ui.FACE_REGULAR, p.muted)
+            }
+        }
+    }
+}
+
+const SORT_ARROW_W: f32 = look.ICON_SIZE + 4.0
+
+priv fn column_head(s: State, col: Column, w: f32, down: Option<bool>, p: look.Palette, mut v: ui.View<Msg>) {
+    let on = down.is_some()
+    let falls = down ?? col.starts_descending()
+    let title = column_title(s, col)
+    let pad = ui.Insets { left: if col is .Ports { PORT_PAD } else { 0.0 } }
+    v.row(col.key(), ui.Box { w: .Fixed(w), h: .Fill, gap: 4.0, align: .Center, justify: if col.is_right_aligned() { .End } else { .Start }, pad }) { mut v =>
+        if col.is_right_aligned() { sort_arrow(mut v, falls, on, p) }
+        let short = look.ellipsize(mut v, title, 12.0, ui.FACE_REGULAR, w - SORT_ARROW_W - pad.left)
+        v.text("text", short, v.style(ui.Style { hover_color: .Some(p.text), inherit_hover: true, ..look.style(12.0, ui.FACE_REGULAR, if on { p.text } else { p.muted }) }))
+        if !col.is_right_aligned() { sort_arrow(mut v, falls, on, p) }
+    }
+    v.on_click(.SortBy(col))
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
+    v.describe_click_label(s.t("Ordenar por $title", "Sort by $title"))
+}
+
+priv fn sort_arrow(mut v: ui.View<Msg>, down: bool, on: bool, p: look.Palette) {
+    let st = ui.Style {
+        font: ui.Font.sized(look.ICON_SIZE, look.ICONS), color: .Some(if on { p.accent } else { p.muted.with_alpha(0.0) })
+        hover_color: .Some(if on { p.accent } else { p.muted }), inherit_hover: true
+    }
+    v.text_box("arrow", if down { look.ICON_DOWN } else { look.ICON_UP }, .Fixed(look.ICON_SIZE), .Fixed(look.ICON_SIZE), v.style(st))
+    v.decorative()
+}
+
+priv fn column_edge(s: State, i: u64, col: Column, g: TableShape, p: look.Palette, mut v: ui.View<Msg>) {
+    let held = s.column_drag is .Some(q) && q.at == i
+    v.row("grip_${col.key()}", ui.Box { w: .Fixed(CELL_GAP), h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        let st = ui.Style { bg: .Some(if held { p.accent } else { p.neutral.with_alpha(0.55) }), hover_bg: .Some(p.accent), inherit_hover: true }
+        v.rect("line", ui.Box { w: .Fixed(1.0), h: .Fixed(16.0), style: v.style(st) })
+        v.decorative()
+    }
+    let widths = g.widths.clone()
+    v.on_input { move e =>
+        let x = e.rect.x + e.x
+        match e.kind {
+            .Down { button, clicks } => {
+                if !(button is .Left) { return .Pass }
+                if clicks == 2 { .Send(.ResetColumnWidths) } else { .Send(.GrabColumnEdge { at: i, x, widths: widths.clone() }) }
+            }
+            .Move => if held { .Send(.DragColumnEdge(x)) } else if !s.over_column_edge { .Send(.HoverColumnEdge(true)) } else { .Pass }
+            .Up { .. } | .Cancel => if held { .Send(.ReleaseColumnEdge) } else { .Pass }
+            .Leave => .Send(.HoverColumnEdge(false))
+            _ => .Pass
+        }
+    }
+}

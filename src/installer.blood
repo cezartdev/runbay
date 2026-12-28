@@ -1,0 +1,529 @@
+/// Installs Runbay's engine, starts and stops it, imports what Docker Desktop has and tunes WSL.
+///
+/// All of it runs slow programs, so it is done by a thread that takes jobs one at a time and reports its
+/// steps. The engine itself is in `engine.blood`; what goes inside Linux, in `engine/`.
+///
+/// - Downloads come from their publishers, pinned to a version, and their SHA-256 is checked.
+/// - `engine.txt` holds the version installed in the distro. When it is not this one, the distro is updated
+///   before the engine starts; without internet, the installed one is used.
+/// - Folders are found by the main thread because worker threads cannot read environment variables.
+/// - Without Docker Desktop, the `docker` CLI, Compose and Buildx are installed too, and saved registry
+///   passwords move from its credential helper to `wincred`, which keeps them in the same place in Windows.
+/// - Docker Desktop is left as it was after an import. Its `desktop stop` command sometimes never returns, so
+///   it is enough that its pipes are gone.
+///
+/// Tuning writes to `.wslconfig`, which applies to every distro: a memory limit, no Linux windows and a small
+/// `swiotlb`, a 64 MB buffer for old devices that nothing uses here. Runbay's lines follow `TUNING_MARK`; the
+/// values they replace are kept behind `SET_ASIDE_MARK` and put back when tuning is turned off. The `swiotlb`
+/// line is left out if the user has already set it. WSL reads the file when it starts, so a restart shuts WSL
+/// down, unless another distro is running.
+namespace runbay.installer
+
+priv struct Download { url: str, sum: str, size: u64 }
+
+priv fn alpine() -> Download { Download { url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz", sum: "b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53", size: 3722961 } }
+
+priv fn cli() -> Download { Download { url: "https://download.docker.com/win/static/stable/x86_64/docker-29.10.2.zip", sum: "3438bfa948dbdc580c02d2f8679589a3ff18876192ee5ec999275b27a67b54bf", size: 54092216 } }
+
+priv fn compose() -> Download { Download { url: "https://github.com/docker/compose/releases/download/v5.8.1/docker-compose-windows-x86_64.exe", sum: "7a0e8c884521adfb5dbf7c6250f89172cd7f5cb68ce284c401cc3fe1a116f988", size: 34348032 } }
+
+priv fn buildx() -> Download { Download { url: "https://github.com/docker/buildx/releases/download/v0.39.1/buildx-v0.39.1.windows-amd64.exe", sum: "4a665d2c71f6f87a42313cb8847b8e834e2dfb1626a1b57fcdbaacf41a6c8387", size: 69929000 } }
+
+priv fn wincred() -> Download { Download { url: "https://github.com/docker/docker-credential-helpers/releases/download/v0.9.14/docker-credential-wincred-v0.9.14.windows-amd64.exe", sum: "9c775ddb9178d1b13c209faad9b851ce414d0099745f7dd557300ae54d50829f", size: 2965504 } }
+
+const MINUTE_MS: u32 = 60000
+const DESKTOP_READY_POLLS: u64 = 60
+const IMPORT_INCOMPLETE: u32 = 1
+const IMPORT_DESKTOP_NOT_READY: u32 = 3
+const IMPORT_DESKTOP_BUSY: u32 = 4
+
+@derive(Copy, Eq, Show)
+pub enum Job {
+    Survey
+    Install
+    Import { every_image: bool }
+    Start
+    Stop
+    Restart
+    Tune(Option<u64>)
+    SelectDesktopCli
+    Remove
+}
+
+@derive(Eq, Show)
+pub enum Step {
+    Checking
+    Fetching { what: str, part: u64 }
+    Creating
+    Packages
+    Files
+    Waking
+    Halting
+    Desktop
+    Closing
+    Image { at: u64, of: u64, name: str }
+    Volume { at: u64, of: u64, name: str }
+    Container { at: u64, of: u64, name: str }
+    Removing
+}
+
+@derive(Eq, Show)
+pub enum SetupError {
+    NoWsl
+    OldWsl
+    NoDownload(str)
+    NoCreate(str)
+    NoSetup(str)
+    NotInstalled
+    NoStart
+    NoStop
+    NoDesktop
+    DesktopBusy
+    NoCopy
+    CopiedAllBut(str)
+    TuningNotSaved
+    NoRemove
+}
+
+@derive(Copy, Eq, Show)
+pub struct SetupStatus {
+    pub surveyed: bool = false
+    pub installed: bool = false
+    pub has_desktop: bool = false
+    pub is_tuned: bool = false
+    pub limit_gb: u64 = 0
+    pub max_limit_gb: u64 = 0
+}
+
+pub fn Step.text(s: Step, l: runbay.Lang) -> str {
+    match s {
+        .Checking => l.t("Comprobando WSL", "Checking WSL")
+        .Fetching { what, part } => l.t("Descargando $what · $part %", "Downloading $what · $part%")
+        .Creating => l.t("Creando el sistema Linux", "Creating the Linux system")
+        .Packages => l.t("Instalando Docker dentro de Linux", "Installing Docker inside Linux")
+        .Files => l.t("Configurando el motor", "Setting up the engine")
+        .Waking => l.t("Arrancando el motor", "Starting the engine")
+        .Halting => l.t("Deteniendo el motor", "Stopping the engine")
+        .Desktop => l.t("Iniciando Docker Desktop para leer lo que tiene", "Starting Docker Desktop to read what it has")
+        .Closing => l.t("Cerrando Docker Desktop", "Closing Docker Desktop")
+        .Image { at, of, name } => l.t("Copiando imagen $at de $of · $name", "Copying image $at of $of · $name")
+        .Volume { at, of, name } => l.t("Copiando volumen $at de $of · $name", "Copying volume $at of $of · $name")
+        .Container { at, of, name } => l.t("Creando contenedor $at de $of · $name", "Creating container $at of $of · $name")
+        .Removing => l.t("Quitando el motor", "Removing the engine")
+    }
+}
+
+pub fn Step.part(s: Step) -> Option<f32> {
+    match s {
+        .Fetching { part, .. } => .Some(part.to_f32() / 100.0)
+        .Image { at, of, .. } => .Some((at - 1).to_f32() / of.to_f32())
+        .Volume { at, of, .. } => .Some((at - 1).to_f32() / of.to_f32())
+        .Container { at, of, .. } => .Some((at - 1).to_f32() / of.to_f32())
+        _ => .None
+    }
+}
+
+pub fn SetupError.text(s: SetupError, l: runbay.Lang) -> str {
+    match s {
+        .NoWsl => l.t("Falta WSL, la parte de Windows que ejecuta Linux. Instálalo en Configuración › Docker.", "WSL, the part of Windows that runs Linux, is missing. Install it in Settings › Docker.")
+        .OldWsl => l.t("La versión de WSL es antigua. Actualízala en Configuración › Docker.", "The WSL version is old. Update it in Settings › Docker.")
+        .NoDownload(what) => l.t("No se pudo descargar $what. Comprueba la conexión y vuelve a intentarlo.", "Could not download $what. Check the connection and try again.")
+        .NoCreate(why) => l.t("WSL no pudo crear el sistema Linux: $why", "WSL could not create the Linux system: $why")
+        .NoSetup(why) => l.t("No se pudo instalar el motor: $why", "Could not install the engine: $why")
+        .NotInstalled => l.t("El motor de Runbay no está instalado. Instálalo en Configuración › Docker.", "Runbay's engine is not installed. Install it in Settings › Docker.")
+        .NoStart => l.t("El motor de Runbay no arranca. Prueba a reiniciar Docker en Configuración.", "Runbay's engine does not start. Try restarting Docker in Settings.")
+        .NoStop => l.t("El motor de Runbay no se detiene.", "Runbay's engine does not stop.")
+        .NoDesktop => l.t("Docker Desktop no llegó a iniciarse, así que no se pudo leer lo que tiene.", "Docker Desktop did not start, so what it has could not be read.")
+        .DesktopBusy => l.t("Hay contenedores en ejecución en Docker Desktop. Detenlos antes, para que la copia salga bien.", "Some containers are running in Docker Desktop. Stop them first, so the copy is sound.")
+        .NoCopy => l.t("No se pudieron leer los volúmenes de Docker Desktop.", "Docker Desktop's volumes could not be read.")
+        .CopiedAllBut(what) => l.t("Se trajo todo menos: $what", "Everything was brought except: $what")
+        .TuningNotSaved => l.t("No se pudo cambiar el archivo .wslconfig.", "The .wslconfig file could not be changed.")
+        .NoRemove => l.t("WSL no dejó quitar el motor.", "WSL did not allow removing the engine.")
+    }
+}
+
+pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.sync.Channel<Job>, outcomes: std.sync.Channel<runbay.Outcome>) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        let setup_error: Option<SetupError> = .None
+        try {
+            match job {
+                .Survey => {}
+                .Install => install_engine(session, outcomes, folders)?
+                .Import { every_image } => import_desktop(session, outcomes, folders, every_image)?
+                .Start => start_engine(session, outcomes, folders)?
+                .Stop => stop_engine(session, outcomes, folders)?
+                .Restart => {
+                    stop_engine(session, outcomes, folders)?
+                    if is_only_distro_running(folders) { let _ = runbay.proc.run("wsl.exe --shutdown", "", "", MINUTE_MS) }
+                    start_engine(session, outcomes, folders)?
+                }
+                .Tune(gb) => write_tuning(folders, gb)?
+                .SelectDesktopCli => select_docker_context(folders, .Desktop)
+                .Remove => remove_engine(session, outcomes, folders)?
+            }
+        } catch { SetupFailed { why } => setup_error = .Some(why) }
+        runbay.report(session, outcomes, .SetupStatus(survey_machine(folders)))
+        runbay.report(session, outcomes, .Done { job, setup_error })
+    }
+}
+
+priv struct SetupFailed { why: SetupError }
+
+priv fn report_step(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, move step: Step) needs { runbay.sys.Win32 } { runbay.report(session, outcomes, .Step(move step)) }
+
+pub struct Folders {
+    data: str
+    system: str
+    desktop: str
+    docker: str
+    home: str
+}
+
+pub fn folders() -> Folders needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("USERPROFILE") ?? "."
+    let docker = std.sys.Env.var("DOCKER_CONFIG") ?? ""
+    Folders {
+        data: runbay.data_dir(), system: "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32"
+        desktop: "${std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files"}\\Docker\\Docker"
+        docker: if docker.is_empty() { "$home\\.docker" } else { docker }, home
+    }
+}
+
+priv fn installed_version_path(folders: Folders) -> str { "${folders.data}\\engine.txt" }
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+
+priv fn read_text(path: str) -> str needs { std.sys.Fs } { runbay.proc.read_output(path) }
+
+priv fn desktop_exe(folders: Folders) -> str { "${folders.desktop}\\Docker Desktop.exe" }
+
+pub fn has_desktop(folders: Folders) -> bool needs { std.sys.Fs } { file_exists(desktop_exe(folders)) }
+
+priv fn survey_machine(folders: Folders) -> SetupStatus needs { runbay.proc.Proc, std.sys.Fs } {
+    let (config, bytes) = (read_text(wsl_config(folders)), runbay.proc.total_memory())
+    SetupStatus { surveyed: true, installed: !read_text(installed_version_path(folders)).is_empty(), has_desktop: has_desktop(folders), is_tuned: is_tuned(config), limit_gb: tuned_limit(config) ?? default_limit(bytes), max_limit_gb: std.num.max(whole_gb(bytes) / 2, 1) }
+}
+
+priv fn distros(folders: Folders, running: bool) -> Vec<str> needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    let output = "${folders.data}\\distros.txt"
+    let line = if running { "wsl.exe --list --running --quiet" } else { "wsl.exe --list --quiet" }
+    if !(runbay.proc.run(line, "", output, MINUTE_MS) is .Some(0)) { return [] }
+    let all = [x.trim().clone() for x in read_text(output).split("\n") if !x.trim().is_empty()]
+    delete_file(output)
+    all
+}
+
+priv fn is_only_distro_running(folders: Folders) -> bool needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } { !distros(folders, true).any { x => x != runbay.engine.DISTRO } }
+
+priv fn install_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    report_step(session, outcomes, .Checking)
+    let dir = folders.data.clone()
+    if !(runbay.proc.run("wsl.exe --version", "", "", MINUTE_MS) is .Some(0)) { fail SetupFailed { why: .NoWsl } }
+    if !distros(folders, false).any({ x => x == runbay.engine.DISTRO }) {
+        let system = "$dir\\alpine.tar.gz"
+        download(session, outcomes, folders, "Alpine Linux", alpine(), system)?
+        report_step(session, outcomes, .Creating)
+        let output = "$dir\\create.txt"
+        let made = runbay.proc.run("wsl.exe --import ${runbay.engine.DISTRO} \"$dir\\engine\" \"$system\" --version 2", "", output, MINUTE_MS * 5)
+        delete_file(system)
+        if !(made is .Some(0)) { fail SetupFailed { why: .NoCreate(last_line(read_text(output))) } }
+        delete_file(output)
+    }
+    set_up_distro(session, outcomes, folders)?
+    install_cli(session, outcomes, folders)?
+}
+
+priv fn delete_file(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} } }
+
+fn last_line(text: str) -> str {
+    let last = ""
+    for x in text.split("\n") {
+        let line = x.trim()
+        if !line.is_empty() && !line.starts_with("@ ") { last = line.clone() }
+    }
+    last
+}
+
+priv fn download(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, what: str, p: Download, to: str) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    if file_exists(to) { return }
+    let part = "$to.part"
+    report_step(session, outcomes, .Fetching { what: what.clone(), part: 0 })
+    let process = runbay.proc.spawn("\"${folders.system}\\curl.exe\" -fsSL --retry 3 --connect-timeout 20 --speed-limit 1000 --speed-time 60 -o \"$part\" ${p.url}", "", "")
+    if process == 0 { fail SetupFailed { why: .NoDownload(what.clone()) } }
+    let told: u64 = 0
+    while !runbay.proc.wait(process, 300) {
+        let have = try { std.sys.Fs.stat(part)?.len } catch { std.sys.IoError { .. } => 0 }
+        let now = std.num.min(have * 100 / p.size, 100)
+        if now != told { told = now; report_step(session, outcomes, .Fetching { what: what.clone(), part: now }) }
+    }
+    let good = runbay.proc.take_exit_code(process) == 0
+    let output = "${folders.data}\\sum.txt"
+    good = good && runbay.proc.run("\"${folders.system}\\certutil.exe\" -hashfile \"$part\" SHA256", "", output, MINUTE_MS * 2) is .Some(0) && read_text(output).lower().contains(p.sum)
+    delete_file(output)
+    if !good || !rename_file(part, to) { delete_file(part); fail SetupFailed { why: .NoDownload(what.clone()) } }
+}
+
+priv fn rename_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.rename(from, to)? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn set_up_distro(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    let dir = folders.data.clone()
+    let (script, output) = ("$dir\\setup.sh", "$dir\\setup.txt")
+    if !write_text(script, runbay.payload.SETUP) { fail SetupFailed { why: .NoSetup(dir.clone()) } }
+    let process = runbay.proc.spawn("wsl.exe -d ${runbay.engine.DISTRO} --exec sh -s", script, output)
+    if process == 0 { fail SetupFailed { why: .NoWsl } }
+    let told = ""
+    while !runbay.proc.wait(process, 250) {
+        let now = last_stage(read_text(output))
+        if now == told { continue }
+        told = now
+        if told == "packages" { report_step(session, outcomes, .Packages) }
+        if told == "files" { report_step(session, outcomes, .Files) }
+    }
+    let code = runbay.proc.take_exit_code(process)
+    delete_file(script)
+    if code != 0 { fail SetupFailed { why: .NoSetup(last_line(read_text(output))) } }
+    delete_file(output)
+    let known = runbay.proc.run("wsl.exe -d ${runbay.engine.DISTRO} --exec /bin/wslinfo --vm-id", "", "", MINUTE_MS) is .Some(0)
+    let _ = runbay.proc.run("wsl.exe --terminate ${runbay.engine.DISTRO}", "", "", MINUTE_MS)
+    if !known { fail SetupFailed { why: .OldWsl } }
+    let _ = write_text(installed_version_path(folders), runbay.payload.VERSION)
+}
+
+fn last_stage(text: str) -> str {
+    let last = ""
+    for x in text.split("\n") { if x.starts_with("@ ") { last = x[2..].trim().clone() } }
+    last
+}
+
+priv fn bin_dir(folders: Folders) -> str { "${folders.data}\\bin" }
+
+priv fn docker_exe(folders: Folders) -> Option<str> needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    let candidates: Vec<str> = ["${folders.desktop}\\resources\\bin\\docker.exe", "${bin_dir(folders)}\\docker.exe"]
+    for path in candidates { if file_exists(path) { return .Some(path.clone()) } }
+    if runbay.proc.run("where.exe docker.exe", "", "", MINUTE_MS) is .Some(0) { .Some("docker.exe") } else { .None }
+}
+
+priv fn install_cli(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    if has_desktop(folders) { return }
+    let (bin, plugins) = (bin_dir(folders), "${folders.docker}\\cli-plugins")
+    try { std.sys.Fs.make_dir_all(bin)?; std.sys.Fs.make_dir_all(plugins)? } catch { std.sys.IoError { .. } => fail SetupFailed { why: .NoDownload("docker") } }
+    if docker_exe(folders) is .None {
+        let zip = "${folders.data}\\docker.zip"
+        download(session, outcomes, folders, "docker", cli(), zip)?
+        let ok = runbay.proc.run("\"${folders.system}\\tar.exe\" -xf \"$zip\" -C \"$bin\" --strip-components 1 docker/docker.exe", "", "", MINUTE_MS * 5) is .Some(0)
+        delete_file(zip)
+        if !ok { delete_file("$bin\\docker.exe"); fail SetupFailed { why: .NoDownload("docker") } }
+    }
+    download(session, outcomes, folders, "Compose", compose(), "$plugins\\docker-compose.exe")?
+    download(session, outcomes, folders, "Buildx", buildx(), "$plugins\\docker-buildx.exe")?
+    download(session, outcomes, folders, "docker-credential-wincred", wincred(), "$bin\\docker-credential-wincred.exe")?
+    if !file_exists("$bin\\docker-compose.exe") { let _ = runbay.proc.run("cmd.exe /c mklink /H \"$bin\\docker-compose.exe\" \"$plugins\\docker-compose.exe\"", "", "", MINUTE_MS) }
+    let config = "${folders.docker}\\config.json"
+    if without_desktop_credentials(read_text(config)) is .Some(new) { let _ = write_text(config, new) }
+    let _ = runbay.sys.add_to_path(bin)
+}
+
+fn without_desktop_credentials(config: str) -> Option<str> {
+    for old in ["\"credsStore\": \"desktop\"", "\"credsStore\":\"desktop\""] {
+        if config.contains(old) { return .Some(config.replace(old, "\"credsStore\": \"wincred\"").clone()) }
+    }
+    .None
+}
+
+priv fn select_docker_context(folders: Folders, to: runbay.Source) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    let .Some(exe) = docker_exe(folders) else { return }
+    if to is .Runbay {
+        let _ = runbay.proc.run("\"$exe\" context create ${runbay.engine.DISTRO} --description Runbay --docker host=npipe:////./pipe/runbay_engine", "", "", MINUTE_MS)
+        let _ = runbay.proc.run("\"$exe\" context use ${runbay.engine.DISTRO}", "", "", MINUTE_MS)
+    } else if !(runbay.proc.run("\"$exe\" context use desktop-linux", "", "", MINUTE_MS) is .Some(0)) {
+        let _ = runbay.proc.run("\"$exe\" context use default", "", "", MINUTE_MS)
+    }
+}
+
+priv fn listening() -> bool needs { runbay.sys.Win32 } { runbay.pipe.is_served([runbay.engine.PIPE]) }
+
+priv fn start_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    let version = read_text(installed_version_path(folders))
+    if version.is_empty() { fail SetupFailed { why: .NotInstalled } }
+    if !listening() {
+        if version != runbay.payload.VERSION { try { set_up_distro(session, outcomes, folders)? } catch { SetupFailed { .. } => {} } }
+        report_step(session, outcomes, .Waking)
+        let process = runbay.proc.spawn("\"${runbay.sys.exe_path()}\" --engine", "", "")
+        if process == 0 { fail SetupFailed { why: .NoStart } }
+        let _ = runbay.sys.Win32.close_handle(process)
+        for _ in 0..100u64 {
+            if listening() { break }
+            runbay.sys.Win32.pause(100)
+        }
+    }
+    select_docker_context(folders, .Runbay)
+    let up = try { runbay.pipe.call([runbay.engine.PIPE], "GET", "/_ping")?.ok() } catch { runbay.pipe.Unreachable { .. } => false }
+    if !up { fail SetupFailed { why: .NoStart } }
+    runbay.report(session, outcomes, .Changed)
+    install_cli(session, outcomes, folders)?
+    select_docker_context(folders, .Runbay)
+}
+
+priv fn stop_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32 } fails { SetupFailed } {
+    if !listening() { return }
+    report_step(session, outcomes, .Halting)
+    let _ = try { runbay.pipe.send([runbay.engine.PIPE], "POST", "/runbay/stop", "")?.ok() } catch { runbay.pipe.Unreachable { .. } => false }
+    for _ in 0..240u64 {
+        if !listening() { return }
+        runbay.sys.Win32.pause(250)
+    }
+    fail SetupFailed { why: .NoStop }
+}
+
+priv fn remove_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    stop_engine(session, outcomes, folders)?
+    report_step(session, outcomes, .Removing)
+    if distros(folders, false).any({ x => x == runbay.engine.DISTRO }) && !(runbay.proc.run("wsl.exe --unregister ${runbay.engine.DISTRO}", "", "", MINUTE_MS * 5) is .Some(0)) { fail SetupFailed { why: .NoRemove } }
+    delete_file(installed_version_path(folders))
+    if has_desktop(folders) { select_docker_context(folders, .Desktop) }
+}
+
+priv fn import_desktop(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, every_image: bool) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    start_engine(session, outcomes, folders)?
+    let was = runbay.pipe.is_served(runbay.pipe.desktop_pipes())
+    if !was {
+        report_step(session, outcomes, .Desktop)
+        if !has_desktop(folders) || !runbay.sys.launch_program(desktop_exe(folders)) { fail SetupFailed { why: .NoDesktop } }
+    }
+    let end: Option<SetupError> = .None
+    try { run_import(session, outcomes, folders, every_image)? } catch { SetupFailed { why } => end = .Some(why) }
+    if !was { report_step(session, outcomes, .Closing); close_desktop(folders) }
+    select_docker_context(folders, .Runbay)
+    if end is .Some(why) { fail SetupFailed { why: why.clone() } }
+}
+
+priv fn close_desktop(folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32 } {
+    let process = runbay.proc.spawn("\"${folders.desktop}\\resources\\cli-plugins\\docker-desktop.exe\" desktop stop", "", "")
+    if process == 0 { return }
+    for _ in 0..120u64 { if runbay.proc.wait(process, 500) || !runbay.pipe.is_served(runbay.pipe.desktop_pipes()) { break } }
+    if !runbay.proc.wait(process, 2000) { let _ = runbay.proc.Proc.end(process, 0) }
+    let _ = runbay.sys.Win32.close_handle(process)
+}
+
+priv fn run_import(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, every_image: bool) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    let output = "${folders.data}\\import.txt"
+    for _ in 0..DESKTOP_READY_POLLS {
+        let process = runbay.proc.spawn("wsl.exe -d ${runbay.engine.DISTRO} --exec /sbin/runbay-import ${if every_image { "all" } else { "used" }}", "", output)
+        if process == 0 { fail SetupFailed { why: .NoCopy } }
+        let told = ""
+        while !runbay.proc.wait(process, 250) {
+            let now = last_stage(read_text(output))
+            if now == told { continue }
+            told = now
+            if parse_import_step(told) is .Some(step) { report_step(session, outcomes, step.clone()) }
+        }
+        match runbay.proc.take_exit_code(process) {
+            0 => { delete_file(output); return }
+            IMPORT_DESKTOP_NOT_READY => runbay.sys.Win32.pause(3000)
+            IMPORT_DESKTOP_BUSY => fail SetupFailed { why: .DesktopBusy }
+            IMPORT_INCOMPLETE => {
+                let names = [x[2..].trim().clone() for x in read_text(output).split("\n") if x.starts_with("! ")]
+                fail SetupFailed { why: if names.is_empty() { .NoCopy } else { .CopiedAllBut(std.text.join(names, ", ")) } }
+            }
+            _ => fail SetupFailed { why: .NoCopy }
+        }
+    }
+    fail SetupFailed { why: .NoDesktop }
+}
+
+fn parse_import_step(text: str) -> Option<Step> {
+    let w = text.split(" ")
+    if w.len() < 4 { return .None }
+    let (at, of, name) = (std.num.parse_u64(w[1]) ?? 0, std.num.parse_u64(w[2]) ?? 0, w[3].clone())
+    if at == 0 || of == 0 { return .None }
+    match w[0] {
+        "image" => .Some(.Image { at, of, name })
+        "volume" => .Some(.Volume { at, of, name })
+        "container" => .Some(.Container { at, of, name })
+        _ => .None
+    }
+}
+
+const TUNING_MARK: str = "# Runbay"
+const SET_ASIDE_MARK: str = "# Runbay: "
+
+priv fn wsl_config(folders: Folders) -> str { "${folders.home}\\.wslconfig" }
+
+fn is_tuned(config: str) -> bool { config.split("\n").any { x => x.trim() == TUNING_MARK } }
+
+fn whole_gb(bytes: u64) -> u64 { (bytes + (1u64 << 30) - 1) >> 30 }
+
+fn default_limit(bytes: u64) -> u64 {
+    let gb = whole_gb(bytes)
+    std.num.max(std.num.max(gb / 4, std.num.min(gb / 2, 4)), 1)
+}
+
+const SMALL_SWIOTLB: str = "swiotlb=1024"
+
+fn setting_name(line: str) -> str { line.split("=")[0].trim().lower() }
+
+fn tuned_limit(config: str) -> Option<u64> {
+    let ours = false
+    for x in config.split("\n") {
+        if ours {
+            let gb = std.num.parse_u64(x.trim().lower().replace("memory=", "").replace("gb", "")) ?? 0
+            return if gb > 0 { .Some(gb) } else { .None }
+        }
+        ours = x.trim() == TUNING_MARK
+    }
+    .None
+}
+
+fn with_tuning(config: str, gb: Option<u64>) -> str {
+    let lines: Vec<str> = []
+    let left: u64 = 0
+    for x in config.replace("\r", "").split("\n") {
+        if x.trim() == TUNING_MARK { left = 3; continue }
+        if left > 0 {
+            left -= 1
+            if left > 0 || (setting_name(x) == "kernelcommandline" && x.contains(SMALL_SWIOTLB)) { continue }
+        }
+        lines.push(if x.starts_with(SET_ASIDE_MARK) { x[SET_ASIDE_MARK.len()..].clone() } else { x.clone() })
+    }
+    let .Some(most) = gb else {
+        let rest = std.text.join(lines, "\n")
+        return if rest.trim() == "[wsl2]" { "" } else { rest }
+    }
+    let (inside, asked) = (false, "")
+    for x in lines {
+        if x.trim().starts_with("[") { inside = x.trim().lower() == "[wsl2]" }
+        if inside && setting_name(x) == "kernelcommandline" { asked = x[(x.find("=") ?? 0) + 1..].trim().clone() }
+    }
+    let alone = asked.contains("swiotlb") || asked.contains("\"")
+    let boot = if alone { "" } else { "\nkernelCommandLine=${"$asked $SMALL_SWIOTLB".trim()}" }
+    let all: Vec<str> = []
+    let done = false
+    inside = false
+    let mine = "$TUNING_MARK\nmemory=${most}GB\nguiApplications=false$boot"
+    for x in lines {
+        let bare = x.trim().lower()
+        if bare.starts_with("[") { inside = bare == "[wsl2]" }
+        let key = setting_name(x)
+        all.push(if inside && (key == "memory" || key == "guiapplications" || (key == "kernelcommandline" && !alone)) { "$SET_ASIDE_MARK$x" } else { x.clone() })
+        if inside && !done { all.push(mine.clone()); done = true }
+    }
+    let text = std.text.join(all, "\n")
+    if done { return text }
+    let end = text.trim().clone()
+    if end.is_empty() { "[wsl2]\n$mine\n" } else { "$end\n\n[wsl2]\n$mine\n" }
+}
+
+priv fn write_tuning(folders: Folders, limit_gb: Option<u64>) needs { runbay.proc.Proc, std.sys.Fs } fails { SetupFailed } {
+    let path = wsl_config(folders)
+    let new = with_tuning(read_text(path), limit_gb)
+    if new.trim().is_empty() { delete_file(path) } else if !write_text(path, new) { fail SetupFailed { why: .TuningNotSaved } }
+}

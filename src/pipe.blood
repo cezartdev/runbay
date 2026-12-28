@@ -1,0 +1,101 @@
+/// A minimal HTTP client over Docker's named pipe.
+///
+/// It asks for HTTP/1.0: Docker then answers without chunking the body and closes at the end, so the reply is
+/// everything that arrives until then. `DOCKER_HOST` decides the pipe when it points to one.
+namespace runbay.pipe
+
+const GENERIC_READ_WRITE: u32 = 0xC0000000
+const OPEN_EXISTING: u32 = 3
+const INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+const CHUNK: u64 = 65536
+const MAX_BODY: u64 = 32 * 1024 * 1024
+
+@derive(Copy, Eq, Show)
+pub struct Unreachable {}
+
+pub struct Reply {
+    pub status: u64
+    pub raw_stream: bool = false
+    pub body: Vec<u8> = []
+}
+
+pub fn Reply.ok(r: Reply) -> bool { r.status < 400 }
+
+pub fn docker_pipes(docker_host: Option<str>) -> Vec<str> {
+    if docker_host is .Some(host) && host.starts_with("npipe://") {
+        return [host[8..].clone().replace("/", "\\").clone()]
+    }
+    ["\\\\.\\pipe\\dockerDesktopLinuxEngine", "\\\\.\\pipe\\docker_engine"]
+}
+
+pub fn desktop_pipes() -> Vec<str> { docker_pipes(.None) }
+
+pub fn is_served(names: Vec<str>) -> bool needs { runbay.sys.Win32 } { names.any { n => runbay.sys.Win32.wait_pipe(runbay.sys.utf16z(n), 200) != 0 } }
+
+priv fn connect(names: Vec<str>) -> u64 needs { runbay.sys.Win32 } fails { Unreachable } {
+    for name in names {
+        let path = runbay.sys.utf16z(name)
+        for _ in 0..3 {
+            let h = runbay.sys.Win32.create_file(path, GENERIC_READ_WRITE, 0, 0, OPEN_EXISTING, 0, 0)
+            if h != INVALID_HANDLE { return h }
+            if runbay.sys.Win32.wait_pipe(path, 2000) == 0 { break }
+        }
+    }
+    fail Unreachable {}
+}
+
+priv fn exchange(names: Vec<str>, method: str, path: str, body: str, extra: str, open: u64 -> (), each: [u8] -> bool) needs { runbay.sys.Win32 } fails { Unreachable } {
+    let h = connect(names)?
+    defer { open(0); let _ = runbay.sys.Win32.close_handle(h) }
+    let request = std.bytes.of_str("$method $path HTTP/1.0\r\nHost: docker\r\n${extra}Content-Type: application/json\r\nContent-Length: ${body.len()}\r\n\r\n$body")
+    let sent: u32 = 0
+    if runbay.sys.Win32.write_file(h, request, request.len().to_u32(), mut sent, 0) == 0 { fail Unreachable {} }
+    open(h)
+    let chunk = Vec.filled<u8>(CHUNK, 0)
+    while true {
+        let got: u32 = 0
+        if runbay.sys.Win32.read_file(h, mut chunk, CHUNK.to_u32(), mut got, 0) == 0 { return }
+        if !each(chunk.view_of()[0..got.to_u64()]) { return }
+    }
+}
+
+pub fn call(names: Vec<str>, method: str, path: str) -> Reply needs { runbay.sys.Win32 } fails { Unreachable } { send(names, method, path, "")? }
+
+pub fn send(names: Vec<str>, method: str, path: str, body: str) -> Reply needs { runbay.sys.Win32 } fails { Unreachable } {
+    let all = std.bytes.Bytes.new()
+    exchange(names, method, path, body, "", { _ => {} }) { part =>
+        all.push_bytes(part)
+        all.len() < MAX_BODY
+    }?
+    parse(all) ?? fail Unreachable {}
+}
+
+pub fn listen(names: Vec<str>, path: str, open: u64 -> (), each: () -> ()) needs { runbay.sys.Win32 } fails { Unreachable } {
+    exchange(names, "GET", path, "", "${runbay.requests.QUIET_HEADER}\r\n", open) { _ =>
+        each()
+        true
+    }?
+}
+
+pub fn parse(all: [u8]) -> Option<Reply> {
+    let end: u64 = 0
+    while !matches_at(all, end, "\r\n\r\n") {
+        end += 1
+        if end + 4 > all.len() { return .None }
+    }
+    let head = std.text.from_utf8_lossy(all[0..end])
+    let lines = head.split("\r\n")
+    let words = lines[0].split(" ")
+    if words.len() < 2 || !words[0].starts_with("HTTP/") { return .None }
+    let status = std.num.parse_u64(words[1]) ?? 0
+    if status == 0 { return .None }
+    let body = std.bytes.Bytes.new()
+    body.push_bytes(all[end + 4..])
+    .Some(Reply { status, raw_stream: head.contains("application/vnd.docker.raw-stream"), body: std.bytes.Bytes.into_vec(move body) })
+}
+
+priv fn matches_at(all: [u8], from: u64, mark: str) -> bool {
+    if from + mark.len() > all.len() { return false }
+    for i in 0..mark.len() { if all[from + i] != mark.byte(i) { return false } }
+    true
+}

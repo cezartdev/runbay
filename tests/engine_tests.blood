@@ -1,0 +1,8 @@
+/// Tests for `src/engine.blood`.
+namespace runbay.engine
+
+test "the VM id is stored the way Windows expects it" {
+    assert read_guid("00112233-4455-6677-8899-AABBCCDDEEFF\n") == [0x00112233, 0x66774455, 0xBBAA9988, 0xFFEEDDCC]
+    assert read_guid("no VM here").is_empty()
+    assert read_guid("").is_empty()
+}

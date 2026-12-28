@@ -1,0 +1,72 @@
+/// The menu of the icon next to the clock: a small window that looks like the app.
+namespace runbay
+
+pub const MENU_W: f32 = 290.0
+const MENU_PAD: f32 = 6.0
+const MENU_HEAD: f32 = 56.0
+const MENU_ROW: f32 = 34.0
+const MENU_RULE: f32 = 11.0
+
+priv fn docker_choices(s: State) -> Vec<MenuChoice> {
+    let all: Vec<MenuChoice> = match s.docker_status { .Up | .Resting => [.Restart, .Stop], .Down => [.Start], _ => [] }
+    if !s.uses_own_engine() && s.setup.has_desktop { all.push(.Desktop) }
+    all
+}
+
+pub fn menu_height(s: State) -> f32 {
+    let n = docker_choices(s).len()
+    MENU_PAD * 2.0 + MENU_HEAD + MENU_RULE * (if n == 0 { 2.0 } else { 3.0 }) + MENU_ROW * (4.0 + n.to_f32())
+}
+
+pub fn draw_menu(s: State, mut v: ui.View<Msg>) {
+    let p = look.palette(s.light, s.prefs.tone)
+    v.col("root", ui.Box { h: .Fill, pad: ui.Insets.all(MENU_PAD), style: v.style(ui.Style { bg: .Some(p.panel) }) }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .CloseMenu)
+        v.row("state", ui.Box { h: .Fixed(MENU_HEAD), gap: 14.0, align: .Center, pad: ui.Insets { left: 15.0, right: 10.0 } }) { mut v =>
+            status_dot(mut v, .Some(match s.docker_status { .Up => p.good, .Down => p.bad, _ => p.warn }), p)
+            v.col("text", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                look.plain_text(mut v, "link", docker_status_text(s), 13.5, ui.FACE_SEMIBOLD, p.text)
+                if s.docker_status is .Up { look.plain_text(mut v, "count", running_text(s), 12.0, ui.FACE_REGULAR, p.muted) }
+            }
+        }
+        menu_rule(mut v, "a", p)
+        for c in [MenuChoice.Open, .Panel, .Settings] { menu_item(s, c, p, mut v) }
+        menu_rule(mut v, "b", p)
+        let some = docker_choices(s)
+        for c in some { menu_item(s, c, p, mut v) }
+        if !some.is_empty() { menu_rule(mut v, "c", p) }
+        menu_item(s, .Quit, p, mut v)
+    }
+}
+
+fn running_text(s: State) -> str {
+    let up: u64 = 0
+    for c in s.containers { if c.is_active() { up += 1 } }
+    if s.containers.is_empty() { return s.t("Sin contenedores", "No containers") }
+    s.t("$up de ${s.containers.len()} contenedores en ejecución", "$up of ${s.containers.len()} containers running")
+}
+
+priv fn menu_rule(mut v: ui.View<Msg>, key: str, p: look.Palette) {
+    v.col("rule_$key", ui.Box { h: .Fixed(MENU_RULE), justify: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => look.hairline(mut v, "line", p) }
+}
+
+priv fn menu_item(s: State, c: MenuChoice, p: look.Palette, mut v: ui.View<Msg>) {
+    let (key, icon, label) = match c {
+        .Open => ("open", look.ICON_WINDOW, s.t("Abrir Runbay", "Open Runbay"))
+        .Panel => ("panel", look.ICON_PANEL, panel_name(s))
+        .Settings => ("settings", look.ICON_SETTINGS, page_name(s, .Settings))
+        .Start => ("start", look.ICON_PLAY, s.t("Iniciar Docker", "Start Docker"))
+        .Restart => ("restart", look.ICON_RESTART, s.t("Reiniciar Docker…", "Restart Docker…"))
+        .Stop => ("stop", look.ICON_STOP, s.t("Detener Docker…", "Stop Docker…"))
+        .Desktop => ("desktop", look.ICON_LINK, s.t("Abrir Docker Desktop", "Open Docker Desktop"))
+        .Quit => ("quit", look.ICON_POWER, s.t("Salir de Runbay", "Quit Runbay"))
+    }
+    let over = ui.Color.over_srgb(p.panel, p.accent, 0.16)
+    let st = v.style(ui.Style { bg: .Some(p.panel), hover_bg: .Some(over), pressed_bg: .Some(ui.Color.over_srgb(p.panel, p.accent, 0.26)), radius: 7.0 })
+    v.row(key, ui.Box { h: .Fixed(MENU_ROW), gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0, right: 10.0 }, style: st }) { mut v =>
+        look.glyph(mut v, "icon", icon, 18.0, match c { .Start => p.good, .Stop => p.stop, _ => p.muted })
+        look.plain_text(mut v, "label", label, 13.0, ui.FACE_REGULAR, p.text)
+    }
+    v.on_click(.MenuPicked(c))
+    v.describe_click_label(label)
+}

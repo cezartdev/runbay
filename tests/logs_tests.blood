@@ -1,0 +1,20 @@
+/// Tests for `src/logs.blood`.
+namespace runbay
+
+priv fn texts(lines: Vec<str>, cols: u64, back: u64, room: u64) -> Vec<str> {
+    [lines[r.line][r.from..r.to].clone() for r in visible_rows(lines, cols, back, room)]
+}
+
+test "long lines are split without breaking characters" {
+    let lines: Vec<str> = ["uno", "ñandúes", ""]
+    assert total_rows(lines, 3) == 5
+    assert texts(lines, 3, 0, 9) == ["uno", "ñan", "dúe", "s", ""]
+}
+
+test "the last rows are seen, and it can be scrolled up" {
+    let lines: Vec<str> = ["a", "bbbb", "c"]
+    assert texts(lines, 2, 0, 2) == ["bb", "c"]
+    assert texts(lines, 2, 1, 2) == ["bb", "bb"]
+    assert texts(lines, 2, 2, 2) == ["a", "bb"]
+    assert texts(lines, 2, 9, 2).is_empty()
+}

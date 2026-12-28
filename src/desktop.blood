@@ -1,0 +1,147 @@
+/// Uses Docker Desktop's engine without its interface.
+///
+/// They are separate programs: `com.docker.backend.exe` and WSL run the engine, and that program opens the
+/// interface, with its window and its icon next to the clock. If the interface exits with code 0 the engine
+/// takes it as a normal close and goes on; with any other code it assumes a crash and opens it again.
+///
+/// - While Docker is being started from the app, the interface is closed as soon as it appears, and only
+///   once: if Docker opens it again it has something to say.
+/// - The rest of the time it is closed only after several checks in a row without a visible window.
+/// - `PROCESSENTRY32W` is read as an array of 32-bit words.
+namespace runbay.desktop
+
+const UI_EXE: str = "Docker Desktop.exe"
+const ENGINE_EXE: str = "com.docker.backend.exe"
+const UI_FOLDER: str = "\\frontend\\"
+const TRAY_WINDOW_CLASS: str = "Electron_NotifyIconHostWindow"
+
+const STARTUP_POLL_MS: u32 = 100
+const IDLE_POLL_MS: u32 = 500
+const IDLE_POLLS_PER_CHECK: u64 = 10
+const WINDOWLESS_CHECKS: u64 = 3
+const STARTUP_POLLS: u64 = 1200
+
+const SNAPSHOT_PROCESSES: u32 = 2
+const BAD_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
+const PROCESS_ENTRY_WORDS: u64 = 142
+const PROCESS_ENTRY_PID: u64 = 2
+const PROCESS_ENTRY_PARENT: u64 = 8
+const PROCESS_ENTRY_NAME: u64 = 11
+const MAX_NAME: u64 = 260
+const TERMINATE_AND_QUERY: u32 = 0x1001
+const MAX_WINDOWS: u64 = 4000
+const MAX_PATH: u64 = 1024
+
+@target(os: "windows")
+pub shareable extern service Kernel {
+    fn snapshot(what: u32, pid: u32) -> u64 = "CreateToolhelp32Snapshot";
+    fn first_process(snapshot: u64, @ptr mut entry: [u32]) -> i32 = "Process32FirstW";
+    fn next_process(snapshot: u64, @ptr mut entry: [u32]) -> i32 = "Process32NextW";
+    fn open_process(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn process_path(process: u64, flags: u32, @ptr mut path: [u16], mut len: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn end_process(process: u64, code: u32) -> i32 = "TerminateProcess";
+    fn next_window(parent: u64, after: u64, class: u64, title: u64) -> u64 = "FindWindowExW";
+    fn next_of_class(parent: u64, after: u64, @ptr class: [u16], title: u64) -> u64 = "FindWindowExW";
+}
+
+pub struct UiCloser {
+    pub enabled: std.sync.Atomic<u64>
+    pub startup_polls_left: std.sync.Atomic<u64>
+}
+
+pub fn new_closer() -> UiCloser { UiCloser { enabled: std.sync.Atomic.new<u64>(0), startup_polls_left: std.sync.Atomic.new<u64>(0) } }
+
+pub fn UiCloser.expect_startup(d: UiCloser) { d.startup_polls_left.store(STARTUP_POLLS, .Release) }
+
+pub fn UiCloser.allow_ui(d: UiCloser) { d.startup_polls_left.store(0, .Release) }
+
+pub fn run(d: UiCloser) needs { Kernel, runbay.tray.Shell, runbay.sys.Win32 } {
+    let turns: u64 = 0
+    let quiet: u64 = 0
+    while true {
+        let left = d.startup_polls_left.load(.Acquire)
+        runbay.sys.Win32.pause(if left > 0 { STARTUP_POLL_MS } else { IDLE_POLL_MS })
+        if d.enabled.load(.Acquire) == 0 { quiet = 0; continue }
+        if left > 0 {
+            quiet = 0
+            let next = if close_ui() { 0 } else { left - 1 }
+            if d.startup_polls_left.load(.Acquire) == left { d.startup_polls_left.store(next, .Release) }
+            continue
+        }
+        turns += 1
+        if turns % IDLE_POLLS_PER_CHECK != 0 { continue }
+        quiet = if ui_pid() is .Some(pid) && !has_window(pid) { quiet + 1 } else { 0 }
+        if quiet >= WINDOWLESS_CHECKS { quiet = 0; let _ = close_ui() }
+    }
+}
+
+pub fn close_ui() -> bool needs { Kernel, runbay.tray.Shell, runbay.sys.Win32 } {
+    let .Some(pid) = ui_pid() else { return false }
+    let process = Kernel.open_process(TERMINATE_AND_QUERY, 0, pid)
+    if process == 0 { return false }
+    let path = Vec.filled<u16>(MAX_PATH, 0)
+    let len = MAX_PATH.to_u32()
+    let known = Kernel.process_path(process, 0, mut path, mut len) != 0
+    let ours = known && utf16_text(path, len.to_u64()).contains(UI_FOLDER)
+    if ours { remove_tray_icon(pid) }
+    let done = ours && Kernel.end_process(process, 0) != 0
+    let _ = runbay.sys.Win32.close_handle(process)
+    done
+}
+
+priv fn ui_pid() -> Option<u32> needs { Kernel, runbay.sys.Win32 } {
+    let all = Kernel.snapshot(SNAPSHOT_PROCESSES, 0)
+    if all == BAD_HANDLE { return .None }
+    let e = Vec.filled<u32>(PROCESS_ENTRY_WORDS, 0)
+    e[0] = PROCESS_ENTRY_WORDS.to_u32() * 4
+    let engines: Vec<u32> = []
+    let faces: Vec<(u32, u32)> = []
+    let more = Kernel.first_process(all, mut e) != 0
+    while more {
+        let name = process_entry_name(e)
+        if name == ENGINE_EXE { engines.push(e[PROCESS_ENTRY_PID]) }
+        if name == UI_EXE { faces.push((e[PROCESS_ENTRY_PID], e[PROCESS_ENTRY_PARENT])) }
+        more = Kernel.next_process(all, mut e) != 0
+    }
+    let _ = runbay.sys.Win32.close_handle(all)
+    for (pid, parent) in faces { if engines.contains(parent) { return .Some(pid) } }
+    .None
+}
+
+pub fn process_entry_name(e: Vec<u32>) -> str {
+    let units: Vec<u16> = []
+    for i in 0..MAX_NAME {
+        let word = e[PROCESS_ENTRY_NAME + i / 2]
+        let unit = if i % 2 == 0 { word & 0xFFFF } else { word >> 16 }
+        if unit == 0 { break }
+        units.push(unit.to_u16())
+    }
+    utf16_text(units, units.len())
+}
+
+priv fn utf16_text(units: Vec<u16>, len: u64) -> str { std.sys.utf16_to_utf8([units[i] for i in 0..len]) ?? "" }
+
+priv fn window_owner(hwnd: u64) -> u32 needs { runbay.sys.Win32 } {
+    let pid: u32 = 0
+    let _ = runbay.sys.Win32.window_thread(hwnd, mut pid)
+    pid
+}
+
+priv fn has_window(pid: u32) -> bool needs { Kernel, runbay.sys.Win32 } {
+    let hwnd = Kernel.next_window(0, 0, 0, 0)
+    for _ in 0..MAX_WINDOWS {
+        if hwnd == 0 { break }
+        if window_owner(hwnd) == pid && runbay.sys.Win32.is_visible(hwnd) != 0 { return true }
+        hwnd = Kernel.next_window(0, hwnd, 0, 0)
+    }
+    false
+}
+
+priv fn remove_tray_icon(pid: u32) needs { Kernel, runbay.tray.Shell, runbay.sys.Win32 } {
+    let class = runbay.sys.utf16z(TRAY_WINDOW_CLASS)
+    let hwnd = Kernel.next_of_class(0, 0, class, 0)
+    while hwnd != 0 {
+        if window_owner(hwnd) == pid { runbay.tray.remove_foreign_icons(hwnd) }
+        hwnd = Kernel.next_of_class(0, hwnd, class, 0)
+    }
+}

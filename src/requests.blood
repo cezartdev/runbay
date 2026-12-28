@@ -1,0 +1,198 @@
+/// What Runbay's engine changes in the requests that go to dockerd. No side effects.
+///
+/// dockerd runs on Linux and does not know what `C:\project` is: when a container or a volume is created,
+/// those paths become `/mnt/c/project`. In a mount the Windows path ends at the second colon; without one,
+/// `v:/data` is a volume called `v`. The rest arrives untouched, and a body that is not understood is passed
+/// as it is so that dockerd complains.
+///
+/// Each connection carries a single request, so that all of them can be looked at: dockerd is asked to close
+/// after answering, and Docker clients just open another one. Requests with the `X-Runbay: quiet` header only
+/// listen, and do not count as using Docker.
+namespace runbay.requests
+
+pub struct RequestHead {
+    pub method: str
+    pub path: str
+    pub length: Option<u64> = .None
+    pub chunked: bool = false
+    pub upgrade: bool = false
+    pub quiet: bool = false
+}
+
+pub const QUIET_HEADER: str = "X-Runbay: quiet"
+
+pub fn head_end(all: [u8]) -> Option<u64> {
+    let at = std.bytes.find(all, 0, all.len(), std.bytes.of_str("\r\n\r\n"))
+    if at + 4 > all.len() { .None } else { .Some(at + 4) }
+}
+
+pub fn read_head(text: str) -> RequestHead {
+    let lines = text.split("\r\n")
+    let words = lines[0].split(" ")
+    let path = if words.len() > 1 { path_without_version(words[1]) } else { "" }
+    let h = RequestHead { method: words[0].clone(), path }
+    for i in 1..lines.len() {
+        let (name, value) = header_field(lines[i])
+        match name {
+            "content-length" => h.length = (try std.num.parse_u64(value)).ok()
+            "transfer-encoding" => h.chunked = value.contains("chunked")
+            "upgrade" => h.upgrade = true
+            "x-runbay" => h.quiet = true
+            _ => {}
+        }
+    }
+    h
+}
+
+priv fn header_field(line: str) -> (str, str) {
+    let at = line.find(":") ?? return ("", "")
+    (lower(line[0..at]), lower(line[at + 1..]).trim().clone())
+}
+
+priv fn lower(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(s) { out.push_byte(if b >= 'A' && b <= 'Z' { b + 32 } else { b }) }
+    out.to_str() ?? ""
+}
+
+priv fn path_without_version(url: str) -> str {
+    let end = url.find("?") ?? url.len()
+    let path = url[0..end].clone()
+    if !path.starts_with("/v1.") { return path }
+    let cut = path.find_from("/", 1) ?? return path
+    path[cut..].clone()
+}
+
+pub fn RequestHead.carries_paths(h: RequestHead) -> bool { h.method == "POST" && (h.path == "/containers/create" || h.path == "/volumes/create") }
+
+pub fn write_head(text: str, h: RequestHead, body: Option<u64>) -> str {
+    let lines = text.split("\r\n")
+    let out = lines[0].clone()
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { continue }
+        let (name, _) = header_field(lines[i])
+        if name == "x-runbay" || (name == "connection" && !h.upgrade) { continue }
+        if body is .Some(_) && (name == "content-length" || name == "transfer-encoding") { continue }
+        out.push("\r\n${lines[i]}")
+    }
+    if !h.upgrade { out.push("\r\nConnection: close") }
+    if body is .Some(n) { out.push("\r\nContent-Length: $n") }
+    out.push("\r\n\r\n")
+    out
+}
+
+pub fn complete_body(h: RequestHead, got: [u8]) -> Option<Vec<u8>> {
+    let out = std.bytes.Bytes.new()
+    if !h.chunked {
+        let n = h.length ?? 0
+        if got.len() < n { return .None }
+        out.push_bytes(got[0..n])
+        return .Some(std.bytes.Bytes.into_vec(move out))
+    }
+    let at: u64 = 0
+    while true {
+        let end = std.bytes.find(got, at, got.len(), std.bytes.of_str("\r\n"))
+        if end + 2 > got.len() { return .None }
+        let size = parse_hex(got[at..end])
+        at = end + 2
+        if size == 0 { return .Some(std.bytes.Bytes.into_vec(move out)) }
+        if size > MAX_BODY_CHUNK || at + size + 2 > got.len() { return .None }
+        out.push_bytes(got[at..at + size])
+        at += size + 2
+    }
+    .None
+}
+
+const MAX_BODY_CHUNK: u64 = 64 * 1024 * 1024
+
+priv fn parse_hex(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s {
+        let d = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { break }
+        if n > MAX_BODY_CHUNK { return n }
+        n = n * 16 + d.to_u64()
+    }
+    n
+}
+
+pub fn linux_path(path: str) -> str {
+    if !is_drive_path(path) { return path.clone() }
+    let rest = path[2..].clone().replace("\\", "/")
+    let drive = lower(path[0..1])
+    "/mnt/$drive$rest"
+}
+
+priv fn is_drive_path(p: str) -> bool {
+    if p.len() < 3 || p.byte(1) != ':' || (p.byte(2) != '\\' && p.byte(2) != '/') { return false }
+    let c = p.byte(0)
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+pub fn linux_bind(bind: str) -> str {
+    if !is_drive_path(bind) { return bind.clone() }
+    let end = bind.find_from(":", 2) ?? return bind.clone()
+    let source = linux_path(bind[0..end].clone())
+    "$source${bind[end..]}"
+}
+
+const HOST_NAME: str = "host.docker.internal"
+
+pub fn rewrite_body(h: RequestHead, body: [u8]) -> Vec<u8> {
+    let v = try { std.json.Value.parse_bytes(body)? } catch { std.json.Bad { .. } => return unchanged(body) }
+    if !v.is_object() { return unchanged(body) }
+    let out = if h.path == "/volumes/create" {
+        rewrite_object(v) { k, x => if k == "DriverOpts" && x.is_object() { .Some(rewrite_object(x) { k, x => if k == "device" { translated(x, false) } else { .None } }) } else { .None } }
+    } else {
+        rewrite_object(v) { k, x => if k == "HostConfig" && x.is_object() { .Some(host_config(x)) } else { .None } }
+    }
+    std.bytes.of_str(out)
+}
+
+priv fn unchanged(body: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn translated(v: std.json.Value, bind: bool) -> Option<str> {
+    let .Some(s) = v.as_str() else { return .None }
+    .Some(std.json.encode(if bind { linux_bind(s) } else { linux_path(s) }))
+}
+
+priv fn host_config(v: std.json.Value) -> str {
+    let extra: Vec<str> = []
+    let listed = false
+    if v.get_view("ExtraHosts") is .Some(x) {
+        listed = true
+        for i in 0..x.len() { if x.at_view(i) is .Some(one) && one.as_str() is .Some(s) { extra.push(s) } }
+    }
+    let mode = if v.get_view("NetworkMode") is .Some(m) { m.as_str() ?? "" } else { "" }
+    if !mode.starts_with("container:") && !extra.any({ e => e.starts_with(HOST_NAME) }) { extra.push("$HOST_NAME:host-gateway") }
+    let hosts = std.json.encode(extra)
+    let out = rewrite_object(v) { k, x => match k {
+        "Binds" => if x.is_array() { .Some(rewrite_array(x) { one => translated(one, true) }) } else { .None }
+        "Mounts" => if x.is_array() { .Some(rewrite_array(x) { one => if one.is_object() { .Some(rewrite_object(one) { k, x => if k == "Source" { translated(x, false) } else { .None } }) } else { .None } }) } else { .None }
+        "ExtraHosts" => .Some(hosts.clone())
+        _ => .None
+    } }
+    if listed || extra.is_empty() { return out }
+    let rest = out[1..]
+    if rest == "}" { "{\"ExtraHosts\":$hosts}" } else { "{\"ExtraHosts\":$hosts,$rest" }
+}
+
+priv fn rewrite_object(v: std.json.Value, f: (str, std.json.Value) -> Option<str>) -> str {
+    let .Object { keys, values } = v else { return v.encode() }
+    let parts: Vec<str> = []
+    for i in 0..keys.len() {
+        let key = std.json.encode(keys.get(i).clone())
+        let value = f(keys.get(i), values.get(i)) ?? values.get(i).encode()
+        parts.push("$key:$value")
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn rewrite_array(v: std.json.Value, f: std.json.Value -> Option<str>) -> str {
+    let parts: Vec<str> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { parts.push(f(x) ?? x.encode()) } }
+    "[${std.text.join(parts, ",")}]"
+}

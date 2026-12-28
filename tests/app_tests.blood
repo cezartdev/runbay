@@ -1,0 +1,955 @@
+/// Tests for the state, the settings and every view, drawn without a window.
+namespace runbay
+
+const W: f32 = 1180.0
+const H: f32 = 760.0
+
+priv fn make(id: str, project: str, service: str, phase: Phase, first: Vec<str>) -> Container {
+    Container { id: id.clone(), name: "$project-$service-1", service: service.clone(), project: project.clone(), image: "img", phase, status: "Up 2 hours", depends_on: first.clone() }
+}
+
+priv fn state() -> State {
+    State {
+        docker_status: .Up
+        containers: [
+            make("1", "shop", "api", .Running, ["zdb", "queue"])
+            make("2", "shop", "queue", .Running, ["zdb"])
+            make("3", "shop", "zdb", .Running, [])
+            make("4", "", "standalone", .Exited, [])
+        ]
+        expanded_projects: ["shop", ""]
+    }
+}
+
+test "projects start folded, and searching shows what is inside" {
+    let s = state()
+    s.expanded_projects = []
+    let w = scene(s, W, H)
+    assert w.rect_of(rows_id(.Containers).child("g_shop")) is .Some(_)
+    assert w.rect_of(row_id("shop", "1")) is .None && w.rect_of(row_id("", "4")) is .None
+    let _ = send(mut s, .ToggleProject("shop"))
+    let u = scene(s, W, H)
+    assert u.rect_of(row_id("shop", "1")) is .Some(_) && u.rect_of(row_id("", "4")) is .None
+    let _ = send(mut s, .ToggleProject("shop"))
+    assert s.expanded_projects.is_empty()
+    s.search_text = "api"
+    let x = scene(s, W, H)
+    assert x.rect_of(row_id("shop", "1")) is .Some(_)
+}
+
+test "if Docker does not start, it says where to look" {
+    let s = State {}
+    let _ = send(mut s, .Power(.Start))
+    for _ in 0..200 { let _ = send(mut s, .Tick) }
+    assert s.docker_status == .Down
+    assert s.notice.contains("Docker Desktop")
+}
+
+test "a process name is read from where Windows leaves it" {
+    let e = Vec.filled<u32>(142, 0)
+    let units = sys.utf16z("Docker Desktop.exe")
+    for i in 0..units.len() { e[11 + i / 2] |= units[i].to_u32() << (i % 2 * 16).to_u32() }
+    assert desktop.process_entry_name(e) == "Docker Desktop.exe"
+}
+
+priv fn send(mut s: State, move msg: Msg) -> Vec<Effect> {
+    let cmds = ui.Cmds.new<Msg>()
+    let effects: Vec<Effect> = []
+    update(mut s, move msg, mut cmds, mut effects)
+    effects
+}
+
+priv fn got(mut s: State, move what: Outcome) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    receive(mut s, move what, mut effects)
+    effects
+}
+
+test "dependencies stop last and start first" {
+    let s = state()
+    assert s.ordered_targets(.Stop, .Project("shop")) == ["1", "2", "3"]
+    for i in 0..3u64 { s.containers[i].phase = .Exited }
+    assert s.ordered_targets(.Start, .Project("shop")) == ["3", "2", "1"]
+}
+
+test "a dependency cycle does not loop forever" {
+    let s = state()
+    s.containers[2].depends_on = ["api"]
+    assert s.ordered_targets(.Stop, .Project("shop")).len() == 3
+}
+
+test "an action only touches what it applies to" {
+    let s = state()
+    s.containers[0].phase = .Exited
+    assert s.ordered_targets(.Start, .Project("shop")) == ["1"]
+    assert s.ordered_targets(.Stop, .Containers(["4"])).is_empty()
+    assert s.ordered_targets(.Delete, .Containers(["4"])) == ["4"]
+    assert s.ordered_targets(.Delete, .Containers(["nobody"])).is_empty()
+}
+
+test "a busy container gets no other action until it finishes" {
+    let s = state()
+    assert send(mut s, .RunVerb { verb: .Stop, on: .Containers(["1"]) }).len() == 1
+    assert s.busy_with("1") == .Some(.Stop)
+    assert send(mut s, .RunVerb { verb: .Restart, on: .Containers(["1"]) }).is_empty()
+    let _ = got(mut s, .ActionFinished { id: "1", verb: .Stop, error: .None })
+    assert s.busy_with("1") is .None
+    assert s.notice.is_empty()
+}
+
+test "deleting asks for confirmation" {
+    let s = state()
+    assert send(mut s, .ConfirmDelete(.Containers(["4"]))).is_empty()
+    assert send(mut s, .Cancel).is_empty()
+    assert send(mut s, .Delete).is_empty()
+    let _ = send(mut s, .ConfirmDelete(.Containers(["4"])))
+    let effects = send(mut s, .Delete)
+    assert effects.len() == 1
+    if effects[0] is .Run(.On { verb, ids }) { assert verb == .Delete; assert ids == ["4"] } else { assert false }
+    assert s.pending_delete is .None
+}
+
+test "an error is explained with the container name" {
+    let s = state()
+    let _ = got(mut s, .ActionFinished { id: "1", verb: .Start, error: .Some(.Message("port in use")) })
+    assert s.notice == "No se pudo iniciar shop-api-1: port in use"
+}
+
+test "many events in a row end in one more request per list" {
+    let s = state()
+    assert got(mut s, .Changed).len() == 3
+    for _ in 0..20 { assert got(mut s, .Changed).is_empty() }
+    assert got(mut s, .Containers(s.containers.clone())).len() == 1
+    assert got(mut s, .Containers(s.containers.clone())).is_empty()
+    assert got(mut s, .Images { all: [], images_size: 0 }).len() == 1
+    assert got(mut s, .Images { all: [], images_size: 0 }).is_empty()
+    assert got(mut s, .Volumes([])).len() == 1
+    assert got(mut s, .Volumes([])).is_empty()
+}
+
+priv fn image(repo: str, id: str) -> Image { Image { handle: "$repo:1", id: id.clone(), repo: repo.clone(), tag: "1", size: 1000, age: 86400 } }
+
+priv fn library() -> State {
+    let s = state()
+    s.containers[0].image_id = "aaa"
+    s.containers[0].volumes = ["data"]
+    let _ = got(mut s, .Images { all: [image("web", "aaa"), image("old", "bbb")], images_size: 1500 })
+    let _ = got(mut s, .Volumes([Volume { name: "data", size: .Some(10), age: .Some(86400) }, Volume { name: "standalone", size: .None, age: .None }]))
+    s
+}
+
+test "filters separate what a container uses" {
+    let s = library()
+    s.usage_filter = .Used
+    assert [i.repo.clone() for i in s.images if s.shows_image(i)] == ["web"]
+    assert [x.name.clone() for x in s.volumes if s.shows_volume(x)] == ["data"]
+    s.usage_filter = .Unused
+    assert [i.repo.clone() for i in s.images if s.shows_image(i)] == ["old"]
+    assert [x.name.clone() for x in s.volumes if s.shows_volume(x)] == ["standalone"]
+}
+
+test "deleting an image or a volume asks for confirmation and leaves containers alone" {
+    let s = library()
+    let _ = send(mut s, .ConfirmDelete(.Images(["old:1"])))
+    let effects = send(mut s, .Delete)
+    assert effects.len() == 1
+    assert effects[0] is .Run(.DropImage(_))
+    assert s.busy_with("old:1") == .Some(.Delete)
+    let _ = send(mut s, .ConfirmDelete(.Volumes(["standalone"])))
+    assert send(mut s, .Delete)[0] is .Run(.DropVolume(_))
+    let _ = got(mut s, .ActionFinished { id: "standalone", verb: .Delete, error: .Some(.Message("in use")) })
+    assert s.notice == "No se pudo borrar standalone: in use"
+    assert s.busy_with("standalone") is .None
+}
+
+test "if the image about to be deleted is gone, the confirmation closes" {
+    let s = library()
+    let _ = send(mut s, .ConfirmDelete(.Images(["old:1"])))
+    let _ = got(mut s, .Images { all: [image("web", "aaa")], images_size: 1000 })
+    assert s.pending_delete is .None
+}
+
+test "a volume is only created with a valid name" {
+    let s = library()
+    let _ = send(mut s, .OpenNewVolume)
+    let _ = send(mut s, .SetVolumeName("a b"))
+    assert send(mut s, .CreateVolume).is_empty()
+    assert s.new_volume_name.is_some()
+    let _ = send(mut s, .SetVolumeName(" data2 "))
+    let effects = send(mut s, .CreateVolume)
+    if effects[0] is .Run(.NewVolume(name)) { assert name == "data2" } else { assert false }
+    assert s.new_volume_name is .None
+}
+
+test "changing page clears the search and stops reading logs" {
+    let s = library()
+    let _ = send(mut s, .ShowLogs("1"))
+    let _ = got(mut s, .Logs { id: "1", lines: ["hello"] })
+    let _ = send(mut s, .Search("x"))
+    let _ = send(mut s, .ShowPage(.Images))
+    assert s.search_text.is_empty()
+    for _ in 0..12 { for e in send(mut s, .Tick) { assert !(e is .Ask(.Logs(_))) } }
+    assert send(mut s, .ShowPage(.Containers)).any { e => e is .Ask(.Logs(_)) }
+}
+
+test "chart history does not grow forever" {
+    let s = state()
+    for n in 1..200u64 { let _ = got(mut s, .Samples([Sample { id: "1", cpu_ns: n, system_ns: n * 10, cpus: 1, mem: 5, mem_limit: 9 }])) }
+    assert s.history.len() == HISTORY_LEN
+    assert (s.history[0].cpu - 10.0).abs() < 0.01
+    assert s.history[0].mem == 5
+}
+
+test "the main window and the panel take turns, and only coexist during the swap" {
+    let s = state()
+    assert (s.has_main(), s.has_mini()) == (true, false)
+    let _ = send(mut s, .SwapWindow)
+    assert (s.has_main(), s.has_mini()) == (true, true)
+    let _ = send(mut s, .SwapWindow)
+    s.swapping_windows = false
+    assert (s.has_main(), s.has_mini()) == (false, true)
+    let _ = send(mut s, .SwapWindow)
+    s.swapping_windows = false
+    assert (s.has_main(), s.has_mini()) == (true, false)
+    assert send(mut s, .TogglePin)[0] is .Pin(false)
+    let _ = send(mut s, .Quit)
+    assert (s.has_main(), s.has_mini()) == (false, false)
+}
+
+test "on close, the app stays in the background until reopened from its icon" {
+    let s = state()
+    let _ = send(mut s, .CloseApp)
+    assert (s.hidden, s.closed, s.has_main()) == (true, false, true)
+    let effects = send(mut s, .Reveal(.Last))
+    assert (s.hidden, s.panel_mode) == (false, false)
+    assert effects.any { e => e is .Ask(.Containers) }
+    assert effects.any { e => e is .BringToFront }
+    let _ = send(mut s, .CloseApp)
+    let _ = send(mut s, .Reveal(.Panel))
+    assert (s.hidden, s.panel_mode, s.swapping_windows) == (false, true, false)
+    let _ = send(mut s, .SwapWindow)
+    s.swapping_windows = false
+    let _ = send(mut s, .Reveal(.Panel))
+    assert (s.panel_mode, s.swapping_windows) == (true, true)
+}
+
+test "without background mode, closing the window closes the app" {
+    let s = state()
+    assert send(mut s, .KeepInBackground(false))[0] is .Save
+    let _ = send(mut s, .CloseApp)
+    assert (s.hidden, s.closed) == (false, true)
+}
+
+test "logs are not read with the panel, and are read again in the main window" {
+    let s = state()
+    let _ = send(mut s, .ShowLogs("1"))
+    let _ = got(mut s, .Logs { id: "1", lines: ["hello"] })
+    let _ = send(mut s, .SwapWindow)
+    s.swapping_windows = false
+    assert !send(mut s, .Tick).any { e => e is .Ask(.Logs(_)) }
+    assert send(mut s, .SwapWindow).any { e => e is .Ask(.Logs(_)) }
+}
+
+test "a failed list is explained and does not mean Docker has stopped" {
+    let s = state()
+    let _ = got(mut s, .Changed)
+    let _ = got(mut s, .ListFailed { page: .Images, error: .Message("permission denied") })
+    assert s.docker_status == .Up
+    assert s.notice == "No se pudieron leer las imágenes: permission denied"
+    assert send(mut s, .ShowPage(.Images)).len() == 1
+}
+
+test "if the container is gone, its logs and its confirmation close" {
+    let s = state()
+    let _ = send(mut s, .ShowLogs("1"))
+    let _ = send(mut s, .ConfirmDelete(.Containers(["1"])))
+    let _ = got(mut s, .Containers([make("4", "", "standalone", .Exited, [])]))
+    assert s.logs_container.is_empty()
+    assert s.pending_delete is .None
+}
+
+test "logs of another container are thrown away" {
+    let s = state()
+    let _ = send(mut s, .ShowLogs("1"))
+    let _ = send(mut s, .ShowLogs("2"))
+    let _ = got(mut s, .Logs { id: "1", lines: ["old"] })
+    assert s.logs.is_empty()
+    let _ = got(mut s, .Logs { id: "2", lines: ["new"] })
+    assert s.logs == ["new"]
+}
+
+test "when a container stops, its last lines are read" {
+    let s = state()
+    let _ = send(mut s, .ShowLogs("1"))
+    let _ = got(mut s, .Logs { id: "1", lines: ["hello"] })
+    let items = s.containers.clone()
+    items[0].phase = .Exited
+    let effects = got(mut s, .Containers(items))
+    assert effects.len() == 1
+    assert effects[0] is .Ask(.Logs(_))
+}
+
+test "without Docker the list is emptied, and filled again when it is back" {
+    let s = state()
+    let _ = got(mut s, .Changed)
+    let _ = got(mut s, .Down)
+    assert s.docker_status == .Down
+    assert s.containers.is_empty()
+    assert send(mut s, .Power(.Start)).len() == 1
+    let _ = got(mut s, .Down)
+    assert s.docker_status == .Starting
+    assert got(mut s, .Changed).len() == 1
+    let _ = got(mut s, .Containers(state().containers))
+    assert s.docker_status == .Up
+}
+
+test "search looks at name, image and project" {
+    let s = state()
+    s.search_text = " SHOP "
+    assert s.matches_filters(s.containers[0])
+    assert !s.matches_filters(s.containers[3])
+    s.search_text = ""
+    s.only_running = true
+    assert !s.matches_filters(s.containers[3])
+}
+
+test "selecting a project selects its containers, and a filter leaves out those it hides" {
+    let s = state()
+    let _ = send(mut s, .Select { ids: ["1", "2", "3"], on: true })
+    let _ = send(mut s, .Select { ids: ["1"], on: true })
+    assert s.visible_selection() == ["1", "2", "3"]
+    assert s.checkbox_of(s.selectable()) == .Some
+    assert s.checkbox_of(["1", "2", "3"]) == .On
+    assert s.checkbox_of(["4"]) == .Off
+    let _ = send(mut s, .Search("queue"))
+    assert s.visible_selection() == ["2"]
+    let _ = send(mut s, .Search(""))
+    let _ = send(mut s, .Select { ids: ["2"], on: false })
+    assert s.visible_selection() == ["1", "3"]
+    let _ = send(mut s, .ShowPage(.Images))
+    assert s.selected.is_empty()
+}
+
+test "starting the selection resumes what is paused and leaves alone what is running" {
+    let s = state()
+    s.containers[1].phase = .Paused
+    let effects = send(mut s, .RunVerb { verb: .Start, on: .Containers(["1", "2", "4"]) })
+    assert effects.len() == 2
+    if effects[0] is .Run(.On { verb, ids }) { assert verb == .Resume; assert ids == ["2"] } else { assert false }
+    if effects[1] is .Run(.On { verb, ids }) { assert verb == .Start; assert ids == ["4"] } else { assert false }
+    assert s.ordered_targets(.Pause, .Containers(["1", "2", "4"])) == ["1"]
+}
+
+test "what a container uses can be selected, but deleting leaves it where it is" {
+    let s = library()
+    s.page = .Images
+    assert s.selectable() == ["web:1", "old:1"]
+    s.page = .Volumes
+    assert s.selectable() == ["data", "standalone"]
+    s.volumes.push(Volume { name: "other", size: .None, age: .None })
+    let _ = send(mut s, .Select { ids: s.selectable(), on: true })
+    assert s.unused(s.visible_selection(), false) == ["standalone", "other"]
+    assert in_use_text(s, s.visible_selection(), false).contains("shop-api-1")
+    let _ = send(mut s, .ConfirmDelete(.Volumes(s.visible_selection())))
+    let effects = send(mut s, .Delete)
+    assert effects.len() == 2
+    if effects[1] is .Run(.DropVolume(name)) { assert name == "other" } else { assert false }
+    let _ = send(mut s, .ConfirmDelete(.Volumes(["data"])))
+    assert send(mut s, .Delete).is_empty()
+    let _ = got(mut s, .Volumes([Volume { name: "new", size: .None, age: .None }]))
+    assert s.selected.is_empty()
+}
+
+test "several errors in a row are not hidden silently" {
+    let s = state()
+    let _ = got(mut s, .ActionFinished { id: "1", verb: .Stop, error: .Some(.NoReply) })
+    assert s.notice == "No se pudo detener shop-api-1: Docker no responde"
+    let _ = got(mut s, .ActionFinished { id: "2", verb: .Stop, error: .Some(.Status(500)) })
+    assert s.notice == "Fallaron 2 acciones. La última: No se pudo detener shop-queue-1: Docker respondió con el error 500"
+    let _ = send(mut s, .HideNotice)
+    let _ = got(mut s, .ActionFinished { id: "2", verb: .Stop, error: .Some(.NoReply) })
+    assert !s.notice.contains("2 acciones")
+}
+
+test "theme and language follow Windows until one is chosen" {
+    let s = State { system_light: true, system_lang: .En }
+    s.apply_prefs()
+    assert (s.light, s.lang) == (true, .En)
+    assert send(mut s, .SetScheme(.Dark))[0] is .Save
+    assert send(mut s, .SetSpeech(.Es))[0] is .Save
+    assert (s.light, s.lang) == (false, .Es)
+    let _ = send(mut s, .SetScheme(.System))
+    let _ = send(mut s, .SetSpeech(.System))
+    assert (s.light, s.lang) == (true, .En)
+}
+
+test "what is saved reads back the same, and missing or odd values do no harm" {
+    let p = Prefs { scheme: .Dark, tone: .Cherry, speech: .En, open_panel: true, start_docker: true, hide_desktop_ui: false, engine: .Runbay, stop_when_idle: false, side_open: false, charts: true, pinned: false, panel_at: .Some(sys.ScreenPoint { x: -1200, y: 40 }) }
+    assert read_prefs(p.to_json()) == p
+    for t in look.tones() { assert read_prefs(Prefs { tone: t }.to_json()).tone == t }
+    assert read_prefs("") == Prefs {}
+    assert !read_prefs("{\"background\":false}").background
+    assert read_prefs("{\"background\":false}").hide_desktop_ui
+    assert read_prefs("{\"panel_x\":5}").panel_at is .None
+    assert read_prefs("{\"tone\":\"mars\",\"pinned\":false,\"new\":1}") == Prefs { pinned: false }
+}
+
+test "Docker is started when the app opens only if asked for, and only once" {
+    let s = State {}
+    assert got(mut s, .Down).is_empty()
+    let u = State { prefs: Prefs { start_docker: true } }
+    assert got(mut u, .Down).any { e => e is .Power(.Start) }
+    assert u.docker_status == .Starting
+    let _ = got(mut u, .Containers([]))
+    assert !got(mut u, .Down).any { e => e is .Power(_) }
+    assert u.docker_status == .Down
+}
+
+test "stopping or restarting Docker is not over while it still answers" {
+    let s = state()
+    assert send(mut s, .ConfirmPower(.Stop)).is_empty()
+    assert send(mut s, .Power(.Stop)).any { e => e is .Power(.Stop) }
+    assert s.pending_power is .None
+    let _ = got(mut s, .Containers(state().containers))
+    assert s.docker_status == .Stopping
+    let _ = got(mut s, .Down)
+    assert s.docker_status == .Down
+    let u = state()
+    let _ = send(mut u, .Power(.Restart))
+    let _ = got(mut u, .Down)
+    assert u.docker_status == .Starting
+    let _ = got(mut u, .Containers(state().containers))
+    assert u.docker_status == .Up
+}
+
+test "a long list of names is summarized" {
+    assert summarize_names(["a", "b", "c"], .Es) == "a, b, c"
+    assert summarize_names(["a", "b", "c", "d", "e"], .Es) == "a, b, c y 2 más"
+}
+
+test "the curve goes through the samples and never beyond them" {
+    let y: Vec<f32> = [0.0, 0.0, 50.0, 60.0, 10.0, 10.0, 90.0]
+    let m = slopes_of(y)
+    for i in 1..y.len() {
+        let (a, b) = (y[i - 1], y[i])
+        assert (curve_at(a, b, m[i - 1], m[i], 0.0) - a).abs() < 0.001
+        assert (curve_at(a, b, m[i - 1], m[i], 1.0) - b).abs() < 0.001
+        for k in 1..10u64 {
+            let at = curve_at(a, b, m[i - 1], m[i], k.to_f32() / 10.0)
+            assert at >= std.num.min(a, b) - 0.01 && at <= std.num.max(a, b) + 0.01
+        }
+    }
+}
+
+priv fn on_msg(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let effects: Vec<Effect> = []
+    update(mut s, move msg, mut cmds, mut effects)
+    cmds
+}
+
+priv fn redraw(mut w: ui.Scene<Msg>, s: State) {
+    let sh = ui.FakeShell {}
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_main)
+}
+
+priv fn scene(s: State, width: f32, height: f32) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(512, width, height)
+    w.prefer(.Instant)
+    redraw(mut w, s)
+    w
+}
+
+priv fn rows_id(p: Page) -> ui.Id { page_id(p).child("list").child("rows").child("all").child("body") }
+
+priv fn row_id(project: str, id: str) -> ui.Id { rows_id(.Containers).child("k_$project").child("c_$id") }
+
+test "the stop button does not open the logs, and the row does" {
+    let s = state()
+    let w = scene(s, W, H)
+    let .Some(b) = w.rect_of(row_id("shop", "1").child("end").child("pin").child("stop")) else { assert false; return }
+    w.input_with(mut s, .Down { x: b.x + 16.0, y: b.y + 16.0 }, draw_main, on_msg)
+    w.input_with(mut s, .Up { x: b.x + 16.0, y: b.y + 16.0 }, draw_main, on_msg)
+    assert s.busy_with("1") == .Some(.Stop)
+    assert s.logs_container.is_empty()
+    redraw(mut w, s)
+    let .Some(r) = w.rect_of(row_id("shop", "2")) else { assert false; return }
+    w.input_with(mut s, .Down { x: r.x + 120.0, y: r.y + 10.0 }, draw_main, on_msg)
+    w.input_with(mut s, .Up { x: r.x + 120.0, y: r.y + 10.0 }, draw_main, on_msg)
+    assert s.logs_container == "2"
+}
+
+test "project rows and container rows share columns" {
+    let s = state()
+    let w = scene(s, 1700.0, H)
+    let group = rows_id(.Containers).child("g_shop")
+    let head = page_id(.Containers).child("list").child("columns")
+    for cell in ["name", "status", "id", "image", "ports", "cpu", "mem", "started"] {
+        let (Option.Some(a), Option.Some(b), Option.Some(c)) = (w.rect_of(group.child("strip").child("cells").child(cell)), w.rect_of(row_id("shop", "1").child("strip").child("cells").child(cell)), w.rect_of(head.child("strip").child("cells").child(cell))) else { assert false; return }
+        assert (a.x - b.x).abs() < 0.6
+        assert (a.x - c.x).abs() < 0.6
+    }
+}
+
+test "a hundred containers in every state are drawn in both themes and in the smallest window" {
+    for light in [false, true] {
+        for link in [DockerStatus.Waiting, .Up, .Down, .Starting] {
+            let s = state()
+            s.light = light
+            s.docker_status = link
+            s.notice = "A very long notice"
+            s.history = [TotalUsage { cpu: i.to_f32(), mem: i * 1000000 } for i in 0..HISTORY_LEN]
+            for i in 0..100u64 { s.containers.push(make("x$i", "", "service-$i", .Running, [])) }
+            s.logs_container = "x99"
+            s.logs = ["hello", "goodbye"]
+            s.pending_delete = .Some(.Project("shop"))
+            let w = scene(s, 980.0, 560.0)
+            assert (w.rect_of(row_id("", "x99")) is .Some(_)) == (link == .Up)
+        }
+    }
+}
+
+test "the three pages and the dialogs are drawn with the sidebar open and folded" {
+    for width in [980.0f32, 1300.0] {
+        for page in [Page.Containers, .Images, .Volumes] {
+            let s = library()
+            s.page = page
+            s.lang = if width > 1000.0 { .Es } else { .En }
+            s.new_volume_name = .Some("ab")
+            let w = scene(s, width, 560.0)
+            assert w.rect_of(search_id(page)) is .Some(_)
+            assert w.rect_of(new_volume_field_id()) is .Some(_)
+        }
+    }
+}
+
+test "deleting what is in use explains why it cannot be done" {
+    let s = library()
+    s.page = .Volumes
+    let w = scene(s, W, H)
+    let ask = ui.key("root").child("ask").child("center").child("middle").child("panel").child("actions")
+    assert click(mut w, mut s, rows_id(.Volumes).child("v_data").child("end").child("pin").child("actions").child("delete").child("action"))
+    assert w.rect_of(ask.child("cancel")) is .Some(_)
+    assert w.rect_of(ask.child("delete")) is .None
+    let _ = send(mut s, .Cancel)
+    redraw(mut w, s)
+    assert click(mut w, mut s, rows_id(.Volumes).child("v_standalone").child("end").child("pin").child("actions").child("delete").child("action"))
+    assert w.rect_of(ask.child("delete")) is .Some(_)
+}
+
+test "the floating panel is as tall as its rows" {
+    for n in [0u64, 1, 7] {
+        let s = state()
+        s.containers = [make("m$i", "shop", "s$i", .Running, []) for i in 0..n]
+        let h = mini_height(s)
+        let w = ui.Scene.open<Msg>(256, MINI_W, h)
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_mini)
+        if n == 0 { continue }
+        let .Some(last) = w.rect_of(ui.key("root").child("rows").child("m_m${n - 1}")) else { assert false; return }
+        assert last.y + last.h <= h
+        assert h - (last.y + last.h) < 12.0
+    }
+}
+
+priv fn click(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id) -> bool {
+    let .Some(r) = w.rect_of(id) else { return false }
+    let (x, y) = (r.x + r.w / 2.0, r.y + r.h / 2.0)
+    w.input_with(mut s, .Down { x, y }, draw_main, on_msg)
+    w.input_with(mut s, .Up { x, y }, draw_main, on_msg)
+    redraw(mut w, s)
+    true
+}
+
+test "the checkbox selects without opening the logs and brings the buttons for several" {
+    let s = state()
+    let w = scene(s, W, H)
+    let bulk = page_id(.Containers).child("tools").child("bulk")
+    assert w.rect_of(bulk) is .None
+    assert click(mut w, mut s, row_id("shop", "1").child("strip").child("cells").child("tick").child("action"))
+    assert s.selected == ["1"]
+    assert s.logs_container.is_empty()
+    assert click(mut w, mut s, rows_id(.Containers).child("g_shop").child("strip").child("cells").child("tick").child("action"))
+    assert s.visible_selection().len() == 3
+    assert s.expanded_projects == ["shop", ""]
+    assert click(mut w, mut s, bulk.child("verbs").child("stop").child("action"))
+    assert s.busy.len() == 3
+    assert click(mut w, mut s, page_id(.Containers).child("list").child("columns").child("strip").child("cells").child("tick").child("action"))
+    assert s.visible_selection().len() == 4
+    assert click(mut w, mut s, bulk.child("clear").child("action"))
+    assert s.selected.is_empty()
+}
+
+test "the buttons for several fit the smallest window in both languages" {
+    for lang in [Lang.Es, .En] {
+        for page in [Page.Containers, .Images, .Volumes] {
+            let s = library()
+            s.page = page
+            s.lang = lang
+            s.selected = s.selectable()
+            let w = scene(s, 980.0, 560.0)
+            let tools = page_id(page).child("tools")
+            let (Option.Some(r), Option.Some(chip)) = (w.rect_of(tools.child("bulk")), w.rect_of(tools.child(if page is .Containers { "up" } else { "unused" }))) else { assert false; return }
+            assert r.x >= chip.x + chip.w
+            assert r.x + r.w <= 980.0 - PAGE_PAD + 0.5
+        }
+    }
+}
+
+test "every settings topic is drawn and its options respond" {
+    for lang in [Lang.Es, .En] {
+        for topic in [SettingsTopic.General, .Look, .Language, .Docker] {
+            for link in [DockerStatus.Up, .Down] {
+                let s = state()
+                s.page = .Settings
+                s.topic = topic
+                s.lang = lang
+                s.docker_status = link
+                let w = scene(s, 980.0, 560.0)
+                assert w.rect_of(form_id(topic)) is .Some(_)
+            }
+        }
+    }
+    let s = state()
+    s.page = .Settings
+    s.topic = .Look
+    let w = scene(s, W, 900.0)
+    assert click(mut w, mut s, form_id(.Look).child("schemes").child("light"))
+    assert s.light
+    assert click(mut w, mut s, form_id(.Look).child("tones1").child("cherry"))
+    assert s.prefs.tone == .Cherry
+    s.topic = .General
+    let u = scene(s, W, 900.0)
+    assert click(mut u, mut s, form_id(.General).child("docker"))
+    assert s.prefs.start_docker
+}
+
+test "choosing Runbay's engine installs it if missing, and then works with it" {
+    let s = state()
+    s.setup = installer.SetupStatus { surveyed: true, has_desktop: true }
+    assert send(mut s, .UseEngine(.Runbay)).any { e => e is .Setup(.Install) }
+    assert !s.uses_own_engine() && s.docker_status == .Up
+    assert send(mut s, .UseEngine(.Runbay)).is_empty()
+    assert send(mut s, .Setup(.Import { every_image: false })).is_empty()
+    let _ = got(mut s, .Step(.Fetching { what: "Alpine Linux", part: 40 }))
+    assert s.setup_step is .Some(_)
+    let _ = got(mut s, .SetupStatus(installer.SetupStatus { surveyed: true, has_desktop: true, installed: true }))
+    assert got(mut s, .Done { job: .Install, setup_error: .None }).any { e => e is .Setup(.Start) }
+    assert s.uses_own_engine() && s.prefs.start_docker
+    assert s.docker_status == .Starting && s.containers.is_empty()
+    let _ = got(mut s, .Containers(state().containers))
+    let _ = got(mut s, .Done { job: .Start, setup_error: .None })
+    assert s.docker_status == .Up && s.setup_job is .None
+    assert send(mut s, .UseEngine(.Desktop)).any { e => e is .Setup(.SelectDesktopCli) }
+    assert !s.uses_own_engine() && s.docker_status == .Waiting
+}
+
+test "if Runbay's engine does not start, it says so and can be tried again" {
+    let s = state()
+    s.setup = installer.SetupStatus { surveyed: true, installed: true }
+    s.prefs.engine = .Runbay
+    s.docker_status = .Down
+    assert send(mut s, .Power(.Start)).any { e => e is .Setup(.Start) }
+    let _ = got(mut s, .Done { job: .Start, setup_error: .Some(installer.SetupError.NoStart) })
+    assert s.docker_status == .Down && !s.notice.is_empty() && s.setup_job is .None
+    assert send(mut s, .Power(.Start)).any { e => e is .Setup(.Start) }
+}
+
+test "restarting Runbay's engine is noticed even if it is never seen stopped" {
+    let s = state()
+    s.setup = installer.SetupStatus { surveyed: true, installed: true }
+    s.prefs.engine = .Runbay
+    assert send(mut s, .Power(.Restart)).any { e => e is .Setup(.Restart) }
+    let _ = got(mut s, .Step(.Halting))
+    let _ = got(mut s, .Containers(state().containers))
+    assert s.docker_status == .Restarting
+    let _ = got(mut s, .Step(.Waking))
+    assert s.docker_status == .Starting && s.containers.is_empty()
+    let _ = got(mut s, .Containers(state().containers))
+    assert s.docker_status == .Up
+    let _ = got(mut s, .Done { job: .Restart, setup_error: .None })
+    assert s.docker_status == .Up && s.setup_job is .None
+}
+
+test "at rest, only someone looking at the app wakes Docker" {
+    let s = state()
+    s.setup = installer.SetupStatus { surveyed: true, installed: true }
+    s.prefs.engine = .Runbay
+    let _ = got(mut s, .Down)
+    let _ = got(mut s, .PipeAnswered)
+    assert s.docker_status == .Resting
+    assert send(mut s, .OpenMenu).is_empty()
+    assert send(mut s, .Tick).any { e => e is .Ask(.Containers) }
+    let _ = got(mut s, .Containers(state().containers))
+    assert s.docker_status == .Up
+    let u = state()
+    let _ = got(mut u, .Down)
+    let _ = got(mut u, .PipeAnswered)
+    assert u.docker_status == .Down
+}
+
+test "the engine settings fit and offer what applies in each case" {
+    for lang in [Lang.Es, .En] {
+        for kit in [installer.SetupStatus { surveyed: true }, installer.SetupStatus { surveyed: true, has_desktop: true }, installer.SetupStatus { surveyed: true, has_desktop: true, installed: true, limit_gb: 8 }, installer.SetupStatus { surveyed: true, has_desktop: true, installed: true, is_tuned: true, limit_gb: 8, max_limit_gb: 16 }] {
+            for engine in [Source.Runbay, .Desktop] {
+                let s = state()
+                s.page = .Settings
+                s.topic = .Docker
+                s.lang = lang
+                s.setup = kit
+                s.prefs.engine = engine
+                s.docker_status = if s.lacks_engine() { .Down } else { .Up }
+                let form = form_id(.Docker)
+                let w = scene(s, 980.0, 2000.0)
+                assert (w.rect_of(form.child("tune")) is .Some(_)) == (kit.installed && s.uses_own_engine())
+                assert (w.rect_of(form.child("limits")) is .Some(_)) == (kit.is_tuned && s.uses_own_engine())
+                assert w.rect_of(form.child("limits").child("gb32")) is .None
+                assert (w.rect_of(form.child("bring_row")) is .Some(_)) == (kit.installed && s.uses_own_engine())
+                assert (w.rect_of(form.child("open")) is .Some(_)) == (kit.has_desktop && !s.uses_own_engine())
+                assert w.rect_of(form.child("power").child("start")) is .None
+                s.setup_job = .Some(installer.Job.Import { every_image: true })
+                s.setup_step = .Some(installer.Step.Image { at: 2, of: 4, name: "postgres:17" })
+                let u = scene(s, 980.0, 2000.0)
+                assert u.rect_of(form.child("progress")) is .Some(_) && u.rect_of(form.child("bring_row")) is .None
+            }
+        }
+    }
+    let s = State { docker_status: .Down, setup: installer.SetupStatus { surveyed: true } }
+    let w = scene(s, W, H)
+    let off = ui.key("root").child("shell").child("main").child("page").child("offline")
+    assert click(mut w, mut s, off.child("install"))
+    assert s.setup_job == .Some(installer.Job.Install)
+}
+
+priv fn form_id(t: SettingsTopic) -> ui.Id { page_id(.Settings).child("body").child("card").child("rows_${t.key()}").child("form") }
+
+priv fn crowd(n: u64) -> State {
+    let s = state()
+    for i in 0..n { s.containers.push(make("x$i", "", "service-$i", .Running, [])) }
+    s
+}
+
+test "the wheel scrolls the table, stops at the ends and goes sideways with shift" {
+    let s = crowd(60)
+    let w = scene(s, 980.0, 596.0)
+    let .Some(box) = w.rect_of(page_id(.Containers).child("list").child("rows")) else { assert false; return }
+    let (x, y) = (box.x + 400.0, box.y + 40.0)
+    w.input_with(mut s, .Wheel { x, y, dy: 100.0 }, draw_main, on_msg)
+    assert (s.scroll_x, s.scroll_y) == (0.0, 100.0)
+    w.input_with(mut s, .Wheel { x, y, dy: -900.0 }, draw_main, on_msg)
+    assert s.scroll_y == 0.0
+    w.input_with(mut s, .Wheel { x, y, dy: 99999.0 }, draw_main, on_msg)
+    redraw(mut w, s)
+    let .Some(last) = w.rect_of(row_id("", "4")) else { assert false; return }
+    assert (last.y + last.h - box.y - box.h).abs() < 1.0
+    w.input_with(mut s, .Wheel { x, y, dy: 0.0, dx: 99999.0 }, draw_main, on_msg)
+    let g = table_shape(s, 980.0 - SIDEBAR_THIN_W - PAGE_PAD * 2.0, ACTIONS_W)
+    assert g.max_scroll() > 0.0
+    assert s.scroll_x == g.max_scroll()
+}
+
+test "scrolling sideways only keeps the buttons, and the last column is fully visible" {
+    let s = state()
+    let w = scene(s, 980.0, 596.0)
+    let row = row_id("shop", "1")
+    let one = row.child("strip").child("cells")
+    let (Option.Some(name), Option.Some(stop)) = (w.rect_of(one.child("name")), w.rect_of(row.child("end").child("pin").child("stop"))) else { assert false; return }
+    s.scroll_x = 50.0
+    redraw(mut w, s)
+    let .Some(moved) = w.rect_of(one.child("name")) else { assert false; return }
+    assert (name.x - moved.x - 50.0).abs() < 0.6
+    s.scroll_x = 99999.0
+    redraw(mut w, s)
+    assert w.rect_of(row.child("end").child("pin").child("stop")) == .Some(stop)
+    let (Option.Some(last), Option.Some(pin)) = (w.rect_of(one.child("started")), w.rect_of(row.child("end").child("pin"))) else { assert false; return }
+    assert last.x + last.w <= pin.x
+    assert stop.x - pin.x >= 10.0
+}
+
+test "the wheel also scrolls images and volumes with the mouse over a row" {
+    for page in [Page.Images, .Volumes] {
+        let s = library()
+        s.page = page
+        for i in 0..40u64 {
+            s.images.push(Image { handle: "x$i:1", id: "x$i", repo: "x$i", tag: "1", size: i, age: 5 })
+            s.volumes.push(Volume { name: "x$i", size: .Some(i), age: .None })
+        }
+        let w = scene(s, 980.0, 596.0)
+        let .Some(box) = w.rect_of(page_id(page).child("list").child("rows")) else { assert false; return }
+        w.input_with(mut s, .Wheel { x: box.x + 200.0, y: box.y + 60.0, dy: 100.0 }, draw_main, on_msg)
+        assert s.scroll_y == 100.0
+    }
+}
+
+priv fn names(s: State) -> str { std.text.join([i.handle.clone() for i in s.sorted_images()], "") }
+
+test "clicking a title sorts by that column, and clicking again reverses it" {
+    let s = library()
+    s.page = .Images
+    s.images = [
+        Image { handle: "b", id: "2", repo: "b", tag: "", size: 5, age: 10 }
+        Image { handle: "a", id: "1", repo: "A", tag: "x", size: 9, age: 30 }
+        Image { handle: "c", id: "3", repo: "c", tag: "y", size: 7, age: 20 }
+    ]
+    let w = scene(s, W, H)
+    let head = page_id(.Images).child("list").child("columns").child("strip").child("cells")
+    assert names(s) == "bca"
+    assert click(mut w, mut s, head.child("size"))
+    assert names(s) == "acb"
+    assert click(mut w, mut s, head.child("size"))
+    assert names(s) == "bca"
+    assert click(mut w, mut s, head.child("name"))
+    assert names(s) == "abc"
+    assert click(mut w, mut s, head.child("tag"))
+    assert names(s) == "acb"
+    assert click(mut w, mut s, head.child("tag"))
+    assert names(s) == "cab"
+}
+
+test "projects are sorted by what they use together, with their containers behind" {
+    let s = state()
+    s.containers = [make("1", "a", "x", .Running, []), make("2", "b", "y", .Running, []), make("3", "b", "z", .Running, []), make("4", "", "w", .Exited, [])]
+    s.usage = [Usage { id: "1", cpu: 5.0, mem: 1 }, Usage { id: "2", cpu: 2.0, mem: 1 }, Usage { id: "3", cpu: 4.0, mem: 1 }]
+    let _ = send(mut s, .SortBy(.Cpu))
+    let g = s.groups()
+    assert [x.project.clone() for x in g] == ["b", "a", ""]
+    assert g[0].at == [2, 1]
+    let _ = send(mut s, .SortBy(.Name))
+    assert [x.project.clone() for x in s.groups()] == ["a", "b", ""]
+    let _ = send(mut s, .SortBy(.Name))
+    assert [x.project.clone() for x in s.groups()] == ["b", "a", ""]
+}
+
+test "dragging a column edge changes its width, and a double click undoes it" {
+    let s = library()
+    s.page = .Images
+    let w = scene(s, 1400.0, H)
+    let head = page_id(.Images).child("list").child("columns").child("strip").child("cells")
+    let (Option.Some(name), Option.Some(grip)) = (w.rect_of(head.child("name")), w.rect_of(head.child("grip_name"))) else { assert false; return }
+    let (x, y) = (grip.x + 6.0, grip.y + 10.0)
+    w.input_with(mut s, .Down { x, y }, draw_main, on_msg)
+    redraw(mut w, s)
+    for step in [-20.0f32, -60.0, -90.0] {
+        w.input_with(mut s, .Move { x: x + step, y }, draw_main, on_msg)
+        redraw(mut w, s)
+        let .Some(now) = w.rect_of(head.child("name")) else { assert false; return }
+        assert (now.w - name.w - step).abs() < 1.0
+        assert now.x == name.x
+    }
+    w.input_with(mut s, .Up { x: x - 90.0, y }, draw_main, on_msg)
+    assert s.column_drag is .None
+    assert read_prefs(s.prefs.to_json()).grids == s.prefs.grids
+    let g = table_shape(s, 1000.0, ROW_BUTTON)
+    assert g.view - g.total < 5.0
+    let _ = send(mut s, .GrabColumnEdge { at: 0, x: 500.0, widths: g.widths.clone() })
+    let _ = send(mut s, .DragColumnEdge(-9000.0))
+    assert table_shape(s, 1000.0, ROW_BUTTON).widths[0] == MIN_COLUMN_W
+    let _ = send(mut s, .ResetColumnWidths)
+    assert s.prefs.grids[1].widths.is_empty()
+}
+
+test "the icon menu opens the right window and confirms before stopping Docker" {
+    let s = state()
+    let _ = send(mut s, .OpenMenu)
+    assert s.has_menu() && s.menu_open
+    let _ = send(mut s, .CloseApp)
+    let _ = send(mut s, .MenuPicked(.Stop))
+    assert (s.menu_open, s.has_menu(), s.hidden, s.pending_power) == (false, true, false, .Some(.Stop))
+    s.panel_mode = true
+    let _ = send(mut s, .MenuPicked(.Settings))
+    assert (s.panel_mode, s.swapping_windows, s.page) == (false, true, .Settings)
+    let _ = send(mut s, .MenuPicked(.Quit))
+    assert !s.has_menu()
+}
+
+test "dragging the scrollbar takes the table from one end to the other" {
+    let s = crowd(60)
+    let w = scene(s, 980.0, 596.0)
+    let rail = page_id(.Containers).child("list").child("rows").child("side").child("rail")
+    let .Some(r) = w.rect_of(rail) else { assert false; return }
+    let x = r.x + r.w / 2.0
+    w.input_with(mut s, .Down { x, y: r.y + 5.0 }, draw_main, on_msg)
+    assert s.scroll_y == 0.0
+    redraw(mut w, s)
+    w.input_with(mut s, .Move { x, y: r.y + r.h + 200.0 }, draw_main, on_msg)
+    let end = s.scroll_y
+    assert end > 1000.0
+    redraw(mut w, s)
+    w.input_with(mut s, .Up { x, y: r.y + r.h }, draw_main, on_msg)
+    assert s.scroll_drag is .None
+    redraw(mut w, s)
+    w.input_with(mut s, .Move { x, y: r.y }, draw_main, on_msg)
+    assert s.scroll_y == end
+}
+
+test "a scrollbar thumb and what it scrolls convert both ways" {
+    for at in [0.0f32, 130.0, 777.0, 1500.0] {
+        let t = thumb(at, 500.0, 2000.0, 480.0)
+        assert (scroll_for_thumb(t.from, 500.0, 2000.0, 480.0) - at).abs() < 1.0
+    }
+    assert thumb(0.0, 500.0, 100.0, 480.0).size == 480.0
+    assert thumb(0.0, 500.0, 900000.0, 480.0).size == 32.0
+}
+
+test "the title bar button switches to the floating panel" {
+    let s = state()
+    let w = scene(s, W, H)
+    let mini = ui.key("root").child("shell").child("title").child("mini")
+    let .Some(r) = w.rect_of(mini) else { assert false; return }
+    assert r.x + r.w == W - sys.CAPTION_BUTTONS
+    assert click(mut w, mut s, mini.child("action"))
+    assert s.panel_mode
+}
+
+test "the icon menu offers what Docker allows, and each option does its job" {
+    let s = state()
+    s.menu_open = true
+    s.menu_created = true
+    s.setup = installer.SetupStatus { surveyed: true, has_desktop: true }
+    for link in [DockerStatus.Up, .Down, .Starting, .Resting] {
+        s.docker_status = link
+        s.prefs.engine = if link is .Starting | .Resting { .Runbay } else { .Desktop }
+        let w = ui.Scene.open<Msg>(128, MENU_W, menu_height(s))
+        w.prefer(.Instant)
+        let sh = ui.FakeShell {}
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_menu)
+        let root = ui.key("root")
+        let .Some(quit) = w.rect_of(root.child("quit")) else { assert false; return }
+        assert (quit.y + quit.h + 6.0 - menu_height(s)).abs() < 1.0
+        assert (w.rect_of(root.child("start")) is .Some(_)) == (link == .Down)
+        assert (w.rect_of(root.child("stop")) is .Some(_)) == (link is .Up | .Resting)
+        assert (w.rect_of(root.child("desktop")) is .Some(_)) == !s.uses_own_engine()
+    }
+}
+
+test "the mouse over a chart points at the nearest sample, and at nothing where there is none" {
+    let r = ui.Rect.new(2.0, 60.0, 590.0, 100.0)
+    assert nearest_sample(0.0, r, HISTORY_LEN) == .Some(0)
+    assert nearest_sample(9999.0, r, HISTORY_LEN) == .Some(HISTORY_LEN - 1)
+    assert nearest_sample(2.0 + 13.0, r, HISTORY_LEN) == .Some(1)
+    assert nearest_sample(300.0, r, 3) == .None
+    assert nearest_sample(592.0, r, 3) == .Some(2)
+    assert nearest_sample(592.0, r, 0) == .None
+    assert clock_text(23 * 3600 + 5 * 60 + 9) == "23:05:09"
+}
+
+test "a chart bubble appears with the mouse and leaves with it" {
+    let s = state()
+    s.prefs.charts = true
+    s.history = [TotalUsage { cpu: 1.5, mem: 2000000, at: 60 + i } for i in 0..HISTORY_LEN]
+    let w = scene(s, 1400.0, 840.0)
+    let card = page_id(.Containers).child("cards").child("mem")
+    let bubble = card.child("bubble").child("box")
+    let .Some(r) = w.rect_of(card) else { assert false; return }
+    for part in [0.1f32, 0.98] {
+        w.input_with(mut s, .Move { x: r.x + r.w * part, y: r.y + 80.0 }, draw_main, on_msg)
+        redraw(mut w, s)
+        let .Some(b) = w.rect_of(bubble) else { assert false; return }
+        assert b.x >= r.x && b.x + b.w <= r.x + r.w
+    }
+    w.input_with(mut s, .Move { x: 5.0, y: 5.0 }, draw_main, on_msg)
+    redraw(mut w, s)
+    assert s.chart_hover == .None
+    assert w.rect_of(bubble) == .None
+}
