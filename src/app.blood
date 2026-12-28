@@ -101,7 +101,6 @@ pub struct State {
     pub swapping_windows: bool = false
     pub hidden: bool = false
     pub menu_open: bool = false
-    pub menu_created: bool = false
     pub closed: bool = false
     pub logo: Option<ui.ImageId> = .None
     pub prefs: Prefs = Prefs {}
@@ -242,11 +241,11 @@ pub enum Effect {
     BringToFront
 }
 
-pub fn State.has_main(s: State) -> bool { !s.closed && (!s.panel_mode || s.swapping_windows) }
+pub fn State.has_main(s: State) -> bool { !s.closed && (s.swapping_windows || (!s.hidden && !s.panel_mode)) }
 
-pub fn State.has_mini(s: State) -> bool { !s.closed && (s.panel_mode || s.swapping_windows) }
+pub fn State.has_mini(s: State) -> bool { !s.closed && (s.swapping_windows || (!s.hidden && s.panel_mode)) }
 
-pub fn State.has_menu(s: State) -> bool { !s.closed && s.menu_created }
+pub fn State.has_menu(s: State) -> bool { !s.closed && s.menu_open }
 
 pub fn State.uses_own_engine(s: State) -> bool { !s.docker_host_forced && s.prefs.engine is .Runbay }
 
@@ -587,7 +586,6 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
         }
         .OpenMenu => {
             s.menu_open = true
-            s.menu_created = true
             if !(s.docker_status is .Resting) { refresh_containers(mut s, mut effects) }
         }
         .CloseMenu => s.menu_open = false

@@ -1,8 +1,9 @@
 """Puts what Runbay installs inside WSL into `src/payload.blood`.
 
-    python engine/pack.py [distro]     # with `distro`, relay.c is compiled in it first
+    python engine/pack.py              # after changing anything but relay.c
+    python engine/pack.py --relay      # compiles relay.c first, in an Alpine container: it needs Docker
 
-That distro must be Alpine with `gcc`, `musl-dev` and `linux-headers`.
+The same source gives the same bytes, so anyone can check that `relay.bin` comes from `relay.c`.
 
 Blood does not embed files, so the installer goes as text and the compiled relay as base64. The version is
 a hash of the contents: a distro with another one is brought up to date. The relay is written aside and
@@ -17,8 +18,9 @@ from pathlib import Path
 HERE = Path(__file__).parent
 RELAY = HERE / "relay.bin"
 PAYLOAD = HERE.parent / "src" / "payload.blood"
+ALPINE = "alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"
 BUILD_RELAY = (
-    "cat > /tmp/r.c && gcc -static -Os -s -Wall -Wextra -Wl,--gc-sections -ffunction-sections "
+    "apk add -q --no-progress gcc musl-dev linux-headers 1>&2 && cat > /tmp/r.c && gcc -static -Os -s -Wall -Wextra -Wl,--gc-sections -ffunction-sections "
     "-o /tmp/r /tmp/r.c 1>&2 && cat /tmp/r"
 )
 DESTINATIONS = {
@@ -32,9 +34,9 @@ DESTINATIONS = {
 RAW_STRING_HASHES = "#" * 3
 
 
-def compile_relay(distro: str) -> None:
+def compile_relay() -> None:
     built = subprocess.run(
-        ["wsl", "-d", distro, "--exec", "sh", "-c", BUILD_RELAY],
+        ["docker", "run", "--rm", "-i", "--platform", "linux/amd64", ALPINE, "sh", "-c", BUILD_RELAY],
         input=(HERE / "relay.c").read_bytes(), stdout=subprocess.PIPE, check=True)
     RELAY.write_bytes(built.stdout)
 
@@ -50,8 +52,8 @@ def files_script() -> str:
 
 
 def main() -> None:
-    if len(sys.argv) > 1:
-        compile_relay(sys.argv[1])
+    if "--relay" in sys.argv[1:]:
+        compile_relay()
     setup = (HERE / "setup.sh").read_text(encoding="utf-8").replace("#FILES#\n", files_script())
     version = hashlib.sha256(setup.encode()).hexdigest()[:12]
     setup = setup.replace("#VERSION#", version)

@@ -11,6 +11,8 @@
 /// - Folders are found by the main thread because worker threads cannot read environment variables.
 /// - Without Docker Desktop, the `docker` CLI, Compose and Buildx are installed too, and saved registry
 ///   passwords move from its credential helper to `wincred`, which keeps them in the same place in Windows.
+///   When Docker Desktop is uninstalled later, that is done as soon as Runbay opens, even if its engine never
+///   stopped.
 /// - `cli.txt` lists the Docker plugins that Runbay installed, so that uninstalling does not delete others.
 /// - Docker Desktop is left as it was after an import. Its `desktop stop` command sometimes never returns, so
 ///   it is enough that its pipes are gone.
@@ -151,7 +153,7 @@ pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.s
         let setup_error: Option<SetupError> = .None
         try {
             match job {
-                .Survey => {}
+                .Survey => replace_missing_desktop(session, outcomes, folders)?
                 .Install => install_engine(session, outcomes, folders)?
                 .Import { every_image } => import_desktop(session, outcomes, folders, every_image)?
                 .Start => start_engine(session, outcomes, folders)?
@@ -335,6 +337,15 @@ priv fn install_cli(session: runbay.DockerSession, outcomes: std.sync.Channel<ru
     let config = "${folders.docker}\\config.json"
     if without_desktop_credentials(read_text(config)) is .Some(new) { let _ = write_text(config, new) }
     let _ = runbay.sys.add_to_path(bin)
+}
+
+priv fn replace_missing_desktop(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    let setup = survey_machine(folders)
+    runbay.report(session, outcomes, .SetupStatus(setup))
+    if setup.has_desktop || !setup.installed || session.use_own_engine.load(.Acquire) == 0 { return }
+    let had_docker = docker_exe(folders).is_some()
+    install_cli(session, outcomes, folders)?
+    if !had_docker { select_docker_context(folders, .Runbay) }
 }
 
 priv fn plugin_list(folders: Folders) -> str { "${folders.data}\\cli.txt" }

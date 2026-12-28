@@ -4,6 +4,8 @@
 # - If Runbay was closed abruptly dockerd may still be up; then this script just stays alongside it.
 # - Windows drives are linked where Docker Desktop and other tools expect to find them.
 # - host.docker.internal is an address that only exists here; the relay carries it to Windows.
+# - The clock comes from Hyper-V when it offers one: with the processor's own, which WSL prefers, the time may
+#   step backwards under load, and databases notice.
 # - The engine has its own cgroup so its memory can be reclaimed without touching the containers. It
 #   gets no swap: what is dropped are pages of its own programs, read again from disk when needed.
 # - Linux keeps what it has read from disk in memory, and Windows does not get that memory back until
@@ -15,6 +17,8 @@ HOST_IP=192.168.127.254
 RELAY_REDIRECT_PORT=61375
 ENGINE_CGROUP=/sys/fs/cgroup/runbay
 REPORTING_ORDER=/sys/module/page_reporting/parameters/page_reporting_order
+CLOCKS=/sys/devices/system/clocksource/clocksource0
+STABLE_CLOCK=hyperv_clocksource_tsc_page
 IDLE_CHECK_SECONDS=30
 SPARE_CACHE_LIMIT_KB=100000
 ENGINE_CACHE_LIMIT_KB=60000
@@ -37,6 +41,10 @@ route_host_address_to_relay() {
         rule="$chain -d $HOST_IP -p tcp -j REDIRECT --to-ports $RELAY_REDIRECT_PORT"
         iptables -t nat -C $rule 2>/dev/null || iptables -t nat -I $rule
     done
+}
+
+use_stable_clock() {
+    grep -q $STABLE_CLOCK $CLOCKS/available_clocksource && echo $STABLE_CLOCK > $CLOCKS/current_clocksource
 }
 
 start_relay() {
@@ -78,6 +86,7 @@ watch_memory() {
 if engine_is_up; then stay_while_engine_is_up; exit 0; fi
 rm -f /var/run/docker.pid
 link_windows_drives
+use_stable_clock 2>/dev/null
 route_host_address_to_relay
 start_relay
 create_engine_cgroup 2>/dev/null
