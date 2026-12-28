@@ -219,7 +219,7 @@ test "the main window and the panel take turns, and only coexist during the swap
 test "on close, the app stays in the background until reopened from its icon" {
     let s = state()
     let _ = send(mut s, .CloseApp)
-    assert (s.hidden, s.closed, s.has_main()) == (true, false, true)
+    assert (s.hidden, s.closed, s.has_main(), s.has_mini()) == (true, false, false, false)
     let effects = send(mut s, .Reveal(.Last))
     assert (s.hidden, s.panel_mode) == (false, false)
     assert effects.any { e => e is .Ask(.Containers) }
@@ -855,7 +855,7 @@ test "the icon menu opens the right window and confirms before stopping Docker" 
     assert s.has_menu() && s.menu_open
     let _ = send(mut s, .CloseApp)
     let _ = send(mut s, .MenuPicked(.Stop))
-    assert (s.menu_open, s.has_menu(), s.hidden, s.pending_power) == (false, true, false, .Some(.Stop))
+    assert (s.menu_open, s.has_menu(), s.hidden, s.pending_power) == (false, false, false, .Some(.Stop))
     s.panel_mode = true
     let _ = send(mut s, .MenuPicked(.Settings))
     assert (s.panel_mode, s.swapping_windows, s.page) == (false, true, .Settings)
@@ -934,7 +934,6 @@ test "the title bar button switches to the floating panel" {
 test "the icon menu offers what Docker allows, and each option does its job" {
     let s = state()
     s.menu_open = true
-    s.menu_created = true
     s.setup = installer.SetupStatus { surveyed: true, has_desktop: true }
     for link in [DockerStatus.Up, .Down, .Starting, .Resting] {
         s.docker_status = link

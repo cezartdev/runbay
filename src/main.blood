@@ -10,6 +10,10 @@
 /// - Worker threads never touch the state: they send outcomes and wake the loop.
 /// - The main window and the floating panel replace each other. Both exist for a few frames, so that the new
 ///   one has its size and is drawn before the old one goes away.
+/// - A window that is not seen does not exist: each one keeps about 55 MB of graphics memory, even hidden. With
+///   none open, Direct3D and the graphics driver are released too. That is why the threads wake the loop
+///   through a window of their own, which only receives messages.
+/// - A window opens hidden and is shown once it is in its place.
 /// - Two action workers, so that a slow stop does not hold up the next action.
 namespace runbay
 
@@ -84,15 +88,14 @@ priv fn uninstall(delete_engine: bool) -> bool needs { proc.Proc, sys.Win32, std
 }
 
 priv fn run_engine() needs { engine.Io, proc.Proc, sys.Win32, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
-    let names: Vec<str> = [engine.PIPE]
-    if !installer.has_desktop(installer.folders()) { names.push(engine.COMMON_PIPE.clone()) }
+    let folders = installer.folders()
     let dir = data_dir()
     let gateway = engine.HostGateway { listener: std.sync.Atomic.new<u64>(0), port: std.sync.Atomic.new<u64>(0) }
     let host_calls = std.sync.Channel.unbounded<engine.HostCall>()
     scope {
         let one = fork { engine.host_call_worker(gateway, host_calls) }
         let two = fork { engine.host_call_worker(gateway, host_calls) }
-        let _ = engine.serve(dir, names, gateway, host_calls) { => load_prefs().stop_when_idle }
+        let _ = engine.serve(dir, gateway, host_calls, { => !installer.has_desktop(folders) }) { => load_prefs().stop_when_idle }
         sys.Win32.exit_process(0)
         one.join_ok()
         two.join_ok()
@@ -144,13 +147,14 @@ priv fn window(
     let menu_announced = false
     let runner = ui.app.Runner.open<Win, Msg>()
     defer runner.close()
+    desk.hwnd.store(tray.create_message_window(), .Release)
     runner.font(look.ICONS, sys.icon_font(), 2)
     runner.font(look.THIN_ICONS, sys.icon_font())
     while runner.next(mut s, { s, mut shell =>
         let theme: ui.tokens.Theme = if s.light { .Light } else { .Dark }
         if s.has_main() {
             shell.window_with(Win.Main, sys.TITLE, ui.app.WindowSpec {
-                kind: .Standard { initial_size: ui.app.Size { w: 1400.0, h: 840.0 }, min: .Some(ui.app.Size { w: 980.0, h: 596.0 }), toolbar: .Unified {}, visible: !s.hidden }
+                kind: .Standard { initial_size: ui.app.Size { w: 1400.0, h: 840.0 }, min: .Some(ui.app.Size { w: 980.0, h: 596.0 }), toolbar: .Unified {}, visible: s.swapping_windows || handles.main.load(.Relaxed) != 0 }
                 theme
                 capacity: 512
             })
@@ -159,7 +163,7 @@ priv fn window(
         }
         if s.has_mini() {
             shell.window_with(Win.Mini, sys.MINI_TITLE, ui.app.WindowSpec {
-                kind: .FloatingPanel { size: ui.app.Size { w: MINI_W, h: mini_height(s) }, focus: .Activating, visible: !s.hidden }
+                kind: .FloatingPanel { size: ui.app.Size { w: MINI_W, h: mini_height(s) }, focus: .Activating, visible: s.swapping_windows || handles.mini.load(.Relaxed) != 0 }
                 theme
                 capacity: 256
             })
@@ -167,7 +171,7 @@ priv fn window(
         }
         if s.has_menu() {
             shell.window_with(Win.Menu, sys.MENU_TITLE, ui.app.WindowSpec {
-                kind: .FloatingPanel { size: ui.app.Size { w: MENU_W, h: menu_height(s) }, focus: .Activating, visible: s.menu_open }
+                kind: .FloatingPanel { size: ui.app.Size { w: MENU_W, h: menu_height(s) }, focus: .Activating, visible: handles.menu.load(.Relaxed) != 0 }
                 theme
                 capacity: 128
             })
@@ -210,10 +214,10 @@ priv fn window(
             s.system_light = sys.is_light_theme()
             s.apply_prefs()
         }
-        let big = !s.panel_mode
+        let had_main = s.has_main()
         update(mut s, move msg, mut cmds, mut effects)
         if menu_announced && !s.menu_open { menu_announced = false; sys.announce_menu(handles.menu.load(.Relaxed), false) }
-        if big && s.panel_mode && !s.swapping_windows { main_placement = sys.placement(handles.main.load(.Relaxed)) }
+        if had_main && !s.has_main() { main_placement = sys.placement(handles.main.load(.Relaxed)) }
     }) {
         let changed = false
         s.clock = sys.time_of_day()
@@ -226,7 +230,8 @@ priv fn window(
         while asks.try_recv() is .Ok(ask) {
             let msg: Msg = match ask { .Open => .Reveal(.Last), .Menu(_) => .OpenMenu, .Quit => .Quit }
             if ask is .Menu(at) { menu_at = at; menu_h = 0.0; menu_ahead = false; s.system_light = sys.is_light_theme(); s.apply_prefs() }
-            runner.send(mut s, if s.has_main() { Win.Main } else { .Mini }, move msg) { mut s, move msg, mut cmds => update(mut s, move msg, mut cmds, mut effects) }
+            let cmds = ui.Cmds.new<Msg>()
+            update(mut s, move msg, mut cmds, mut effects)
             changed = true
         }
         if changed { runner.invalidate_all() }
@@ -244,6 +249,8 @@ priv fn window(
                 menu_ahead = true
             } else if menu_ahead {
                 s.menu_open = false
+                menu_announced = false
+                sys.announce_menu(popup, false)
                 runner.invalidate_all()
             } else if sys.Win32.is_visible(popup) != 0 { sys.bring_to_front(popup) }
         }
@@ -304,7 +311,7 @@ priv fn window(
             runner.wake_now()
         }
         let main = handles.main.load(.Relaxed)
-        desk.hwnd.store(if main != 0 { main } else { handles.mini.load(.Relaxed) }, .Release)
+        runner.set_quit_policy(if s.hidden && !s.closed { .Explicit } else { .LastWindowClosed })
         for e in move std.mem.take(mut effects) {
             match move e {
                 .Ask(q) => { let _ = queries.send(move q) }
@@ -358,6 +365,7 @@ priv fn window(
             if !s.swapping_windows { sys.bring_to_front(seen) }
         }
     }
+    desk.hwnd.store(0, .Release)
     if moved { s.prefs.panel_at = .Some(mini_at); let _ = save_prefs(s.prefs) }
     if opened { 0 } else { 2 }
 }

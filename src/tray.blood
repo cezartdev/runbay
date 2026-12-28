@@ -32,6 +32,7 @@ const WM_RBUTTONUP: u64 = 0x205
 const GWLP_WNDPROC: i32 = -4
 const WS_POPUP: u32 = 0x80000000
 const WS_EX_TOOLWINDOW: u32 = 0x80
+const HWND_MESSAGE: u64 = 0xFFFFFFFFFFFFFFFD
 const SM_CXSMICON: i32 = 49
 const IMAGE_ICON: u32 = 1
 const NIM_ADD: u32 = 0
@@ -60,6 +61,8 @@ pub fn tray_proc(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> u64 needs
     if message == WM_CLOSE { return 0 }
     Shell.default_proc(hwnd, message, wparam, lparam)
 }
+
+pub fn create_message_window() -> u64 needs { Shell, runbay.sys.Win32 } { Shell.create(0, runbay.sys.utf16z("Static"), runbay.sys.utf16z(""), 0, 0, 0, 0, 0, HWND_MESSAGE, 0, runbay.sys.Win32.module(0), 0) }
 
 pub fn reveal_running_instance() -> bool needs { Shell, runbay.sys.Win32 } {
     let other = runbay.sys.Win32.find_window(0, 0, 0, runbay.sys.utf16z(TITLE))

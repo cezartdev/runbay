@@ -18,6 +18,8 @@
 ///   with its number.
 /// - `host.docker.internal`: containers call through `HostGateway`; the port is tried on IPv4 and then on
 ///   IPv6, because some development servers only listen there.
+/// - `docker_engine` belongs to Docker Desktop while it is installed. Once it is gone, that pipe is served
+///   here too, without restarting anything.
 namespace runbay.engine
 
 pub const DISTRO: str = "runbay"
@@ -31,6 +33,7 @@ const MAX_BUFFERED_REQUEST: u64 = 64 * 1024 * 1024
 const LISTENING_PIPES: u64 = 4
 const IDLE_STOP_MS: u64 = 180000
 const IDLE_RETRY_MS: u64 = 120000
+const COMMON_PIPE_RETRY_MS: u64 = 30000
 const WAKE_TIMEOUT_MS: u64 = 60000
 const HOST_CALL_KEY: u64 = 0xFFFFFFFF
 
@@ -135,20 +138,19 @@ pub struct Host {
     stopping: bool = false
 }
 
-pub fn serve(dir: str, names: Vec<str>, gateway: HostGateway, host_calls: std.sync.Channel<HostCall>, may_rest: () -> bool) -> bool needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+pub fn serve(dir: str, gateway: HostGateway, host_calls: std.sync.Channel<HostCall>, common_pipe_is_free: () -> bool, may_rest: () -> bool) -> bool needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
     let data = Vec.filled<u8>(512, 0)
     if Io.start_sockets(0x202, mut data) != 0 { return false }
     let sd: u64 = 0
     if Io.descriptor(runbay.sys.utf16z(PIPE_OWNER_ONLY_SDDL), 1, mut sd, 0) == 0 { return false }
     let port = Io.port(BAD_HANDLE, 0, 0, 1)
-    let host = Host { connections: [], names: names.clone(), port, security: [24, sd, 0], vm_id: [], data_dir: dir.clone(), last_used_at: Io.ticks() }
-    for k in 0..names.len() {
-        if !listen_for_client(mut host, k, true) { if k == 0 { return false }; continue }
-        for _ in 1..LISTENING_PIPES { let _ = listen_for_client(mut host, k, false) }
-    }
+    let host = Host { connections: [], names: [PIPE, COMMON_PIPE], port, security: [24, sd, 0], vm_id: [], data_dir: dir.clone(), last_used_at: Io.ticks() }
+    if !open_pipe(mut host, 0) { return false }
+    let has_common_pipe = common_pipe_is_free() && open_pipe(mut host, 1)
     gateway.port.store(port, .Release)
     let _ = wake_engine(mut host, gateway)
     let checked = Io.ticks()
+    let common_checked = checked
     while !host.stopping {
         let bytes: u32 = 0
         let key: u64 = 0
@@ -160,11 +162,21 @@ pub fn serve(dir: str, names: Vec<str>, gateway: HostGateway, host_calls: std.sy
         let now = Io.ticks()
         if now - checked < 1000 { continue }
         checked = now
+        if !has_common_pipe && now - common_checked > COMMON_PIPE_RETRY_MS {
+            common_checked = now
+            has_common_pipe = common_pipe_is_free() && open_pipe(mut host, 1)
+        }
         if host.wsl_process != 0 && runbay.proc.Proc.wait(host.wsl_process, 0) == 0 { drop_connections(mut host, gateway) }
         if is_in_use(host) { host.last_used_at = now }
         if host.wsl_process != 0 && now >= host.idle_check_at && now - host.last_used_at > IDLE_STOP_MS && may_rest() { stop_if_idle(mut host, gateway, now) }
     }
     stop_engine(mut host, gateway)
+    true
+}
+
+priv fn open_pipe(mut host: Host, pipe_index: u64) -> bool needs { Io, runbay.sys.Win32 } {
+    if !listen_for_client(mut host, pipe_index, true) { return false }
+    for _ in 1..LISTENING_PIPES { let _ = listen_for_client(mut host, pipe_index, false) }
     true
 }
 
