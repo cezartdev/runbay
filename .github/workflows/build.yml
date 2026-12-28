@@ -68,6 +68,8 @@ jobs:
 
       - name: Check and test
         run: |
+          blood pkg fetch
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           blood check --all-errors
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           blood test

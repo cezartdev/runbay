@@ -106,6 +106,7 @@ What belongs to this machine is in `%LOCALAPPDATA%\Runbay`: `engine` is the engi
 ## Build
 
 ```
+blood pkg fetch                       # once, after cloning
 blood build -o "build/Runbay.exe"     # the folder must exist; tested with Blood 0.0.25
                                       # with BLOOD_CPU=x86-64 it also runs on processors without AVX2
 blood test
