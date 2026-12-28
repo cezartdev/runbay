@@ -2,7 +2,7 @@
 /// into the executable, which would otherwise need the Visual C++ package that Windows does not include.
 Package {
     name: "runbay"
-    version: "0.3.0"
+    version: "0.3.1"
     entry: "runbay.main"
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "motion", source: .Blood }]
     windows: Windows { icon: "assets/runbay.ico", product: "Runbay", description: "Runbay" }

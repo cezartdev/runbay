@@ -1,0 +1,136 @@
+# Builds Runbay from source: tests it, builds the program and its installer, and tries the installer.
+#
+# - The relay that runs inside Linux is in the repository already compiled, so that building Runbay takes
+#   nothing but Blood. Here it is compiled again from `engine/relay.c`: if a single byte differs, or
+#   `src/payload.blood` is out of date, the build fails.
+# - Everything downloaded is pinned: actions by commit, Blood and Alpine by SHA-256.
+# - Without `BLOOD_CPU`, Blood requires a processor with AVX2, which many cheap or old ones lack.
+# - A `v*` tag also leaves a draft release, with a signed record of which commit and which run built each
+#   file. Publishing it is up to a person.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  relay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compile the relay and compare it with the one in the repository
+        run: |
+          python3 engine/pack.py --relay
+          git diff --exit-code --stat || {
+            echo "::error::relay.bin or payload.blood do not match their source. Run: python engine/pack.py --relay"
+            exit 1
+          }
+
+  windows:
+    needs: relay
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      BLOOD_VERSION: 0.0.25
+      BLOOD_SHA256: 5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914
+      BLOOD_CPU: x86-64
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        run: |
+          $zip = "$env:RUNNER_TEMP\blood.zip"
+          curl.exe -fsSL --retry 3 -o $zip "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION/blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          if ($LASTEXITCODE) { throw "Blood could not be downloaded" }
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne $env:BLOOD_SHA256) { throw "Blood's archive is not the expected one" }
+          Expand-Archive $zip "$env:RUNNER_TEMP\blood"
+          $blood = Get-ChildItem "$env:RUNNER_TEMP\blood" -Recurse -Filter blood.exe | Select-Object -First 1
+          $blood.DirectoryName >> $env:GITHUB_PATH
+          & $blood.FullName --version
+
+      - name: Check and test
+        run: |
+          blood check --all-errors
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood test
+
+      - name: Build the program
+        run: |
+          New-Item -ItemType Directory -Force build | Out-Null
+          blood build -o build/Runbay.exe
+
+      - name: Build the installer
+        run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\runbay.iss'
+
+      - name: Install, open, quit and uninstall
+        timeout-minutes: 5
+        run: |
+          function Invoke-Program([string]$Path, [string[]]$Arguments) {
+            $process = Start-Process $Path -ArgumentList $Arguments -PassThru -Wait
+            if ($process.ExitCode) { throw "$Path $Arguments ended with $($process.ExitCode)" }
+          }
+          $app = "$env:LOCALAPPDATA\Programs\Runbay"
+          Invoke-Program "build\Runbay-Setup.exe" "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/MERGETASKS=!wsl"
+          $window = Start-Process "$app\Runbay.exe" -PassThru
+          Start-Sleep 10
+          if ($window.HasExited) { throw "Runbay closed by itself with $($window.ExitCode)" }
+          Invoke-Program "$app\Runbay.exe" "--quit"
+          if (-not $window.WaitForExit(5000)) { throw "Runbay did not quit" }
+          Invoke-Program "$app\unins000.exe" "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"
+          Start-Sleep 3
+          if (Test-Path "$app\Runbay.exe") { throw "Uninstalling left Runbay.exe behind" }
+
+      - name: Show the SHA-256 of each file
+        run: Get-FileHash build\*.exe -Algorithm SHA256 | Format-Table Hash, @{ n = "File"; e = { Split-Path $_.Path -Leaf } } -AutoSize
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: runbay
+          path: build/*.exe
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: windows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compare the tag with the version in package.blood
+        run: |
+          grep -qF "version: \"${GITHUB_REF_NAME#v}\"" package.blood
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: runbay
+          path: build
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: build/*.exe
+      - name: Leave a draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" build/Runbay-Setup.exe build/Runbay.exe --draft --verify-tag --title "Runbay ${GITHUB_REF_NAME#v}" --generate-notes

@@ -8,7 +8,7 @@ Download `Runbay-Setup.exe` from [Releases](https://github.com/cezartdev/runbay/
 
 `Runbay.exe` alone works too, without installing anything: it needs nothing but WSL 2.
 
-You need 64-bit Windows 10 2004 or later, with virtualization turned on in the BIOS or UEFI. The programs are not signed, so Windows SmartScreen may warn you: "More info" › "Run anyway".
+You need 64-bit Windows 10 2004 or later, with virtualization turned on in the BIOS or UEFI. The programs are not signed, so Windows SmartScreen may warn you: "More info" › "Run anyway". ["Where the downloads come from"](#where-the-downloads-come-from) explains how to check them.
 
 **Updating**: open the new `Runbay-Setup.exe`. It closes the app, but not the containers that are running.
 
@@ -47,13 +47,15 @@ Everything updates by itself. Also:
 
 **Bringing things from Docker Desktop** copies its containers, volumes and images. Docker Desktop is only read, and its containers must be stopped. Anything that already exists in Runbay with the same name is left alone, so it can be repeated.
 
-**Without Docker Desktop on the machine**, Runbay also installs `docker`, Compose, Buildx and the program that keeps registry passwords, adds them to PATH and serves the `docker_engine` pipe as well, which is the one many tools look for. If Docker Desktop is uninstalled later, this is done the next time Runbay opens.
+**Without Docker Desktop on the machine**, Runbay also installs `docker`, Compose, Buildx and the program that keeps registry passwords, adds them to PATH and serves the `docker_engine` pipe as well, which is the one many tools look for. If Docker Desktop is uninstalled later, open Runbay once and it does all this, without stopping anything; terminals that were open must be opened again. Uninstalling Docker Desktop deletes its own containers, images and volumes, so bring them first.
 
 The engine is a separate process (`runbay-engine.exe`) and goes on after quitting Runbay, so that `docker` still works in the terminal, until you press "Stop Docker". "Quit and stop Docker", in the menu of the icon next to the clock, closes everything at once. The engine runs from its own copy of the program, so `Runbay.exe` can be deleted, moved or replaced as soon as you quit. A new version of the engine is used from the next time Docker starts. What works as in Docker Desktop: Windows paths in volumes, `host.docker.internal`, published ports, `docker build` and Compose. What does not:
 
 - There is no Kubernetes and there are no extensions.
 - Published ports can be reached from this machine, not from others on the network, and only over TCP.
 - `C:\` folders mounted in a container are slower than a volume, and those of other WSL distros are not visible.
+- As in Docker Desktop, a container sees the changes made to files in `C:\`, but Linux does not announce them, so development servers inside it do not reload by themselves. `docker compose watch` works, and so does polling (`server.watch.usePolling` in Vite).
+- Images for other processors, such as ARM on an Intel or AMD machine, do not run.
 
 ## Without Docker Desktop's interface
 
@@ -69,7 +71,7 @@ The first button in the title bar, next to minimize, swaps the main window for a
 
 ## In the background
 
-When the window or the panel is closed, the app stays open with an icon next to the clock. A click shows it again. A right click opens a menu with Docker's status, which leads to the main window, the floating panel or the settings, starts, restarts or stops Docker, opens Docker Desktop, or quits, with or without stopping Docker. Windows keeps new icons behind the `^` arrow; they can be dragged out. Running the program again shows the copy that is already open. "General" has an option to quit the app when the window closes.
+When the window or the panel is closed, the app stays open with an icon next to the clock. There it takes up about 10 MB, against 95-130 with a window open: most of that belongs to the graphics driver, which is released. A click shows it again. A right click opens a menu with Docker's status, which leads to the main window, the floating panel or the settings, starts, restarts or stops Docker, opens Docker Desktop, or quits, with or without stopping Docker. Windows keeps new icons behind the `^` arrow; they can be dragged out. Running the program again shows the copy that is already open. "General" has an option to quit the app when the window closes.
 
 ## Settings
 
@@ -105,6 +107,7 @@ What belongs to this machine is in `%LOCALAPPDATA%\Runbay`: `engine` is the engi
 
 ```
 blood build -o "build/Runbay.exe"     # the folder must exist; tested with Blood 0.0.25
+                                      # with BLOOD_CPU=x86-64 it also runs on processors without AVX2
 blood test
 ISCC installer/runbay.iss             # build/Runbay-Setup.exe, with Inno Setup 6.6 or later
 ```
@@ -130,10 +133,25 @@ Each file starts with a comment about what it does and why; there are no others.
 | `src/desktop.blood` | Closes Docker Desktop's interface without stopping the engine |
 | `src/windows.blood`, `src/main.blood` | Calls to Windows, and startup |
 | `src/payload.blood` | What is installed in Linux. Generated by `engine/pack.py` |
-| `engine/` | What goes inside Linux: startup, shutdown, import and the relay in C. After changing it, run `python engine/pack.py`, or `python engine/pack.py <distro>` if `relay.c` has changed: it is compiled in that Alpine distro, which needs `gcc`, `musl-dev` and `linux-headers` |
+| `engine/` | What goes inside Linux: startup, shutdown, import and the relay in C. After changing it, run `python engine/pack.py`, with `--relay` if `relay.c` has changed: it is compiled in a container |
 | `installer/runbay.iss` | The installer, for Inno Setup. What has to be undone when uninstalling is in `src/installer.blood` |
 | `tests/` | Tests, one file per module. Those in `app_tests.blood` draw the views without opening a window |
+| `.github/workflows/build.yml` | Tests and builds everything on GitHub, and prepares the releases |
 | `assets/make_icon.py` | Draws `runbay.ico`, the icon that `blood build` puts in the executable, and `runbay.png`, for the installer. Needs Pillow |
+
+## Where the downloads come from
+
+From 0.3.1 on, GitHub builds the files of each release from the source of its tag, in [a public run](https://github.com/cezartdev/runbay/actions/workflows/build.yml), and records which commit they came from. With the [GitHub CLI](https://cli.github.com) you can check yours:
+
+```
+gh attestation verify Runbay-Setup.exe --repo cezartdev/runbay
+```
+
+They do not carry a code signing certificate yet. Releases are published by the owner of this repository, [cezartdev](https://github.com/cezartdev).
+
+## Privacy
+
+Runbay collects nothing and has no accounts, statistics or automatic updates. It connects to the Internet only to install or update its engine and to get the `docker` commands when Docker Desktop is missing, from Alpine Linux, Docker and GitHub. What your containers and the `docker` command download or send is up to them.
 
 ## License
 
