@@ -8,9 +8,12 @@
 /// - A list is requested once at a time. Changes that arrive meanwhile mark it stale and it is asked again.
 /// - Ids in `selected` match those in `Target`. A filter hides selected rows without clearing them, but no
 ///   action touches what is hidden.
+/// - Opening a window is slow and Windows takes seconds to recover its memory, so one that goes out of sight
+///   is kept for `UNSEEN_WINDOW_S` in case it comes back.
 namespace runbay
 
 const POWER_TIMEOUT_S: u64 = 120
+pub const UNSEEN_WINDOW_S: u64 = 10
 pub const DOCKER_DESKTOP_URL: str = "docker-desktop://dashboard/open"
 
 @derive(Copy, Eq, Show)
@@ -99,6 +102,9 @@ pub enum MenuChoice { Open, Panel, Settings, Start, Restart, Stop, Desktop, Quit
 pub struct State {
     pub panel_mode: bool = false
     pub swapping_windows: bool = false
+    pub main_kept_s: u64 = 0
+    pub mini_kept_s: u64 = 0
+    pub menu_kept_s: u64 = 0
     pub hidden: bool = false
     pub menu_open: bool = false
     pub closed: bool = false
@@ -241,11 +247,23 @@ pub enum Effect {
     BringToFront
 }
 
-pub fn State.has_main(s: State) -> bool { !s.closed && (s.swapping_windows || (!s.hidden && !s.panel_mode)) }
+pub fn State.shows_main(s: State) -> bool { !s.closed && (s.swapping_windows || (!s.hidden && !s.panel_mode)) }
 
-pub fn State.has_mini(s: State) -> bool { !s.closed && (s.swapping_windows || (!s.hidden && s.panel_mode)) }
+pub fn State.shows_mini(s: State) -> bool { !s.closed && (s.swapping_windows || (!s.hidden && s.panel_mode)) }
 
-pub fn State.has_menu(s: State) -> bool { !s.closed && s.menu_open }
+pub fn State.shows_menu(s: State) -> bool { !s.closed && s.menu_open }
+
+pub fn State.has_main(s: State) -> bool { s.shows_main() || (!s.closed && s.main_kept_s > 0) }
+
+pub fn State.has_mini(s: State) -> bool { s.shows_mini() || (!s.closed && s.mini_kept_s > 0) }
+
+pub fn State.has_menu(s: State) -> bool { s.shows_menu() || (!s.closed && s.menu_kept_s > 0) }
+
+pub fn keep_unseen_windows(mut s: State, elapsed_s: u64) {
+    s.main_kept_s = if s.shows_main() { UNSEEN_WINDOW_S } else { s.main_kept_s - std.num.min(s.main_kept_s, elapsed_s) }
+    s.mini_kept_s = if s.shows_mini() { UNSEEN_WINDOW_S } else { s.mini_kept_s - std.num.min(s.mini_kept_s, elapsed_s) }
+    s.menu_kept_s = if s.shows_menu() { UNSEEN_WINDOW_S } else { s.menu_kept_s - std.num.min(s.menu_kept_s, elapsed_s) }
+}
 
 pub fn State.uses_own_engine(s: State) -> bool { !s.docker_host_forced && s.prefs.engine is .Runbay }
 

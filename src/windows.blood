@@ -6,7 +6,8 @@
 ///   of the interface. So the main window's edges are moved by the app: `main_proc` notes the edge and
 ///   `follow_edge_drag` moves it, right after Windows composes a frame.
 /// - Windows only animates windows with a caption, a system menu and a minimize box, so `swap_windows` adds
-///   them for the animation and removes only what it added.
+///   them for the animation and removes only what it added. The old window ends up hidden but not minimized,
+///   so that it can be drawn and resized if it comes back.
 /// - The hidden icons flyout stays open while a menu is open, but Windows has to be told that there is one.
 /// - `ShellExecute` returns more than 32 when it could start the program.
 namespace runbay.sys
@@ -31,6 +32,7 @@ const PRIMARY_LANG_MASK: u16 = 0x3ff
 const LANG_SPANISH: u16 = 0x0a
 const SW_HIDE: i32 = 0
 const SW_SHOWNORMAL: i32 = 1
+const SW_SHOWNOACTIVATE: i32 = 4
 const SW_SHOWMINNOACTIVE: i32 = 7
 const SW_SHOWNA: i32 = 8
 const SW_RESTORE: i32 = 9
@@ -264,7 +266,24 @@ pub fn swap_windows(old: u64, new: u64) needs { Win32 } {
     let wants: Vec<i32> = [1, 0, 0, 0]
     let _ = Win32.system_rect(SPI_GETCLIENTAREAANIMATION, 0, mut wants, 0)
     if wants[0] != 0 { Win32.pause(SWAP_ANIMATION_MS) }
-    set_frame_style(new, Win32.window_long(new, GWL_STYLE) & ((WS_FRAMED & (styles.1 ^ 0xFFFFFFFFFFFFFFFF)) ^ 0xFFFFFFFFFFFFFFFF))
+    remove_added_frame(new, styles.1)
+    let _ = Win32.show_window(old, SW_HIDE)
+    show_transparent(old)
+    let _ = Win32.show_window(old, SW_HIDE)
+    set_alpha(old, 1.0)
+    set_layered(old, false)
+    remove_added_frame(old, styles.0)
+}
+
+pub fn show_transparent(hwnd: u64) needs { Win32 } {
+    make_transparent(hwnd)
+    let _ = Win32.set_attribute(hwnd, DWMWA_TRANSITIONS_OFF, [1], 4)
+    let _ = Win32.show_window(hwnd, SW_SHOWNOACTIVATE)
+    let _ = Win32.set_attribute(hwnd, DWMWA_TRANSITIONS_OFF, [0], 4)
+}
+
+priv fn remove_added_frame(hwnd: u64, before: u64) needs { Win32 } {
+    set_frame_style(hwnd, Win32.window_long(hwnd, GWL_STYLE) & ((WS_FRAMED & (before ^ 0xFFFFFFFFFFFFFFFF)) ^ 0xFFFFFFFFFFFFFFFF))
 }
 
 priv fn set_frame_style(hwnd: u64, style: u64) needs { Win32 } {

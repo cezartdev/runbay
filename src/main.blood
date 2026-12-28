@@ -10,10 +10,11 @@
 /// - Worker threads never touch the state: they send outcomes and wake the loop.
 /// - The main window and the floating panel replace each other. Both exist for a few frames, so that the new
 ///   one has its size and is drawn before the old one goes away.
-/// - A window that is not seen does not exist: each one keeps about 55 MB of graphics memory, even hidden. With
-///   none open, Direct3D and the graphics driver are released too. That is why the threads wake the loop
-///   through a window of their own, which only receives messages.
-/// - A window opens hidden and is shown once it is in its place.
+/// - A window that goes unseen is hidden for a few seconds and then destroyed: each one keeps about 55 MB of
+///   graphics memory, even hidden. With none open, Direct3D and the graphics driver are released too. That is
+///   why the threads wake the loop through a window of their own, which only receives messages.
+/// - A window opens hidden and is shown once it is in its place. One that comes back for a swap is made
+///   transparent before it is placed, or it flashes before the animation.
 /// - Two action workers, so that a slow stop does not hold up the next action.
 namespace runbay
 
@@ -109,9 +110,7 @@ priv enum Win { Main, Mini, Menu }
 priv struct Handles { main: std.sync.Atomic<u64>, mini: std.sync.Atomic<u64>, menu: std.sync.Atomic<u64> }
 
 priv fn is_any_window_visible(handles: Handles) -> bool needs { sys.Win32 } {
-    if handles.mini.load(.Relaxed) != 0 { return true }
-    let main = handles.main.load(.Relaxed)
-    main != 0 && sys.Win32.is_iconic(main) == 0
+    [handles.main.load(.Relaxed), handles.mini.load(.Relaxed)].any { hwnd => hwnd != 0 && sys.Win32.is_visible(hwnd) != 0 && sys.Win32.is_iconic(hwnd) == 0 }
 }
 
 priv fn paint(hwnd: u64, s: State) needs { sys.Win32 } {
@@ -129,6 +128,7 @@ priv fn window(
     s.panel_mode = s.prefs.open_panel
     let effects: Vec<Effect> = []
     let opened = false
+    let was_showing_main = false
     let handles = Handles { main: std.sync.Atomic.new<u64>(0), mini: std.sync.Atomic.new<u64>(0), menu: std.sync.Atomic.new<u64>(0) }
     let mini_at = sys.ScreenPoint { x: 0, y: 0 }
     let moved = false
@@ -154,7 +154,7 @@ priv fn window(
         let theme: ui.tokens.Theme = if s.light { .Light } else { .Dark }
         if s.has_main() {
             shell.window_with(Win.Main, sys.TITLE, ui.app.WindowSpec {
-                kind: .Standard { initial_size: ui.app.Size { w: 1400.0, h: 840.0 }, min: .Some(ui.app.Size { w: 980.0, h: 596.0 }), toolbar: .Unified {}, visible: s.swapping_windows || handles.main.load(.Relaxed) != 0 }
+                kind: .Standard { initial_size: ui.app.Size { w: 1400.0, h: 840.0 }, min: .Some(ui.app.Size { w: 980.0, h: 596.0 }), toolbar: .Unified {}, visible: s.swapping_windows || (s.shows_main() && handles.main.load(.Relaxed) != 0) }
                 theme
                 capacity: 512
             })
@@ -163,7 +163,7 @@ priv fn window(
         }
         if s.has_mini() {
             shell.window_with(Win.Mini, sys.MINI_TITLE, ui.app.WindowSpec {
-                kind: .FloatingPanel { size: ui.app.Size { w: MINI_W, h: mini_height(s) }, focus: .Activating, visible: s.swapping_windows || handles.mini.load(.Relaxed) != 0 }
+                kind: .FloatingPanel { size: ui.app.Size { w: MINI_W, h: mini_height(s) }, focus: .Activating, visible: s.swapping_windows || (s.shows_mini() && handles.mini.load(.Relaxed) != 0) }
                 theme
                 capacity: 256
             })
@@ -171,7 +171,7 @@ priv fn window(
         }
         if s.has_menu() {
             shell.window_with(Win.Menu, sys.MENU_TITLE, ui.app.WindowSpec {
-                kind: .FloatingPanel { size: ui.app.Size { w: MENU_W, h: menu_height(s) }, focus: .Activating, visible: handles.menu.load(.Relaxed) != 0 }
+                kind: .FloatingPanel { size: ui.app.Size { w: MENU_W, h: menu_height(s) }, focus: .Activating, visible: s.shows_menu() && handles.menu.load(.Relaxed) != 0 }
                 theme
                 capacity: 128
             })
@@ -210,14 +210,15 @@ priv fn window(
         }
     }, { mut s, move msg, mut cmds =>
         if msg is .Tick {
+            keep_unseen_windows(mut s, 1)
             if (s.hidden || !is_any_window_visible(handles)) && !s.menu_open { return }
             s.system_light = sys.is_light_theme()
             s.apply_prefs()
         }
-        let had_main = s.has_main()
+        let showed_main = s.shows_main() && !s.swapping_windows
         update(mut s, move msg, mut cmds, mut effects)
         if menu_announced && !s.menu_open { menu_announced = false; sys.announce_menu(handles.menu.load(.Relaxed), false) }
-        if had_main && !s.has_main() { main_placement = sys.placement(handles.main.load(.Relaxed)) }
+        if showed_main && !s.shows_main() { main_placement = sys.placement(handles.main.load(.Relaxed)) }
     }) {
         let changed = false
         s.clock = sys.time_of_day()
@@ -235,6 +236,9 @@ priv fn window(
             changed = true
         }
         if changed { runner.invalidate_all() }
+        keep_unseen_windows(mut s, 0)
+        if s.shows_main() && !was_showing_main { main_just_opened = handles.main.load(.Relaxed) != 0 }
+        was_showing_main = s.shows_main()
         if !s.has_main() { handles.main.store(0, .Relaxed) }
         if !s.has_mini() { handles.mini.store(0, .Relaxed) }
         if !s.has_menu() { handles.menu.store(0, .Relaxed) }
@@ -292,19 +296,17 @@ priv fn window(
             effects.push(.Save)
         }
         if s.swapping_windows && handles.main.load(.Relaxed) != 0 && mini != 0 {
-            if swap_frames == 0 && !s.panel_mode && main_placement is .Some(place) { sys.restore(handles.main.load(.Relaxed), place) }
+            let big = handles.main.load(.Relaxed)
+            let (old, next) = if s.panel_mode { (big, mini) } else { (mini, big) }
+            if swap_frames == 0 {
+                if sys.Win32.is_visible(next) == 0 { sys.show_transparent(next) }
+                if !s.panel_mode && main_placement is .Some(place) { sys.restore(big, place) }
+            }
             swap_frames += 1
             if swap_frames > SWAP_WARMUP_FRAMES {
                 swap_frames = 0
-                let main = handles.main.load(.Relaxed)
-                if s.panel_mode {
-                    main_placement = sys.placement(main)
-                    sys.swap_windows(main, mini)
-                    handles.main.store(0, .Relaxed)
-                } else {
-                    sys.swap_windows(mini, main)
-                    handles.mini.store(0, .Relaxed)
-                }
+                if s.panel_mode { main_placement = sys.placement(big) }
+                sys.swap_windows(old, next)
                 s.swapping_windows = false
             }
             runner.invalidate_all()
