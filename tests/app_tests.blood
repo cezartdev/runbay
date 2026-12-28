@@ -216,6 +216,22 @@ test "the main window and the panel take turns, and only coexist during the swap
     assert (s.has_main(), s.has_mini()) == (false, false)
 }
 
+test "a window that goes unseen is kept for a while and then let go" {
+    let s = state()
+    keep_unseen_windows(mut s, 0)
+    let _ = send(mut s, .SwapWindow)
+    s.swapping_windows = false
+    assert (s.shows_main(), s.has_main(), s.shows_mini()) == (false, true, true)
+    keep_unseen_windows(mut s, UNSEEN_WINDOW_S - 1)
+    assert (s.has_main(), s.has_mini()) == (true, true)
+    keep_unseen_windows(mut s, 1)
+    assert (s.has_main(), s.has_mini()) == (false, true)
+    let _ = send(mut s, .CloseApp)
+    assert (s.shows_mini(), s.has_mini()) == (false, true)
+    let _ = send(mut s, .Quit)
+    assert (s.has_main(), s.has_mini()) == (false, false)
+}
+
 test "on close, the app stays in the background until reopened from its icon" {
     let s = state()
     let _ = send(mut s, .CloseApp)

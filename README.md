@@ -71,7 +71,7 @@ The first button in the title bar, next to minimize, swaps the main window for a
 
 ## In the background
 
-When the window or the panel is closed, the app stays open with an icon next to the clock. There it takes up about 10 MB, against 95-130 with a window open: most of that belongs to the graphics driver, which is released. A click shows it again. A right click opens a menu with Docker's status, which leads to the main window, the floating panel or the settings, starts, restarts or stops Docker, opens Docker Desktop, or quits, with or without stopping Docker. Windows keeps new icons behind the `^` arrow; they can be dragged out. Running the program again shows the copy that is already open. "General" has an option to quit the app when the window closes.
+When the window or the panel is closed, the app stays open with an icon next to the clock. There it takes up about 10 MB, against 95-130 with a window open: most of that belongs to the graphics driver, which is released. A window that goes out of sight is kept for 10 seconds in case it comes back, so going back and forth between the window and the panel stays at about 150 MB. A click shows it again. A right click opens a menu with Docker's status, which leads to the main window, the floating panel or the settings, starts, restarts or stops Docker, opens Docker Desktop, or quits, with or without stopping Docker. Windows keeps new icons behind the `^` arrow; they can be dragged out. Running the program again shows the copy that is already open. "General" has an option to quit the app when the window closes.
 
 ## Settings
 
