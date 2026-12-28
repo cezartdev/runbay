@@ -94,7 +94,7 @@ pub struct ColumnDrag { pub at: u64, pub x: f32, pub w: f32 }
 pub enum WindowChoice { Last, Main, Panel }
 
 @derive(Copy, Eq, Show)
-pub enum MenuChoice { Open, Panel, Settings, Start, Restart, Stop, Desktop, Quit }
+pub enum MenuChoice { Open, Panel, Settings, Start, Restart, Stop, Desktop, QuitAndStop, Quit }
 
 pub struct State {
     pub panel_mode: bool = false
@@ -143,6 +143,7 @@ pub struct State {
     pub over_column_edge: bool = false
     pub pending_delete: Option<Target> = .None
     pub pending_power: Option<Power> = .None
+    pub quit_when_stopped: bool = false
     pub confirming_engine_removal: bool = false
     pub docker_host_forced: bool = false
     pub setup: installer.SetupStatus = installer.SetupStatus {}
@@ -495,7 +496,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
                 _ => request_action(mut s, .Delete, t, mut effects)
             }
         }
-        .Cancel => { s.pending_delete = .None; s.pending_power = .None; s.confirming_engine_removal = false; s.new_volume_name = .None }
+        .Cancel => { s.pending_delete = .None; s.pending_power = .None; s.quit_when_stopped = false; s.confirming_engine_removal = false; s.new_volume_name = .None }
         .ShowLogs(id) => {
             s.logs_ready = false
             s.logs_scrolled_back = 0
@@ -511,8 +512,13 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
         }
         .CopyLogs => effects.push(.Copy(std.text.join(s.logs, "\n")))
         .OpenPort(port) => effects.push(.Open("http://localhost:$port"))
-        .Power(what) => { s.pending_power = .None; request_power(mut s, what, mut effects) }
-        .ConfirmPower(what) => s.pending_power = .Some(what)
+        .Power(what) => {
+            s.pending_power = .None
+            request_power(mut s, what, mut effects)
+            s.quit_when_stopped = s.quit_when_stopped && s.docker_status is .Stopping
+            if s.quit_when_stopped { s.hidden = true }
+        }
+        .ConfirmPower(what) => { s.pending_power = .Some(what); s.quit_when_stopped = false }
         .OpenDocker => effects.push(.Open(DOCKER_DESKTOP_URL))
         .HideNotice => { s.notice = ""; s.unread_errors = 0 }
         .ShowTopic(topic) => s.topic = topic
@@ -592,8 +598,15 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
                 .Panel => update(mut s, .Reveal(.Panel), mut cmds, mut effects)
                 .Settings => { update(mut s, .ShowPage(.Settings), mut cmds, mut effects); update(mut s, .Reveal(.Main), mut cmds, mut effects) }
                 .Start => update(mut s, .Power(.Start), mut cmds, mut effects)
-                .Restart | .Stop => { s.pending_power = .Some(if choice is .Stop { .Stop } else { .Restart }); update(mut s, .Reveal(.Main), mut cmds, mut effects) }
+                .Restart | .Stop => { update(mut s, .ConfirmPower(if choice is .Stop { .Stop } else { .Restart }), mut cmds, mut effects); update(mut s, .Reveal(.Main), mut cmds, mut effects) }
                 .Desktop => update(mut s, .OpenDocker, mut cmds, mut effects)
+                .QuitAndStop => {
+                    s.quit_when_stopped = true
+                    if s.containers.any({ c => c.is_active() }) {
+                        s.pending_power = .Some(.Stop)
+                        update(mut s, .Reveal(.Main), mut cmds, mut effects)
+                    } else { update(mut s, .Power(.Stop), mut cmds, mut effects) }
+                }
                 .Quit => s.closed = true
             }
         }
@@ -716,6 +729,7 @@ pub fn receive(mut s: State, move got: Outcome, mut effects: Vec<Effect>) {
             if setup_error is .Some(why) {
                 show_error(mut s, why.text(s.lang))
                 s.setup_error = .Some(why.clone())
+                if s.quit_when_stopped { s.quit_when_stopped = false; s.hidden = false; effects.push(.BringToFront) }
                 if s.uses_own_engine() && s.docker_status is .Starting | .Restarting { s.docker_status = .Down }
                 if s.uses_own_engine() && s.docker_status is .Stopping { s.docker_status = .Waiting; refresh_containers(mut s, mut effects) }
                 return
@@ -731,7 +745,10 @@ pub fn receive(mut s: State, move got: Outcome, mut effects: Vec<Effect>) {
                     reload_images_and_volumes(mut s, mut effects)
                 }
                 .Start | .Restart => if s.uses_own_engine() && s.docker_status is .Starting | .Restarting { s.docker_status = .Starting; refresh_containers(mut s, mut effects) }
-                .Stop => if s.docker_status is .Stopping { forget_docker(mut s); s.docker_status = .Down }
+                .Stop => {
+                    if s.docker_status is .Stopping { forget_docker(mut s); s.docker_status = .Down }
+                    if s.quit_when_stopped { s.closed = true }
+                }
                 .Remove => if s.uses_own_engine() {
                     forget_docker(mut s)
                     s.docker_status = .Down

@@ -377,7 +377,7 @@ fn power_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
     let up: u64 = 0
     for c in s.containers { if c.is_active() { up += 1 } }
     let stop = what is .Stop
-    let title = if stop { s.t("¿Detener Docker?", "Stop Docker?") } else { s.t("¿Reiniciar Docker?", "Restart Docker?") }
+    let title = if s.quit_when_stopped { s.t("¿Salir y detener Docker?", "Quit and stop Docker?") } else if stop { s.t("¿Detener Docker?", "Stop Docker?") } else { s.t("¿Reiniciar Docker?", "Restart Docker?") }
     let text = if up == 0 { s.t("No hay contenedores en ejecución.", "No containers are running.") }
         else if up == 1 { s.t("Se detiene el contenedor que está en ejecución.", "The running container will be stopped.") }
         else { s.t("Se detienen los $up contenedores en ejecución.", "The $up running containers will be stopped.") }

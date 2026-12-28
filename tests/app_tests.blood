@@ -863,6 +863,35 @@ test "the icon menu opens the right window and confirms before stopping Docker" 
     assert !s.has_menu()
 }
 
+test "quitting and stopping Docker closes the app once the engine has stopped" {
+    let s = state()
+    s.prefs.engine = .Runbay
+    let _ = send(mut s, .MenuPicked(.QuitAndStop))
+    assert (s.pending_power, s.quit_when_stopped, s.closed) == (.Some(.Stop), true, false)
+    let _ = send(mut s, .Cancel)
+    let _ = send(mut s, .ConfirmPower(.Stop))
+    let _ = send(mut s, .Power(.Stop))
+    let _ = got(mut s, .Done { job: .Stop, setup_error: .None })
+    assert (s.closed, s.hidden, s.docker_status) == (false, false, .Down)
+
+    let u = state()
+    u.prefs.engine = .Runbay
+    u.containers = []
+    assert send(mut u, .MenuPicked(.QuitAndStop)).any { e => e is .Setup(.Stop) }
+    assert (u.hidden, u.closed) == (true, false)
+    let _ = got(mut u, .Down)
+    assert !u.closed
+    let _ = got(mut u, .Done { job: .Stop, setup_error: .None })
+    assert u.closed
+
+    let w = state()
+    w.prefs.engine = .Runbay
+    w.containers = []
+    let _ = send(mut w, .MenuPicked(.QuitAndStop))
+    let _ = got(mut w, .Done { job: .Stop, setup_error: .Some(installer.SetupError.NoStop) })
+    assert (w.hidden, w.closed, w.quit_when_stopped, w.notice.is_empty()) == (false, false, false, false)
+}
+
 test "dragging the scrollbar takes the table from one end to the other" {
     let s = crowd(60)
     let w = scene(s, 980.0, 596.0)
@@ -920,6 +949,7 @@ test "the icon menu offers what Docker allows, and each option does its job" {
         assert (w.rect_of(root.child("start")) is .Some(_)) == (link == .Down)
         assert (w.rect_of(root.child("stop")) is .Some(_)) == (link is .Up | .Resting)
         assert (w.rect_of(root.child("desktop")) is .Some(_)) == !s.uses_own_engine()
+        assert (w.rect_of(root.child("quit_and_stop")) is .Some(_)) == (link is .Resting)
     }
 }
 

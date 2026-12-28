@@ -44,7 +44,7 @@ Everything updates by itself. Also:
 
 **Without Docker Desktop on the machine**, Runbay also installs `docker`, Compose, Buildx and the program that keeps registry passwords, adds them to PATH and serves the `docker_engine` pipe as well, which is the one many tools look for. If Docker Desktop is uninstalled later, this is done the next time Runbay opens.
 
-The engine is a separate process (`Runbay.exe --engine`) and goes on after quitting Runbay, until you press "Stop Docker". What works as in Docker Desktop: Windows paths in volumes, `host.docker.internal`, published ports, `docker build` and Compose. What does not:
+The engine is a separate process (`runbay-engine.exe`) and goes on after quitting Runbay, so that `docker` still works in the terminal, until you press "Stop Docker". "Quit and stop Docker", in the menu of the icon next to the clock, closes everything at once. The engine runs from its own copy of the program, so `Runbay.exe` can be deleted, moved or replaced as soon as you quit. A new version of the engine is used from the next time Docker starts. What works as in Docker Desktop: Windows paths in volumes, `host.docker.internal`, published ports, `docker build` and Compose. What does not:
 
 - There is no Kubernetes and there are no extensions.
 - Published ports can be reached from this machine, not from others on the network, and only over TCP.
@@ -64,7 +64,7 @@ The first button in the title bar, next to minimize, swaps the main window for a
 
 ## In the background
 
-When the window or the panel is closed, the app stays open with an icon next to the clock. A click shows it again. A right click opens a menu with Docker's status, which leads to the main window, the floating panel or the settings, starts, restarts or stops Docker, opens Docker Desktop, or quits. Windows keeps new icons behind the `^` arrow; they can be dragged out. Running the program again shows the copy that is already open. "General" has an option to quit the app when the window closes.
+When the window or the panel is closed, the app stays open with an icon next to the clock. A click shows it again. A right click opens a menu with Docker's status, which leads to the main window, the floating panel or the settings, starts, restarts or stops Docker, opens Docker Desktop, or quits, with or without stopping Docker. Windows keeps new icons behind the `^` arrow; they can be dragged out. Running the program again shows the copy that is already open. "General" has an option to quit the app when the window closes.
 
 ## Settings
 
@@ -94,7 +94,7 @@ It uses the `runbay_engine` pipe with Runbay's engine and, with Docker Desktop, 
 
 Runbay's engine joins each connection to `dockerd` through a Hyper-V socket, without going through the network, and on the way it translates the Windows paths of `docker run` and Compose.
 
-What belongs to this machine is in `%LOCALAPPDATA%\Runbay`: `engine` is the engine's disk, with all its images and volumes, and `bin` holds the `docker` commands. "Remove Runbay's engine" deletes the first.
+What belongs to this machine is in `%LOCALAPPDATA%\Runbay`: `engine` is the engine's disk, with all its images and volumes, `runbay-engine.exe` is the program that runs it, and `bin` holds the `docker` commands. "Remove Runbay's engine" deletes the first two.
 
 ## Code
 

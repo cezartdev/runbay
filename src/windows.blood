@@ -73,6 +73,7 @@ pub shareable extern service Win32 {
     fn wait_pipe(@ptr name: [u16], timeout_ms: u32) -> i32 = "WaitNamedPipeW";
     fn exit_process(code: u32) = "ExitProcess";
     fn process_id() -> u32 = "GetCurrentProcessId";
+    fn set_working_dir(@ptr path: [u16]) -> i32 = "SetCurrentDirectoryW";
     fn find_window(parent: u64, after: u64, class: u64, @ptr title: [u16]) -> u64 = "FindWindowExW";
     fn window_thread(hwnd: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
     fn post_message(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> i32 = "PostMessageW";

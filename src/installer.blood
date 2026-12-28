@@ -6,6 +6,8 @@
 /// - Downloads come from their publishers, pinned to a version, and their SHA-256 is checked.
 /// - `engine.txt` holds the version installed in the distro. When it is not this one, the distro is updated
 ///   before the engine starts; without internet, the installed one is used.
+/// - The engine runs from a copy of this program, because Windows does not let a running program be deleted,
+///   moved or updated. The copy is renewed each time the engine starts.
 /// - Folders are found by the main thread because worker threads cannot read environment variables.
 /// - Without Docker Desktop, the `docker` CLI, Compose and Buildx are installed too, and saved registry
 ///   passwords move from its credential helper to `wincred`, which keeps them in the same place in Windows.
@@ -194,6 +196,8 @@ priv fn installed_version_path(folders: Folders) -> str { "${folders.data}\\engi
 
 priv fn file_exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
 
+priv fn engine_exe(folders: Folders) -> str { "${folders.data}\\runbay-engine.exe" }
+
 priv fn read_text(path: str) -> str needs { std.sys.Fs } { runbay.proc.read_output(path) }
 
 priv fn desktop_exe(folders: Folders) -> str { "${folders.desktop}\\Docker Desktop.exe" }
@@ -349,6 +353,31 @@ priv fn select_docker_context(folders: Folders, to: runbay.Source) needs { runba
     }
 }
 
+const FILE_RETRIES: u64 = 50
+
+priv fn renew_engine_exe(folders: Folders) -> str needs { runbay.sys.Win32, std.sys.Fs } {
+    let (own, copy) = (runbay.sys.exe_path(), engine_exe(folders))
+    let program = try { std.sys.Fs.read(own)? } catch { std.sys.IoError { .. } => return own }
+    let installed: Vec<u8> = try { std.sys.Fs.read(copy)? } catch { std.sys.IoError { .. } => [] }
+    if installed == program { return copy }
+    let part = "$copy.new"
+    try { std.sys.Fs.write(part, program)? } catch { std.sys.IoError { .. } => return own }
+    for _ in 0..FILE_RETRIES {
+        if rename_file(part, copy) { return copy }
+        runbay.sys.Win32.pause(100)
+    }
+    delete_file(part)
+    own
+}
+
+priv fn delete_engine_exe(folders: Folders) needs { runbay.sys.Win32, std.sys.Fs } {
+    for _ in 0..FILE_RETRIES {
+        delete_file(engine_exe(folders))
+        if !file_exists(engine_exe(folders)) { return }
+        runbay.sys.Win32.pause(100)
+    }
+}
+
 priv fn listening() -> bool needs { runbay.sys.Win32 } { runbay.pipe.is_served([runbay.engine.PIPE]) }
 
 priv fn start_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
@@ -357,7 +386,7 @@ priv fn start_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<r
     if !listening() {
         if version != runbay.payload.VERSION { try { set_up_distro(session, outcomes, folders)? } catch { SetupFailed { .. } => {} } }
         report_step(session, outcomes, .Waking)
-        let process = runbay.proc.spawn("\"${runbay.sys.exe_path()}\" --engine", "", "")
+        let process = runbay.proc.spawn("\"${renew_engine_exe(folders)}\" --engine", "", "")
         if process == 0 { fail SetupFailed { why: .NoStart } }
         let _ = runbay.sys.Win32.close_handle(process)
         for _ in 0..100u64 {
@@ -389,6 +418,7 @@ priv fn remove_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<
     report_step(session, outcomes, .Removing)
     if distros(folders, false).any({ x => x == runbay.engine.DISTRO }) && !(runbay.proc.run("wsl.exe --unregister ${runbay.engine.DISTRO}", "", "", MINUTE_MS * 5) is .Some(0)) { fail SetupFailed { why: .NoRemove } }
     delete_file(installed_version_path(folders))
+    delete_engine_exe(folders)
     if has_desktop(folders) { select_docker_context(folders, .Desktop) }
 }
 

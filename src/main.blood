@@ -2,6 +2,8 @@
 ///
 /// - `--engine` runs the engine without windows (`engine.blood`). Otherwise, if the app is already open, that
 ///   copy is asked to show itself and this one exits.
+/// - Windows does not let a folder be deleted while a program works in it, and the engine outlives the
+///   window, so both move out of the folder they were opened from.
 /// - Worker threads never touch the state: they send outcomes and wake the loop.
 /// - The main window and the floating panel replace each other. Both exist for a few frames, so that the new
 ///   one has its size and is drawn before the old one goes away.
@@ -13,6 +15,7 @@ pub fn main() -> u8 {
     provide { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, proc.Proc, engine.Io, std.tasks.PoolTasks, std.sys.Host } {
         proc.ensure_min_threads()
         proc.force_wsl_utf8()
+        let _ = sys.Win32.set_working_dir(sys.utf16z(data_dir()))
         if std.os.args().contains("--engine") {
             run_engine()
             sys.Win32.exit_process(0)
