@@ -87,3 +87,20 @@ test "a file dialog's filter ends with an empty text" {
     let units = runbay.native.filter_units("Copy", "*.tar")
     assert units.len() == "Copy (*.tar)".len() + "*.tar".len() + 3 && units[12] == 0 && units[units.len() - 1] == 0 && units[units.len() - 2] == 0
 }
+
+test "the packages to update are summed up" {
+    let all = read_packages("docker-engine 29.9.3-r1 29.10.2-r0\r\nbusybox 1.38.0-r9 1.38.0-r13\ncurl 8.23.0-r0 8.24.0-r0\n\nWARNING: x\n")
+    assert all.len() == 3 && all[0] == Package { name: "docker-engine", from: "29.9.3-r1", to: "29.10.2-r0" }
+    assert packages_text(all, .En) == "Docker 29.9.3 → 29.10.2, 2 Linux packages"
+    assert packages_text(read_packages("runc 1.6.1-r0 1.6.1-r1"), .En) == "runc 1.6.1 with fixes"
+    assert packages_text(read_packages("curl 8-r0 9-r0"), .En) == "1 Linux package"
+}
+
+test "an update counts as good only with every container it had" {
+    assert has_all(["a", "b"], ["b"]) && has_all([], []) && !has_all(["a"], ["a", "b"])
+    assert upgrade_script("undo").starts_with("ACTION=undo\n#!/bin/sh")
+}
+
+test "each line of the log has its date, and the ones that follow are indented" {
+    assert runbay.journal.line([2026, 12, 2, 9, 7, 5, 3, 0], "one\r\ntwo\n") == "2026-12-09 07:05:03  one\n    two"
+}

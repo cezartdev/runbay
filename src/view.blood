@@ -39,7 +39,6 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
                 sidebar(s, side_w, open, p, mut v)
                 v.col("page", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets.all(PAGE_PAD) }) { mut v =>
                     let left = vp.h - TITLE_BAR_H - STATUS_BAR_H - PAGE_PAD * 2.0
-                    if !s.notice.is_empty() || !s.news.is_empty() { notice(s, w, p, mut v); left -= NOTICE_H + GAP }
                     if s.docker_status is .Up || s.page is .Settings { page(s, w, left, p, mut v) } else { offline(s, w, 160.0, p, mut v) }
                 }
             }
@@ -47,7 +46,7 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
         }
         if vp.w >= MIN_W_WITH_SIDEBAR { sidebar_toggle(s, side_w, p, mut v) }
         if !wide { nav_tip(s, p, mut v) }
-        if s.pending_delete is .None && s.pending_power is .None && !s.confirming_engine_removal && s.new_volume_name is .None && !s.shows_update() && !s.leaving_desktop && s.restoring is .None && !s.confirming_compact {
+        if s.pending_delete is .None && s.pending_power is .None && !s.confirming_engine_removal && s.new_volume_name is .None && !s.shows_update() && !s.leaving_desktop && s.restoring is .None && !s.confirming_compact && !s.confirming_engine_update && s.cleaning is .None {
             v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
             v.key(.F { n: 5 }, ui.Mods {}, .Refresh)
             v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .ShowPage(.Containers))
@@ -59,6 +58,7 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
                 v.key(.Escape, ui.Mods {}, .Back)
             } else if !s.visible_selection().is_empty() { v.key(.Escape, ui.Mods {}, .ClearSelection) }
         }
+        toasts(s, PAGE_PAD, STATUS_BAR_H + 16.0, p, mut v)
         update_tip(s, p, mut v)
         delete_dialog(s, p, mut v)
         power_dialog(s, p, mut v)
@@ -68,6 +68,8 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
         leave_desktop_dialog(s, p, mut v)
         restore_dialog(s, p, mut v)
         compact_dialog(s, p, mut v)
+        engine_update_dialog(s, p, mut v)
+        clean_up_dialog(s, p, mut v)
     }
 }
 
@@ -173,6 +175,7 @@ fn sidebar(s: State, w: f32, open: f32, p: look.Palette, mut v: ui.View<Msg>) {
                 v.decorative()
             }
             nav_item(mut v, "settings", look.ICON_SETTINGS, page_name(s, .Settings), here, open, p, .ShowPage(.Settings))
+            if s.can_update_engine() { v.col("news", ui.Box { w: .Hug, pad: ui.Insets { left: 25.0, top: 8.0 } }) { mut v => look.dot(mut v, "dot", NEWS_DOT, p.accent) } }
         }
     }
 }
@@ -269,24 +272,6 @@ fn docker_status_text(s: State) -> str {
 }
 
 fn setup_step_text(s: State) -> str { if s.setup_step is .Some(step) { step.text(s.lang) } else { s.t("Preparando…", "Getting ready…") } }
-
-const NOTICE_H: f32 = 44.0
-
-fn notice(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
-    let is_error = !s.notice.is_empty()
-    let ink = if is_error { p.bad } else { p.good }
-    let opens = !is_error && !s.news_place.is_empty()
-    let st = ui.Style {
-        bg: .Some(ui.Color.over_srgb(p.bg, ink, 0.12)), radius: 10.0, border_w: 1.0, border: .Some(ink.with_alpha(0.4))
-    }
-    v.row("notice", ui.Box { h: .Fixed(NOTICE_H), gap: 10.0, align: .Center, pad: ui.Insets { left: 14.0, right: 6.0 }, style: v.style(st) }) { mut v =>
-        look.glyph(mut v, "icon", if is_error { look.ICON_ALERT } else { look.ICON_DONE }, 20.0, ink)
-        look.fitted_text(mut v, "text", if is_error { s.notice } else { s.news }, 13.0, ui.FACE_REGULAR, p.text, w - if opens { 320.0 } else { 170.0 })
-        v.space()
-        if opens { look.button(mut v, "open", s.t("Abrir carpeta", "Open folder"), .Ghost, p, .OpenUrl(s.news_place.clone())) }
-        look.button(mut v, "hide", s.t("Entendido", "Got it"), .Ghost, p, .HideNotice)
-    }
-}
 
 fn offline(s: State, w: f32, ship: f32, p: look.Palette, mut v: ui.View<Msg>) {
     let soon = if s.uses_own_engine() { s.t("Tarda unos segundos.", "It takes a few seconds.") } else { s.t("Suele tardar menos de un minuto.", "It usually takes less than a minute.") }
@@ -497,12 +482,33 @@ fn restore_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
     }
 }
 
-fn compact_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
-    if !s.confirming_compact { return }
+const NEWS_DOT: f32 = 7.0
+
+fn stopped_containers_note(s: State, mut v: ui.View<Msg>, p: look.Palette) {
     let up: u64 = 0
     for c in s.containers { if c.is_active() { up += 1 } }
+    if up == 0 { return }
+    v.text_box("running", if up == 1 { s.t("Se detiene el contenedor que está en ejecución. Después habrá que iniciarlo.", "The running container is stopped. It has to be started again afterwards.") } else { s.t("Se detienen los $up contenedores en ejecución. Después habrá que iniciarlos.", "The $up running containers are stopped. They have to be started again afterwards.") }, .Fixed(NAMES_W), .Hug, v.style(look.style(12.5, ui.FACE_REGULAR, p.warn)))
+}
+
+fn engine_update_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    if !s.confirming_engine_update { return }
+    ui.kit.dialog(mut v, "engine_update", true, s.t("¿Actualizar el motor?", "Update the engine?"), p.theme(), .Cancel) { mut v =>
+        help_note(mut v, "what", engine_update_text(s), NAMES_W, p)
+        stopped_containers_note(s, mut v, p)
+        help_note(mut v, "text", s.t("Docker se detiene durante la actualización. Si la versión nueva no funciona, Runbay vuelve a la anterior. Tus contenedores, imágenes y volúmenes no se tocan.", "Docker stops during the update. If the new version does not work, Runbay goes back to the previous one. Your containers, images and volumes are left alone."), NAMES_W, p)
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            look.button(mut v, "cancel", s.t("Cancelar", "Cancel"), .Ghost, p, .Cancel)
+            look.button(mut v, "go", s.t("Actualizar", "Update"), .Primary, p, .UpdateEngine)
+        }
+    }
+}
+
+fn compact_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    if !s.confirming_compact { return }
     ui.kit.dialog(mut v, "compact", true, s.t("¿Compactar el disco de Runbay?", "Compact Runbay's disk?"), p.theme(), .Cancel) { mut v =>
-        if up > 0 { v.text_box("running", if up == 1 { s.t("Se detiene el contenedor que está en ejecución. Después habrá que iniciarlo.", "The running container is stopped. It has to be started again afterwards.") } else { s.t("Se detienen los $up contenedores en ejecución. Después habrá que iniciarlos.", "The $up running containers are stopped. They have to be started again afterwards.") }, .Fixed(NAMES_W), .Hug, v.style(look.style(12.5, ui.FACE_REGULAR, p.warn))) }
+        stopped_containers_note(s, mut v, p)
         help_note(mut v, "text", s.t("Docker se detiene un momento, Windows recupera el espacio que sobra y Docker vuelve a arrancar. No se borra ningún dato.", "Docker stops for a moment, Windows gets back the room that is left over and Docker starts again. No data is deleted."), NAMES_W, p)
         v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             v.space()

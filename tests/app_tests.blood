@@ -3,6 +3,7 @@ namespace runbay
 
 const W: f32 = 1180.0
 const H: f32 = 760.0
+const LONG_NOTICE: str = "Could not start a-container-with-a-rather-long-name-1: driver failed programming external connectivity on endpoint a-container-with-a-rather-long-name-1, the port 0.0.0.0:5432 is already allocated by another container of this machine"
 
 priv fn make(id: str, project: str, service: str, phase: Phase, first: Vec<str>) -> Container {
     Container { id: id.clone(), name: "$project-$service-1", service: service.clone(), project: project.clone(), image: "img", phase, status: "Up 2 hours", depends_on: first.clone() }
@@ -20,6 +21,16 @@ priv fn state() -> State {
         expanded_projects: ["shop", ""]
     }
 }
+
+priv fn last_toast(s: State, is_error: bool) -> str {
+    let text = ""
+    for t in s.toasts { if t.is_error == is_error { text = t.text.clone() } }
+    text
+}
+
+priv fn last_error(s: State) -> str { last_toast(s, true) }
+
+priv fn last_news(s: State) -> str { last_toast(s, false) }
 
 test "projects start folded, and searching shows what is inside" {
     let s = state()
@@ -42,7 +53,7 @@ test "if Docker does not start, it says where to look" {
     let _ = send(mut s, .Power(.Start))
     for _ in 0..200 { let _ = send(mut s, .Tick) }
     assert s.docker_status == .Down
-    assert s.notice.contains("Docker Desktop")
+    assert last_error(s).contains("Docker Desktop")
 }
 
 test "a process name is read from where Windows leaves it" {
@@ -94,7 +105,7 @@ test "a busy container gets no other action until it finishes" {
     assert send(mut s, .RunVerb { verb: .Restart, on: .Containers(["1"]) }).is_empty()
     let _ = got(mut s, .ActionFinished { id: "1", verb: .Stop, error: .None })
     assert s.busy_with("1") is .None
-    assert s.notice.is_empty()
+    assert last_error(s).is_empty()
 }
 
 test "deleting asks for confirmation" {
@@ -112,7 +123,7 @@ test "deleting asks for confirmation" {
 test "an error is explained with the container name" {
     let s = state()
     let _ = got(mut s, .ActionFinished { id: "1", verb: .Start, error: .Some(.Message("port in use")) })
-    assert s.notice == "No se pudo iniciar shop-api-1: port in use"
+    assert last_error(s) == "No se pudo iniciar shop-api-1: port in use"
 }
 
 test "many events in a row end in one more request per list" {
@@ -161,7 +172,7 @@ test "deleting an image or a volume asks for confirmation and leaves containers 
     let _ = send(mut s, .ConfirmDelete(.Volumes(["standalone"])))
     assert send(mut s, .Delete)[0] is .Run(.DropVolume(_))
     let _ = got(mut s, .ActionFinished { id: "standalone", verb: .Delete, error: .Some(.Message("in use")) })
-    assert s.notice == "No se pudo borrar standalone: in use"
+    assert last_error(s) == "No se pudo borrar standalone: in use"
     assert s.busy_with("standalone") is .None
 }
 
@@ -275,7 +286,7 @@ test "a failed list is explained and does not mean Docker has stopped" {
     let _ = got(mut s, .Changed)
     let _ = got(mut s, .ListFailed { page: .Images, error: .Message("permission denied") })
     assert s.docker_status == .Up
-    assert s.notice == "No se pudieron leer las imágenes: permission denied"
+    assert last_error(s) == "No se pudieron leer las imágenes: permission denied"
     assert send(mut s, .ShowPage(.Images)).len() == 1
 }
 
@@ -383,12 +394,15 @@ test "what a container uses can be selected, but deleting leaves it where it is"
 test "several errors in a row are not hidden silently" {
     let s = state()
     let _ = got(mut s, .ActionFinished { id: "1", verb: .Stop, error: .Some(.NoReply) })
-    assert s.notice == "No se pudo detener shop-api-1: Docker no responde"
+    assert last_error(s) == "No se pudo detener shop-api-1: Docker no responde"
     let _ = got(mut s, .ActionFinished { id: "2", verb: .Stop, error: .Some(.Status(500)) })
-    assert s.notice == "Fallaron 2 acciones. La última: No se pudo detener shop-queue-1: Docker respondió con el error 500"
-    let _ = send(mut s, .HideNotice)
-    let _ = got(mut s, .ActionFinished { id: "2", verb: .Stop, error: .Some(.NoReply) })
-    assert !s.notice.contains("2 acciones")
+    assert last_error(s) == "No se pudo detener shop-queue-1: Docker respondió con el error 500"
+    assert s.toasts.len() == 2 && s.errors_to_log.len() == 2
+    let first = s.toasts[0].id
+    let _ = got(mut s, .ActionFinished { id: "1", verb: .Stop, error: .Some(.NoReply) })
+    assert s.toasts.len() == 2 && s.toasts[1].id == first && s.errors_to_log.len() == 2
+    let _ = send(mut s, .HideToast(first))
+    assert s.toasts.len() == 1 && last_error(s).contains("shop-queue-1")
 }
 
 test "theme and language follow Windows until one is chosen" {
@@ -517,7 +531,7 @@ test "a hundred containers in every state are drawn in both themes and in the sm
             let s = state()
             s.light = light
             s.docker_status = link
-            s.notice = "A very long notice"
+            for text in [LONG_NOTICE, "Another one"] { show_error(mut s, text) }
             s.history = [TotalUsage { cpu: i.to_f32(), mem: i * 1000000 } for i in 0..HISTORY_LEN]
             for i in 0..100u64 { s.containers.push(make("x$i", "", "service-$i", .Running, [])) }
             s.pending_delete = .Some(.Project("shop"))
@@ -613,7 +627,7 @@ test "the floating panel is as tall as its rows" {
         let sh = ui.FakeShell {}
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_mini)
         if n == 0 { continue }
-        let .Some(last) = w.rect_of(ui.key("root").child("rows_containers").child("m_m${n - 1}")) else { assert false; return }
+        let .Some(last) = w.rect_of(ui.key("root").child("body").child("rows_containers").child("m_m${n - 1}")) else { assert false; return }
         assert last.y + last.h <= h
         if n >= MINI_FEWEST_ROWS { assert h - (last.y + last.h) < 12.0 }
     }
@@ -632,8 +646,8 @@ test "the floating panel sums up each list in its tab and keeps its size" {
         for lang in [Lang.Es, .En] {
             s.lang = lang
             let w = panel_scene(s)
-            assert w.rect_of(ui.key("root").child("rows_${page.key()}").child(row)) is .Some(_)
-            let items = ui.key("root").child("tabs").child("track").child("items")
+            assert w.rect_of(ui.key("root").child("body").child("rows_${page.key()}").child(row)) is .Some(_)
+            let items = ui.key("root").child("body").child("tabs").child("track").child("items")
             let far: f32 = 0.0
             for one in LIST_PAGES {
                 let .Some(r) = w.rect_of(items.child(one.key())) else { assert false; return }
@@ -647,7 +661,7 @@ test "the floating panel sums up each list in its tab and keeps its size" {
     empty.builds_error = .Some(.NoProgram)
     for page in LIST_PAGES {
         empty.panel_page = page
-        assert panel_scene(empty).rect_of(ui.key("root").child("empty")) is .Some(_)
+        assert panel_scene(empty).rect_of(ui.key("root").child("body").child("empty")) is .Some(_)
     }
 }
 
@@ -667,7 +681,7 @@ test "a deleted build that comes back is deleted again without being shown" {
     assert [b.id.clone() for b in s.builds] == ["b2", "b3"]
     assert !got(mut s, .Builds(all.clone())).any { e => e is .Cli(.DropBuilds(_)) }
     let _ = got(mut s, .ActionFinished { id: "b1", verb: .Delete, error: .Some(.NoReply) })
-    assert s.notice.is_empty() && s.prefs.deleted_builds.is_empty()
+    assert last_error(s).is_empty() && s.prefs.deleted_builds.is_empty()
     let _ = got(mut s, .Builds(all))
     assert s.builds.len() == 3
     let p = Prefs {}
@@ -693,7 +707,7 @@ test "a new version is looked for once a day, and only if wanted" {
     let _ = got(mut s, .LatestVersion(.Some(VERSION)))
     let _ = send(mut s, .FindUpdate)
     let _ = got(mut s, .LatestVersion(.None))
-    assert s.update is .Failed && s.notice.is_empty()
+    assert s.update is .Failed && last_error(s).is_empty()
     let u = state()
     let _ = send(mut u, .CheckUpdates(false))
     assert !read_prefs(u.prefs.to_json()).check_updates
@@ -737,7 +751,7 @@ priv fn panel_scene(s: State) -> ui.Scene<Msg> {
 }
 
 test "nothing is cut off in the floating panel without Docker" {
-    let off = ui.key("root").child("offline")
+    let off = ui.key("root").child("body").child("offline")
     for lang in [Lang.Es, .En] {
         for link in [DockerStatus.Waiting, .Starting, .Resting, .Stopping, .Restarting, .Down] {
             for missing in [false, true] {
@@ -874,7 +888,7 @@ test "if Runbay's engine does not start, it says so and can be tried again" {
     s.docker_status = .Down
     assert send(mut s, .Power(.Start)).any { e => e is .Setup(.Start) }
     let _ = got(mut s, .Done { job: .Start, setup_error: .Some(installer.SetupError.NoStart) })
-    assert s.docker_status == .Down && !s.notice.is_empty() && s.setup_job is .None
+    assert s.docker_status == .Down && !last_error(s).is_empty() && s.setup_job is .None
     assert send(mut s, .Power(.Start)).any { e => e is .Setup(.Start) }
 }
 
@@ -1111,7 +1125,7 @@ test "quitting and stopping Docker closes the app once the engine has stopped" {
     w.containers = []
     let _ = send(mut w, .MenuPicked(.QuitAndStop))
     let _ = got(mut w, .Done { job: .Stop, setup_error: .Some(installer.SetupError.NoStop) })
-    assert (w.hidden, w.closed, w.quit_when_stopped, w.notice.is_empty()) == (false, false, false, false)
+    assert (w.hidden, w.closed, w.quit_when_stopped, last_error(w).is_empty()) == (false, false, false, false)
 }
 
 test "quitting stops the engine, unless it is told not to or the installer asks" {
@@ -1497,7 +1511,7 @@ test "Runbay updates itself from the dialog, and if it cannot the browser is off
         assert w.rect_of(actions.child("progress")) is .Some(_) && w.rect_of(actions.child("actions").child("install")) is .None
         let _ = got(mut s, .Step(.Fetching { what: "Runbay 99.2.1", part: 40 }))
         let _ = got(mut s, .Done { job: .Update { to: (99, 2, 1) }, setup_error: .Some(.NoUpdate) })
-        assert s.update_failed && s.notice.is_empty() && s.setup_job is .None && s.shows_update()
+        assert s.update_failed && last_error(s).is_empty() && s.setup_job is .None && s.shows_update()
         redraw(mut w, s)
         for part in ["notes", "download", "install"] {
             let .Some(r) = w.rect_of(actions.child("actions").child(part)) else { assert false; return }
@@ -1539,9 +1553,9 @@ test "Docker Desktop is only uninstalled after seeing what would be lost" {
     }
     let _ = send(mut s, .RemoveDesktop)
     let _ = got(mut s, .Done { job: .RemoveDesktop, setup_error: .Some(.DesktopStays) })
-    assert !s.notice.is_empty() && s.setup_message.is_empty()
+    assert !last_error(s).is_empty() && s.setup_message.is_empty()
     let _ = send(mut s, .RemoveDesktop)
-    assert s.setup_job is .Some(.RemoveDesktop) && !s.leaving_desktop && s.notice.is_empty()
+    assert s.setup_job is .Some(.RemoveDesktop) && !s.leaving_desktop && last_error(s).is_empty()
     let _ = got(mut s, .SetupStatus(installer.SetupStatus { surveyed: true, installed: true }))
     let _ = got(mut s, .Done { job: .RemoveDesktop, setup_error: .None })
     assert s.setup_message.contains("28") || s.setup_message.contains("26")
@@ -1565,18 +1579,18 @@ test "volumes are exported from their row or together, but not while they are in
     let .Some(job) = s.setup_job.clone() else { assert false; return }
     assert job == .ExportVolumes { names: ["standalone"], lang: .Es }
     let _ = send(mut s, .ExportVolumes(["standalone"]))
-    assert !s.notice.is_empty()
+    assert !last_error(s).is_empty()
     let _ = got(mut s, .Done { job: job.clone(), setup_error: .None })
-    assert s.setup_job is .None && s.news.is_empty()
-    let _ = send(mut s, .HideNotice)
+    assert s.setup_job is .None && last_news(s).is_empty()
+    let _ = send(mut s, .HideToast(s.toasts[s.toasts.len() - 1].id))
     assert send(mut s, .ExportVolumes(["standalone", "data"])).is_empty()
-    assert s.notice.contains("data") && !s.notice.contains("standalone") && s.setup_job is .None
-    let _ = send(mut s, .HideNotice)
+    assert last_error(s).contains("data") && !last_error(s).contains("standalone") && s.setup_job is .None
+    let _ = send(mut s, .HideToast(s.toasts[s.toasts.len() - 1].id))
     let _ = got(mut s, .VolumesSaved { place: "C:\\x", count: 2 })
     redraw(mut w, s)
-    assert w.rect_of(ui.key("root").child("shell").child("main").child("page").child("notice").child("open")) is .Some(_)
-    let _ = send(mut s, .HideNotice)
-    assert s.news.is_empty()
+    assert w.rect_of(toast_button(s, "open")) is .Some(_)
+    let _ = send(mut s, .HideToast(s.toasts[s.toasts.len() - 1].id))
+    assert last_news(s).is_empty()
     s.prefs.engine = .Desktop
     redraw(mut w, s)
     assert w.rect_of(row.child("export")) is .None && w.rect_of(row.child("actions")) is .Some(_)
@@ -1622,11 +1636,11 @@ test "compacting stops Docker for a moment and says what was gained" {
     assert s.setup_job is .Some(.Compact) && s.docker_status is .Restarting && !s.confirming_compact
     let _ = got(mut s, .SetupStatus(installer.SetupStatus { surveyed: true, installed: true, engine_bytes: 5_000_000_000 }))
     let _ = got(mut s, .Done { job: .Compact, setup_error: .None })
-    assert s.news.contains("8") && s.news.contains("5") && s.docker_status is .Starting
+    assert last_news(s).contains("8") && last_news(s).contains("5") && s.docker_status is .Starting
     let _ = got(mut s, .Containers([]))
     let _ = send(mut s, .Compact)
     let _ = got(mut s, .Done { job: .Compact, setup_error: .Some(.OtherLinux("Ubuntu")) })
-    assert s.notice.contains("Ubuntu") && s.docker_status is .Waiting && s.news.is_empty()
+    assert last_error(s).contains("Ubuntu") && s.docker_status is .Waiting
 }
 
 test "without WSL the button installs it, and the engine goes on after a restart" {
@@ -1638,9 +1652,9 @@ test "without WSL the button installs it, and the engine goes on after a restart
     let button = ui.key("root").child("shell").child("main").child("page").child("offline").child("wsl")
     let w = scene(s, W, H)
     assert click(mut w, mut s, button)
-    assert s.setup_job == .Some(installer.Job.InstallWsl { update: false }) && s.notice.is_empty()
+    assert s.setup_job == .Some(installer.Job.InstallWsl { update: false }) && last_error(s).is_empty()
     let _ = got(mut s, .Done { job: .InstallWsl { update: false }, setup_error: .Some(.NeedsRestart) })
-    assert s.notice.contains("Reinicia")
+    assert last_error(s).contains("Reinicia")
     redraw(mut w, s)
     assert w.rect_of(button) is .None
     let after = State { docker_status: .Down }
@@ -1649,4 +1663,167 @@ test "without WSL the button installs it, and the engine goes on after a restart
     assert after.setup_job is .Some(.ResumeInstall)
     assert got(mut after, .Done { job: .ResumeInstall, setup_error: .None }).any { e => e is .Setup(.Start) }
     assert after.prefs.start_docker
+}
+
+priv fn dialog_button(name: str, button: str) -> ui.Id { ui.key("root").child(name).child("center").child("middle").child("panel").child("actions").child(button) }
+
+test "the engine's new packages are looked for, told and installed after asking" {
+    let s = library_with_engine()
+    s.page = .Settings
+    s.topic = .Docker
+    s.engine_check_in_s = 0
+    s.prefs.check_updates = false
+    assert !send(mut s, .Tick).any({ e => e is .Cli(.FindEngineUpdate) })
+    s.prefs.check_updates = true
+    assert send(mut s, .Tick).any({ e => e is .Cli(.FindEngineUpdate) }) && s.engine_update is .Asking
+    assert !send(mut s, .Tick).any({ e => e is .Cli(.FindEngineUpdate) })
+    let _ = got(mut s, .EnginePackages(.None))
+    assert s.engine_update is .Failed && !s.can_update_engine()
+    let _ = got(mut s, .EnginePackages(.Some([])))
+    assert s.engine_update is .Current && !s.can_update_engine()
+    let _ = got(mut s, .EnginePackages(.Some([installer.Package { name: "runc", from: "1.4.5-r0", to: "1.6.1-r0" }])))
+    assert s.can_update_engine() && engine_update_text(s).contains("runc 1.4.5 → 1.6.1")
+    let w = scene(s, 1300.0, 2000.0)
+    assert click(mut w, mut s, form_id(.Docker).child("packages_row").child("update"))
+    assert s.confirming_engine_update && s.setup_job is .None
+    redraw(mut w, s)
+    assert click(mut w, mut s, dialog_button("engine_update", "go"))
+    assert s.setup_job is .Some(.UpgradeEngine) && s.docker_status is .Restarting && !s.confirming_engine_update
+    let _ = got(mut s, .Done { job: .UpgradeEngine, setup_error: .Some(.NotUpgraded) })
+    assert s.can_update_engine() && !last_error(s).is_empty() && s.docker_status is .Waiting
+    let _ = send(mut s, .UpdateEngine)
+    let _ = got(mut s, .Done { job: .UpgradeEngine, setup_error: .None })
+    assert s.engine_update is .Current && !last_news(s).is_empty() && s.docker_status is .Starting
+}
+
+test "cleaning up deletes only what was ticked and offers to compact" {
+    let s = library_with_engine()
+    s.page = .Images
+    let effects = send(mut s, .OpenCleanUp)
+    assert effects.any({ e => e is .Ask(.BuildCache) }) && s.cleaning == .Some(CleanUp { images: false, cache: true })
+    let _ = got(mut s, .BuildCache(3_000_000_000))
+    let w = scene(s, W, H)
+    assert click(mut w, mut s, dialog_button("clean", "go"))
+    assert s.is_cleaning && s.cleaning is .None
+    let _ = got(mut s, .CleanedUp { freed: 3_000_000_000, error: .None })
+    assert !s.is_cleaning && last_news(s).contains("3") && s.toasts[0].action == .Compact
+    let _ = send(mut s, .ConfirmCompact)
+    assert s.confirming_compact && last_news(s).is_empty()
+    let _ = send(mut s, .Cancel)
+    let _ = send(mut s, .OpenCleanUp)
+    let _ = send(mut s, .PickCleanUp(CleanUp { images: false, cache: false }))
+    assert !send(mut s, .CleanUp).any({ e => e is .Run(_) }) && !s.is_cleaning
+    let _ = send(mut s, .PickCleanUp(CleanUp { images: true, cache: false }))
+    assert send(mut s, .CleanUp).any({ e => e is .Run(.CleanUp(what)) && what.images && !what.cache })
+    let _ = got(mut s, .CleanedUp { freed: 0, error: .Some(.NoReply) })
+    assert !last_error(s).is_empty() && !s.toasts.any({ t => t.action == .Compact })
+}
+
+test "what the build cache takes up leaves out what is in use or shared with images" {
+    let body = "{\"BuildCache\":[{\"Size\":100,\"InUse\":false,\"Shared\":false},{\"Size\":20,\"InUse\":true,\"Shared\":false},{\"Size\":3,\"Shared\":true},{\"Size\":5}]}"
+    assert (try read_cache_size(std.bytes.of_str(body))).ok() == .Some(105)
+    assert (try read_cache_size(std.bytes.of_str("{\"BuildCache\":null}"))).ok() == .Some(0)
+}
+
+priv fn toast_id(t: Toast) -> ui.Id { ui.key("root").child("toasts").child("pile").child("t${t.id}").child("card") }
+
+priv fn toast_button(s: State, button: str) -> ui.Id {
+    let card = toast_id(s.toasts[s.toasts.len() - 1])
+    let alone = card.child("head").child("end").child("actions").child(button)
+    if scene(s, W, H).rect_of(alone) is .Some(_) { alone } else { card.child("foot").child("actions").child(button) }
+}
+
+test "good news leaves by itself, errors wait, and time stops with the mouse over them" {
+    let s = state()
+    show_news(mut s, "Done")
+    show_news(mut s, "Freed", .Compact)
+    show_error(mut s, "Failed")
+    let _ = send(mut s, .HoverToasts(true))
+    for _ in 0..60 { let _ = send(mut s, .Tick) }
+    assert s.toasts.len() == 3
+    let _ = send(mut s, .HoverToasts(false))
+    s.hidden = true
+    for _ in 0..60 { let _ = send(mut s, .Tick) }
+    assert s.toasts.len() == 3
+    s.hidden = false
+    for _ in 0..6 { let _ = send(mut s, .Tick) }
+    assert s.toasts.len() == 2 && last_news(s) == "Freed"
+    for _ in 0..60 { let _ = send(mut s, .Tick) }
+    assert s.toasts.len() == 1 && last_error(s) == "Failed"
+}
+
+test "when there are too many notices the oldest leaves, good news before errors" {
+    let s = state()
+    show_error(mut s, "first")
+    show_news(mut s, "news")
+    for i in 0..3u64 { show_error(mut s, "e$i") }
+    show_error(mut s, "e3")
+    assert s.toasts.len() == 5 && last_news(s).is_empty() && s.toasts[0].text == "first"
+    show_error(mut s, "e4")
+    assert s.toasts.len() == 5 && s.toasts[0].text == "e0" && s.errors_to_log.len() == 6
+}
+
+test "notices float over the page without moving it, piled up or spread out" {
+    let s = state()
+    let list = page_id(.Containers).child("list")
+    let .Some(before) = scene(s, W, H).rect_of(list) else { assert false; return }
+    show_news(mut s, "Volume exported to C:\\backups", .OpenFolder("C:\\backups"))
+    show_error(mut s, LONG_NOTICE)
+    show_news(mut s, "Done")
+    for lang in [Lang.Es, .En] {
+        s.lang = lang
+        for (width, height) in [(W, H), (980.0, 560.0)] {
+            for over in [false, true] {
+                s.over_toasts = over
+                let w = scene(s, width, height)
+                let last = height
+                for i in 0..3u64 {
+                    let .Some(r) = w.rect_of(toast_id(s.toasts[2 - i])) else { assert false; return }
+                    assert r.y >= 36.0 && r.x + r.w <= width - 24.0 && r.y + r.h <= height - 30.0
+                    if over { assert r.w == 400.0 && r.y + r.h < last } else if i > 0 { assert r.w == 400.0 - 20.0 * i.to_f32() && r.y == last - 10.0 }
+                    last = r.y
+                }
+            }
+        }
+    }
+    s.over_toasts = false
+    let w = scene(s, W, H)
+    let .Some(after) = w.rect_of(list) else { assert false; return }
+    assert after.y == before.y && after.h == before.h
+    assert click(mut w, mut s, toast_button(s, "hide"))
+    assert s.toasts.len() == 2 && last_error(s) == LONG_NOTICE
+    s.over_toasts = true
+    let u = scene(s, W, H)
+    let folder = toast_id(s.toasts[0]).child("foot").child("actions").child("open")
+    assert u.rect_of(folder) is .Some(_) || u.rect_of(toast_id(s.toasts[0]).child("head").child("end").child("actions").child("open")) is .Some(_)
+}
+
+test "notices fit in the floating panel, which keeps its size" {
+    for link in [DockerStatus.Up, .Down] {
+        let s = state()
+        s.docker_status = link
+        s.panel_mode = true
+        let h = mini_height(s)
+        show_news(mut s, "Freed", .Compact)
+        show_error(mut s, LONG_NOTICE)
+        assert mini_height(s) == h
+        let w = panel_scene(s)
+        let .Some(r) = w.rect_of(toast_id(s.toasts[1])) else { assert false; return }
+        assert r.x == 10.0 && r.w == MINI_W - 20.0 && r.y >= 0.0 && r.y + r.h <= h - 9.0
+    }
+}
+
+test "the mouse over the notices spreads them out, also between one and the next" {
+    let s = state()
+    for i in 0..3u64 { show_error(mut s, "e$i") }
+    let w = scene(s, W, H)
+    let .Some(front) = w.rect_of(toast_id(s.toasts[2])) else { assert false; return }
+    w.input_with(mut s, .Move { x: front.x + 60.0, y: front.y + 20.0 }, draw_main, on_msg)
+    assert s.over_toasts
+    redraw(mut w, s)
+    let .Some(next) = w.rect_of(toast_id(s.toasts[1])) else { assert false; return }
+    w.input_with(mut s, .Move { x: front.x + 60.0, y: next.y + next.h + 5.0 }, draw_main, on_msg)
+    assert s.over_toasts
+    w.input_with(mut s, .Move { x: 400.0, y: 300.0 }, draw_main, on_msg)
+    assert !s.over_toasts
 }

@@ -8,13 +8,20 @@
 /// browser can download the installer.
 ///
 /// An answer that does not come leaves alone what was already known.
+///
+/// The packages of Runbay's engine are looked for too (`engine_update.blood`). They only matter in the settings,
+/// so a dot next to their name is enough to tell.
 namespace runbay
 
 @derive(Eq, Show)
 pub enum Update { Unknown, Asking, Current, Available(str), Failed }
 
+@derive(Eq, Show)
+pub enum EngineUpdate { Unknown, Asking, Current, Available(Vec<installer.Package>), Failed }
+
 pub const FIRST_UPDATE_CHECK_S: u64 = 15
 pub const NEXT_UPDATE_CHECK_S: u64 = 24 * 60 * 60
+pub const FIRST_ENGINE_CHECK_S: u64 = 60
 pub const FAILED_UPDATE_CHECK_S: u64 = 60 * 60
 pub const LATEST_URL: str = "https://github.com/cezartdev/runbay/releases/latest"
 const RELEASES_URL: str = "https://github.com/cezartdev/runbay/releases"
@@ -42,6 +49,18 @@ pub fn is_newer(version: str, than: str) -> bool {
 pub fn State.newer_version(s: State) -> Option<str> { if s.update is .Available(version) { .Some(version.clone()) } else { .None } }
 
 pub fn State.shows_update(s: State) -> bool { s.update_open && s.newer_version() is .Some(_) }
+
+pub fn State.can_update_engine(s: State) -> bool { s.uses_own_engine() && s.setup.installed && s.engine_update is .Available(_) }
+
+pub fn engine_update_text(s: State) -> str {
+    match s.engine_update {
+        .Unknown => s.t("Docker, containerd, runc y el Linux donde se ejecutan.", "Docker, containerd, runc and the Linux they run on.")
+        .Asking => s.t("Buscando…", "Checking…")
+        .Current => s.t("El motor está al día.", "The engine is up to date.")
+        .Available(all) => s.t("Por actualizar: ${installer.packages_text(all, s.lang)}.", "To be updated: ${installer.packages_text(all, s.lang)}.")
+        .Failed => s.t("No se pudo buscar. Comprueba la conexión.", "It was not possible to check. Look at the connection.")
+    }
+}
 
 pub fn installer_url(version: str) -> str { "$RELEASES_URL/download/v$version/Runbay-Setup.exe" }
 

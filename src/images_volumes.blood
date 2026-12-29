@@ -10,11 +10,13 @@ const USED_BAR: f32 = 180.0
 
 fn images_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
     page_head(mut v, page_name(s, .Images), if s.images_feed.ready { s.t("${s.images.len()} en total", "${s.images.len()} total") } else { "" }, p) { mut v =>
-        if s.images_size == 0 { return }
-        let used = s.used_images_size()
-        look.plain_text(mut v, "used", s.t("${disk_text(used)} en uso de ${disk_text(s.images_size)}", "${disk_text(used)} in use of ${disk_text(s.images_size)}"), 12.5, ui.FACE_REGULAR, p.muted)
-        let part = v.spring("part", std.num.min(used.to_f32() / s.images_size.to_f32(), 1.0), motion.DRIFT)
-        look.proportion_bar(mut v, "bar", part, USED_BAR, 6.0, p.accent, p)
+        if s.images_size > 0 {
+            let used = s.used_images_size()
+            look.plain_text(mut v, "used", s.t("${disk_text(used)} en uso de ${disk_text(s.images_size)}", "${disk_text(used)} in use of ${disk_text(s.images_size)}"), 12.5, ui.FACE_REGULAR, p.muted)
+            let part = v.spring("part", std.num.min(used.to_f32() / s.images_size.to_f32(), 1.0), motion.DRIFT)
+            look.proportion_bar(mut v, "bar", part, USED_BAR, 6.0, p.accent, p)
+        }
+        if s.docker_status is .Up { look.button(mut v, "clean", if s.is_cleaning { s.t("Limpiando…", "Cleaning up…") } else { s.t("Limpiar…", "Clean up…") }, .Plain, p, if s.is_cleaning { .Resized } else { .OpenCleanUp }) }
     }
     v.row("tools", ui.Box { h: .Fixed(TOOLBAR_H), gap: 8.0, align: .Center }) { mut v =>
         search(s, s.t("Buscar por nombre, etiqueta o id", "Search by name, tag or id"), p, mut v)

@@ -19,7 +19,7 @@ You need 64-bit Windows 10 2004 or later, with virtualization turned on in the B
 The sidebar, which can be folded down to icons, leads to four pages and the settings:
 
 - **Containers**: grouped by Compose project, which unfolds with a click, with their status, id, image, ports, CPU, memory and last start. At the top, total usage over the last two minutes; hover over a chart to see the value at each moment.
-- **Images**: tag, size, age and which ones are used by a container.
+- **Images**: tag, size, age and which ones are used by a container. "[Clean up…](#giving-disk-space-back)" deletes the ones that are not, and the build cache.
 - **Volumes**: size, age and who uses them. They can be created here too, and [exported and restored](#backing-up-volumes).
 - **Builds**: what has been built with `docker build` or Compose, with its status, steps, how long it took and its logs, also while it is still running. The history is read with the `docker` command and Buildx.
 
@@ -44,6 +44,7 @@ Everything updates by itself. Also:
 - Dragging the line between two columns changes their width; a double click on it shares the space out again. Order and widths are remembered.
 - When the columns do not fit, only the buttons stay fixed and the rest moves sideways, with the scrollbar or with `Shift` and the wheel.
 - If Docker is not running, it offers to start it.
+- What went well and what did not is told in the bottom right corner, over the page. Good news leaves by itself and errors wait until they are dismissed; with several, the mouse over them spreads them out.
 
 ## Runbay's engine
 
@@ -69,6 +70,12 @@ The engine is a separate process (`runbay-engine.exe`) and it stops when you qui
 - As in Docker Desktop, a container sees the changes made to files in `C:\`, but Linux does not announce them, so development servers inside it do not reload by themselves. `docker compose watch` works, and so does polling (`server.watch.usePolling` in Vite).
 - Images for other processors, such as ARM on an Intel or AMD machine, do not run.
 
+## Keeping the engine up to date
+
+The Docker and the Linux of Runbay's engine have their own updates, apart from the app's. While the engine is running, Runbay looks once a day for new packages in Alpine Linux and, when there are some, puts a dot on "Settings". "Settings › Docker" lists them, and "Update the engine…" installs them after asking. Docker is stopped for less than a minute, and the containers that were running have to be started again afterwards.
+
+Before touching anything, a copy of the engine's programs is kept. If the update does not finish, or Docker does not start with it or does not show the same containers as before, the copy is put back and Docker starts with the version it had. Images, containers and volumes are not part of what is updated.
+
 ## Backing up volumes
 
 The arrow on each volume saves it to a `.tar.gz` file, wherever you choose; with several selected, they go to a new folder, one file each. "Restore a backup…" turns such a file into a volume again, a new one or one that already exists, after asking. It works with Runbay's engine.
@@ -81,7 +88,9 @@ The arrow on each volume saves it to a `.tar.gz` file, wherever you choose; with
 
 ## Giving disk space back
 
-The engine's disk is a file that grows with use, but Windows does not get the room back when images or volumes are deleted. "Compact…", in "Settings › Docker", says how much it takes up and shrinks it, without an administrator. Docker is stopped for a few seconds, along with its containers, and starts again afterwards. It does not delete anything: remove first the images and volumes that you do not need. WSL has to shut down for it, so if another distro is open, it says which one and does nothing.
+The engine's disk is a file that grows with use, but Windows does not get the room back when images or volumes are deleted. "Compact…", in "Settings › Docker", says how much it takes up and shrinks it, without an administrator. Docker is stopped for a few seconds, along with its containers, and starts again afterwards. It does not delete anything: remove first what you do not need. WSL has to shut down for it, so if another distro is open, it says which one and does nothing.
+
+"Clean up…", in "Images", deletes the images that no container uses, running or not, and what Docker keeps to build faster; choose one or both. It says how much room each one takes and, at the end, how much was freed, with a button to compact the disk. Containers, volumes and the build history are left alone. A deleted image has to be downloaded or built again if you need it.
 
 ## Without Docker Desktop's interface
 
@@ -106,8 +115,8 @@ When the window or the panel is closed, the app stays open with an icon next to 
 | General | Open Runbay on sign-in, start Docker when it opens, keep running in the background when closed, begin with the main window or the panel |
 | Appearance | Light, dark or same as Windows, and seven color tones, one of them after the demos of the Blood language. The logo, the taskbar icon and the one next to the clock follow the tone; the icon of the file and its shortcuts stay green |
 | Language | Same as Windows, Spanish or English. English if Windows is not in Spanish |
-| Docker | Choose the engine; start, restart or stop it; stop it when it is not used; tune WSL; compact its disk; bring what Docker Desktop has, uninstall it, or use it without its interface |
-| About | Version, whether to tell you when there is a new one, author, links to the code and to the releases, and the license |
+| Docker | Choose the engine; start, restart or stop it; stop it when it is not used; update it; tune WSL; compact its disk; bring what Docker Desktop has, uninstall it, or use it without its interface |
+| About | Version, whether to tell you when there is a new one, author, links to the code and to the releases, the log, and the license |
 
 Changes apply at once and are saved in `%APPDATA%\Runbay\settings.json`, along with whether the sidebar is folded, the charts are expanded and the panel is pinned, the panel's position, and the order and widths of the tables. Opening on sign-in is registered in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and opening once after the restart that WSL needs, in `RunOnce`, beside it.
 
@@ -129,6 +138,8 @@ It uses the `runbay_engine` pipe with Runbay's engine and, with Docker Desktop, 
 Runbay's engine joins each connection to `dockerd` through a Hyper-V socket, without going through the network, and on the way it translates the Windows paths of `docker run` and Compose.
 
 What belongs to this machine is in `%LOCALAPPDATA%\Runbay`: `engine` is the engine's disk, with all its images and volumes, `runbay-engine.exe` is the program that runs it, and `bin` holds the `docker` commands. "Remove Runbay's engine" deletes the first two.
+
+The log is there too: `runbay.log` notes what Runbay does with the engine, the errors it shows and, if it ever closes by itself, where; `engine.log` does the same for the engine. "Open the log", in "Settings › About", opens the first one. Each file starts again past 512 KB, keeping the previous one as `.log.1`. They may contain names of containers and volumes, so look at them before attaching them to an issue.
 
 ## Build
 
@@ -154,6 +165,7 @@ Each file starts with a comment about what it does and why; there are no others.
 | `src/view.blood` | Main window: title bar, sidebar, status bar and dialogs |
 | `src/containers.blood`, `src/images_volumes.blood`, `src/builds_page.blood` | Pages for containers, images, volumes and builds |
 | `src/detail.blood`, `src/logs.blood`, `src/highlight.blood` | A container or a project once opened, the texts that scroll and their colors |
+| `src/toasts.blood` | The notices that float over the corner |
 | `src/table.blood`, `src/columns.blood` | Tables: scrolling, scrollbars, fixed buttons, and the order and width of the columns |
 | `src/settings.blood`, `src/about.blood`, `src/prefs.blood` | Settings page, its "About" topic, and what is saved and the languages |
 | `src/panel.blood`, `src/chart.blood`, `src/halftone.blood`, `src/anchor.blood`, `src/theme.blood` | Floating panel, charts, the dotted ship shown while Docker starts and the anchor of the update notice, colors and shared pieces |
@@ -162,6 +174,8 @@ Each file starts with a comment about what it does and why; there are no others.
 | `src/engine.blood`, `src/requests.blood` | Runbay's engine on the Windows side: its pipe, the data going to Linux, when it stops and when it wakes up; and the requests that have to be changed |
 | `src/installer.blood`, `src/proc.blood` | Installing the engine, starting it, copying from Docker Desktop and tuning WSL; and running programs without a window |
 | `src/wsl.blood` | Installing WSL, what is missing when it does not work, and going on after the restart |
+| `src/engine_update.blood`, `src/cleanup.blood` | Updating the engine, or going back if it does not start; and deleting unused images and the build cache |
+| `src/journal.blood` | The log |
 | `src/backup.blood` | Exporting and restoring volumes, and compacting the engine's disk |
 | `src/native.blood` | Windows' file dialogs, its request for an administrator and its virtual disks |
 | `src/farewell.blood` | Compares Docker Desktop with Runbay's engine and uninstalls it |
@@ -169,7 +183,7 @@ Each file starts with a comment about what it does and why; there are no others.
 | `src/morph.blood` | The main window and the panel turning into each other |
 | `src/windows.blood`, `src/main.blood` | Calls to Windows, and startup |
 | `src/payload.blood` | What is installed in Linux. Generated by `engine/pack.py` |
-| `engine/` | What goes inside Linux: startup, shutdown, import, comparison, volume backups and the relay in C. After changing it, run `python engine/pack.py`, with `--relay` if `relay.c` has changed: it is compiled in a container |
+| `engine/` | What goes inside Linux: startup, shutdown, import, comparison, volume backups, updates and the relay in C. After changing it, run `python engine/pack.py`, with `--relay` if `relay.c` has changed: it is compiled in a container |
 | `installer/runbay.iss` | The installer, for Inno Setup. What has to be undone when uninstalling is in `src/installer.blood` |
 | `tests/` | Tests, one file per module. Those in `app_tests.blood` draw the views without opening a window |
 | `.github/workflows/build.yml` | Tests and builds everything on GitHub, and prepares the releases |
@@ -187,7 +201,7 @@ They do not carry a code signing certificate yet. Releases are published by the 
 
 ## Privacy
 
-Runbay collects nothing and has no accounts or statistics. Once a day it asks GitHub which version is the latest, to tell you if yours is older; "Settings › About" turns it off. The new version is only downloaded, from GitHub too, when you press "Update". Other than that, it connects to the Internet only to install or update its engine and to get the `docker` commands when Docker Desktop is missing, from Alpine Linux, Docker and GitHub. What your containers and the `docker` command download or send is up to them.
+Runbay collects nothing and has no accounts or statistics. Once a day it asks GitHub which version is the latest, to tell you if yours is older, and Alpine Linux, while Runbay's engine is running, whether the engine has updates; "Settings › About" turns both off. The new version is only downloaded, from GitHub too, when you press "Update". Other than that, it connects to the Internet only to install or update its engine and to get the `docker` commands when Docker Desktop is missing, from Alpine Linux, Docker and GitHub. The log stays on your computer. What your containers and the `docker` command download or send is up to them.
 
 ## License
 

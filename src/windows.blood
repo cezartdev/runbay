@@ -401,6 +401,8 @@ pub fn open_url(url: str) needs { Win32 } {
     let _ = Win32.shell_execute(0, 0, utf16z(url), utf16z(""), 0, SW_SHOWNORMAL)
 }
 
+pub fn open_text(path: str) -> bool needs { Win32 } { Win32.shell_execute(0, 0, utf16z("notepad.exe"), utf16z("\"$path\""), 0, SW_SHOWNORMAL) > 32 }
+
 pub fn docker_desktop(verb: str) -> bool needs { Win32 } {
     Win32.shell_execute(0, 0, utf16z("docker.exe"), utf16z("desktop $verb --detach"), 0, SW_HIDE) > 32
 }
