@@ -199,6 +199,23 @@ pub fn fitted_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, fac
     v.text(key, short, v.style(style(size, face, color)))
 }
 
+priv fn lines_of<Msg>(mut v: ui.View<Msg>, text: str, size: f32, face: u8, width: f32) -> Vec<str> {
+    let font = ui.Font.sized(size, face)
+    let lines: Vec<str> = []
+    let line = ""
+    for word in text.split(" ") {
+        let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+        if line.is_empty() || v.measure_text(longer, font) <= width { line = longer } else { lines.push(line.clone()); line = word.clone() }
+    }
+    lines.push(line)
+    lines
+}
+
+pub fn centered_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color, width: f32) {
+    let lines = lines_of(mut v, text, size, face, width)
+    v.col(key, ui.Box { w: .Hug, align: .Center }) { mut v => for i in 0..lines.len() { fitted_text(mut v, "line$i", lines[i], size, face, color, width) } }
+}
+
 pub fn plain_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, face: u8, color: ui.Color) {
     v.text(key, text, v.style(style(size, face, color)))
 }

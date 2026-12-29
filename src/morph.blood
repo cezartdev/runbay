@@ -1,0 +1,138 @@
+/// The main window and the floating panel turning into each other.
+///
+/// - What moves is a third window, the stage: Windows draws both real windows inside it, live and scaled by
+///   the graphics card (DWM thumbnails), while they are cloaked. It goes from the place of the old one to the
+///   place of the new one, and the new one appears over the old one on the way.
+/// - Both fill the stage without being stretched, held by the top right corner: that is where each window has
+///   the button that leads to the other, so it stays under the mouse.
+/// - A cloaked window keeps its place, its size and what it has drawn, but is not seen. The new one arrives
+///   transparent, because it has to be drawn first.
+/// - The old window ends up hidden but not minimized, so that it can be drawn and resized if it comes back.
+/// - Without Windows' animations, or if there is no stage, the windows are swapped at once.
+namespace runbay.morph
+
+const DURATION_MS: f32 = 340.0
+const FADE_FROM: f32 = 0.15
+const FADE_TO: f32 = 0.7
+
+const WS_POPUP: u32 = 0x80000000
+const WS_EX_STAGE: u32 = 0x080000A8
+const HWND_TOPMOST: u64 = 0xFFFFFFFFFFFFFFFF
+const SWP_NOACTIVATE: u32 = 0x10
+const SW_SHOWNA: i32 = 8
+const SW_HIDE: i32 = 0
+const DWMWA_TRANSITIONS_OFF: u32 = 3
+const DWMWA_FRAME_BOUNDS: u32 = 9
+const DWMWA_CLOAK: u32 = 13
+const DWMWA_CORNERS: u32 = 33
+const DWMWCP_ROUND: u32 = 2
+const THUMBNAIL_BYTES: u64 = 45
+const THUMBNAIL_FIELDS: u8 = 13
+
+@target(os: "windows")
+pub shareable extern service Dwm {
+    fn register(stage: u64, source: u64, mut thumbnail: u64) -> i32 = "DwmRegisterThumbnail";
+    fn update(thumbnail: u64, @ptr what: [u8]) -> i32 = "DwmUpdateThumbnailProperties";
+    fn unregister(thumbnail: u64) -> i32 = "DwmUnregisterThumbnail";
+    fn attribute(hwnd: u64, attribute: u32, @ptr mut value: [i32], size: u32) -> i32 = "DwmGetWindowAttribute";
+    fn destroy(hwnd: u64) -> i32 = "DestroyWindow";
+}
+
+@derive(Copy, Eq, Show)
+pub struct Area { pub x: f32, pub y: f32, pub w: f32, pub h: f32 }
+
+pub fn eased(t: f32) -> f32 {
+    let u = 1.0 - (1.0 - t) * (1.0 - t)
+    u * u * (3.0 - 2.0 * u)
+}
+
+pub fn between(a: Area, b: Area, part: f32) -> Area {
+    let (x, y) = (mix(a.x, b.x, part), mix(a.y, b.y, part))
+    Area { x, y, w: mix(a.x + a.w, b.x + b.w, part) - x, h: mix(a.y + a.h, b.y + b.h, part) - y }
+}
+
+priv fn mix(a: f32, b: f32, part: f32) -> f32 { std.f32.floor(a + (b - a) * part + 0.5) }
+
+pub fn cover(stage: Area, picture: Area) -> Area {
+    let scale = std.num.max(stage.w / picture.w, stage.h / picture.h)
+    let (w, h) = (std.f32.ceil(picture.w * scale), std.f32.ceil(picture.h * scale))
+    Area { x: stage.w - w, y: 0.0, w, h }
+}
+
+pub fn opacity(part: f32) -> f32 {
+    let t = std.num.max(std.num.min((part - FADE_FROM) / (FADE_TO - FADE_FROM), 1.0), 0.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+pub fn swap_windows(old: u64, new: u64, border: u32) needs { Dwm, runbay.sys.Win32, runbay.tray.Shell, std.sys.Clock } {
+    let (from, to) = (frame_bounds(old), frame_bounds(new))
+    let stage: u64 = 0
+    let (before, after): (u64, u64) = (0, 0)
+    if runbay.sys.wants_animation() && from.w > 0.0 && to.w > 0.0 {
+        stage = runbay.tray.Shell.create(WS_EX_STAGE, runbay.sys.utf16z("Static"), runbay.sys.utf16z(""), WS_POPUP, 0, 0, 0, 0, 0, 0, runbay.sys.Win32.module(0), 0)
+    }
+    if stage != 0 {
+        let _ = runbay.sys.Win32.set_attribute(stage, DWMWA_CORNERS, [DWMWCP_ROUND], 4)
+        let _ = runbay.sys.Win32.set_attribute(stage, DWMWA_TRANSITIONS_OFF, [1], 4)
+        runbay.sys.paint_frame(stage, border, border)
+        let _ = Dwm.register(stage, old, mut before)
+        let _ = Dwm.register(stage, new, mut after)
+        draw(stage, before, after, from, to, 0.0)
+        let _ = runbay.sys.Win32.show_window(stage, SW_SHOWNA)
+        let _ = runbay.sys.Win32.next_frame()
+    }
+    cloak(new, true)
+    runbay.sys.make_opaque(new)
+    let _ = runbay.sys.Win32.set_foreground(new)
+    if stage != 0 {
+        let _ = runbay.sys.Win32.next_frame()
+        cloak(old, true)
+        let start = std.sys.Clock.now()
+        let t: f32 = 0.0
+        while t < 1.0 {
+            let _ = runbay.sys.Win32.next_frame()
+            t = std.num.min((std.sys.Clock.now() - start).to_f32() / 1000000.0 / DURATION_MS, 1.0)
+            draw(stage, before, after, from, to, eased(t))
+        }
+    }
+    cloak(new, false)
+    let _ = runbay.sys.Win32.set_foreground(new)
+    let _ = runbay.sys.Win32.set_attribute(old, DWMWA_TRANSITIONS_OFF, [1], 4)
+    let _ = runbay.sys.Win32.show_window(old, SW_HIDE)
+    let _ = runbay.sys.Win32.set_attribute(old, DWMWA_TRANSITIONS_OFF, [0], 4)
+    cloak(old, false)
+    if stage != 0 {
+        for _ in 0..2 { let _ = runbay.sys.Win32.next_frame() }
+        for thumbnail in [before, after] { if thumbnail != 0 { let _ = Dwm.unregister(thumbnail) } }
+        let _ = Dwm.destroy(stage)
+    }
+}
+
+priv fn draw(stage: u64, before: u64, after: u64, from: Area, to: Area, part: f32) needs { Dwm, runbay.sys.Win32 } {
+    let now = between(from, to, part)
+    place(before, cover(now, from), 1.0)
+    place(after, cover(now, to), opacity(part))
+    let _ = runbay.sys.Win32.set_window_pos(stage, HWND_TOPMOST, now.x.to_i32(), now.y.to_i32(), now.w.to_i32(), now.h.to_i32(), SWP_NOACTIVATE)
+}
+
+priv fn place(thumbnail: u64, at: Area, strength: f32) needs { Dwm } {
+    if thumbnail == 0 { return }
+    let what = Vec.filled<u8>(THUMBNAIL_BYTES, 0)
+    what[0] = THUMBNAIL_FIELDS
+    let edges = [at.x, at.y, at.x + at.w, at.y + at.h]
+    for k in 0..4u64 {
+        let bits = edges[k].to_i32().to_i64() & 0xFFFFFFFF
+        for i in 0..4u64 { what[4 + k * 4 + i] = ((bits >> (i * 8).to_i64()) & 0xff).to_u8() }
+    }
+    what[36] = (strength * 255.0).to_u8()
+    what[37] = 1
+    let _ = Dwm.update(thumbnail, what)
+}
+
+priv fn cloak(hwnd: u64, on: bool) needs { runbay.sys.Win32 } { let _ = runbay.sys.Win32.set_attribute(hwnd, DWMWA_CLOAK, [if on { 1 } else { 0 }], 4) }
+
+priv fn frame_bounds(hwnd: u64) -> Area needs { Dwm } {
+    let r: Vec<i32> = [0, 0, 0, 0]
+    let _ = Dwm.attribute(hwnd, DWMWA_FRAME_BOUNDS, mut r, 16)
+    Area { x: r[0].to_f32(), y: r[1].to_f32(), w: (r[2] - r[0]).to_f32(), h: (r[3] - r[1]).to_f32() }
+}

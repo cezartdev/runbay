@@ -40,7 +40,7 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
                 v.col("page", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets.all(PAGE_PAD) }) { mut v =>
                     let left = vp.h - TITLE_BAR_H - STATUS_BAR_H - PAGE_PAD * 2.0
                     if !s.notice.is_empty() { notice(s, w, p, mut v); left -= NOTICE_H + GAP }
-                    if s.docker_status is .Up || s.page is .Settings { page(s, w, left, p, mut v) } else { offline(s, 128.0, p, mut v) }
+                    if s.docker_status is .Up || s.page is .Settings { page(s, w, left, p, mut v) } else { offline(s, w, 160.0, p, mut v) }
                 }
             }
             status_bar(s, p, mut v)
@@ -133,11 +133,13 @@ fn sidebar(s: State, w: f32, open: f32, p: look.Palette, mut v: ui.View<Msg>) {
     v.col("side", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets { left: NAV_PAD, top: NAV_TOP, right: NAV_PAD, bottom: NAV_PAD }, style: st }) { mut v =>
         let on = p.nav
         v.stack("pages", ui.Box { h: .Fixed(NAV_STEP * 3.0) }) { mut v =>
-            if !(s.page is .Settings) { v.col("pick", ui.Box { h: .Fill }) { mut v =>
-                v.spacer("above", .Fill, .Fixed(page_index(s.page).to_f32() * NAV_STEP))
-                v.rect("back", ui.Box { h: .Fixed(NAV_ROW), style: v.style(ui.Style { bg: .Some(on), radius: 10.0, transition: .Snap }) })
+            let y = v.spring("pick", std.num.min(page_index(s.page), 2).to_f32() * NAV_STEP, motion.SNAP)
+            v.col("pick", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("above", .Fill, .Fixed(y))
+                let ink = if s.page is .Settings { on.with_alpha(0.0) } else { on }
+                v.rect("back", ui.Box { h: .Fixed(NAV_ROW), style: v.style(ui.Style { bg: .Some(ink), radius: 10.0 }) })
                 v.decorative()
-            } }
+            }
             v.col("items", ui.Box { h: .Fill, gap: NAV_GAP }) { mut v =>
                 for page in [Page.Containers, .Images, .Volumes] {
                     nav_item(mut v, page.key(), page_icon(page), page_name(s, page), s.page == page, open, p, .ShowPage(page))
@@ -263,7 +265,7 @@ fn notice(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
     }
 }
 
-fn offline(s: State, ring: f32, p: look.Palette, mut v: ui.View<Msg>) {
+fn offline(s: State, w: f32, ship: f32, p: look.Palette, mut v: ui.View<Msg>) {
     let soon = if s.uses_own_engine() { s.t("Tarda unos segundos.", "It takes a few seconds.") } else { s.t("Suele tardar menos de un minuto.", "It usually takes less than a minute.") }
     let install = s.docker_status is .Down && s.lacks_engine()
     let (title, text) = if install { (s.t("Falta el motor de Docker", "The Docker engine is missing"), s.t("Runbay instala el suyo en WSL 2, sin Docker Desktop.", "Runbay installs its own in WSL 2, without Docker Desktop.")) } else { match s.docker_status {
@@ -276,12 +278,12 @@ fn offline(s: State, ring: f32, p: look.Palette, mut v: ui.View<Msg>) {
     } }
     v.col("offline", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
         if s.is_waiting() {
-            halftone.ring(mut v, "ring", ring, p)
-            v.spacer("under", .Fixed(1.0), .Fixed(ring / 10.0 - 8.0))
+            halftone.ship(mut v, "ship", ship, p)
+            v.spacer("under", .Fixed(1.0), .Fixed(ship / 10.0 - 8.0))
         }
-        look.plain_text(mut v, "title", title, 18.0, ui.FACE_SEMIBOLD, p.text)
-        if s.setup_job.is_some() { look.plain_text(mut v, "step", setup_step_text(s), 13.5, ui.FACE_REGULAR, p.muted); return }
-        if !text.is_empty() { look.plain_text(mut v, "text", text, 13.5, ui.FACE_REGULAR, p.muted) }
+        look.fitted_text(mut v, "title", title, 18.0, ui.FACE_SEMIBOLD, p.text, w)
+        if s.setup_job.is_some() { look.fitted_text(mut v, "step", setup_step_text(s), 13.5, ui.FACE_REGULAR, p.muted, w); return }
+        if !text.is_empty() { look.centered_text(mut v, "text", text, 13.5, ui.FACE_REGULAR, p.muted, w) }
         if s.docker_status is .Down {
             v.spacer("gap", .Fixed(1.0), .Fixed(8.0))
             if install { look.button(mut v, "install", s.t("Instalar el motor", "Install the engine"), .Primary, p, .Setup(.Install)); return }

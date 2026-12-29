@@ -2,7 +2,7 @@
 /// into the executable, which would otherwise need the Visual C++ package that Windows does not include.
 Package {
     name: "runbay"
-    version: "0.3.2"
+    version: "0.3.3"
     entry: "runbay.main"
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "motion", source: .Blood }]
     windows: Windows { icon: "assets/runbay.ico", product: "Runbay", description: "Runbay" }
@@ -16,7 +16,7 @@ Package {
             "DwmSetWindowAttribute", "ShellExecuteW", "RegGetValueW", "RegSetKeyValueW", "RegDeleteKeyValueW", "GetModuleFileNameW", "GetUserDefaultUILanguage"
             "MonitorFromPoint", "blood_win_set_titlebar", "Sleep", "SetWindowSubclass", "DefSubclassProc", "runbay_panel_proc"
             "GetWindowSubclass", "runbay_main_proc", "SetCapture", "DwmFlush", "GetKeyState", "SendMessageW", "GetCursorPos", "GetForegroundWindow", "IsWindowVisible", "NotifyWinEvent", "GetMonitorInfoW"
-            "LoadImageW", "CreateIconFromResourceEx", "GetIconInfo", "GetDC", "ReleaseDC", "GetDIBits", "DeleteObject", "DestroyIcon", "GetDpiForWindow", "GetModuleHandleW", "GetLocalTime"
+            "LoadImageW", "DwmRegisterThumbnail", "DwmUpdateThumbnailProperties", "DwmUnregisterThumbnail", "DwmGetWindowAttribute", "DestroyWindow", "CreateIconFromResourceEx", "GetIconInfo", "GetDC", "ReleaseDC", "GetDIBits", "DeleteObject", "DestroyIcon", "GetDpiForWindow", "GetModuleHandleW", "GetLocalTime"
             "Shell_NotifyIconW", "CreateWindowExW", "DefWindowProcW", "GetMessageW", "DispatchMessageW", "RegisterWindowMessageW", "GetSystemMetrics"
             "AllowSetForegroundWindow", "runbay_tray_proc"
             "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess", "QueryFullProcessImageNameW", "TerminateProcess"

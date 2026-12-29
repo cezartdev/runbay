@@ -20,7 +20,7 @@ namespace runbay
 
 pub fn main() -> u8 {
     let code: u8 = 0
-    provide { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, proc.Proc, engine.Io, std.tasks.PoolTasks, std.sys.Host } {
+    provide { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, proc.Proc, morph.Dwm, engine.Io, std.tasks.PoolTasks, std.sys.Host } {
         proc.ensure_min_threads()
         proc.force_wsl_utf8()
         let args = std.os.args()
@@ -147,7 +147,7 @@ const SWAP_WARMUP_FRAMES: u64 = 3
 
 priv fn window(
     desk: DockerSession, corner: tray.TrayIcon, ui_closer: desktop.UiCloser, queries: std.sync.Channel<Query>, actions: std.sync.Channel<Action>, outcomes: std.sync.Channel<Outcome>, asks: std.sync.Channel<tray.TrayRequest>, chores: std.sync.Channel<installer.Job>
-) -> u8 needs { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, std.sys.Env, std.sys.Fs } {
+) -> u8 needs { ui.WindowHost, sys.Win32, tray.Shell, morph.Dwm, desktop.Kernel, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let s = State { prefs: load_prefs(), system_light: sys.is_light_theme(), system_lang: if sys.is_windows_in_spanish() { .Es } else { .En }, autostart: sys.autostart(), docker_host_forced: desk.docker_host_forced }
     s.apply_prefs()
     s.panel_mode = s.prefs.open_panel
@@ -343,7 +343,7 @@ priv fn window(
             if swap_frames > SWAP_WARMUP_FRAMES {
                 swap_frames = 0
                 if s.panel_mode { main_placement = sys.placement(big) }
-                sys.swap_windows(old, next)
+                morph.swap_windows(old, next, wanted.1)
                 s.swapping_windows = false
             }
             runner.invalidate_all()
