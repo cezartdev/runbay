@@ -14,6 +14,7 @@ pub enum TrayRequest { Open, Menu(runbay.sys.ScreenPoint), Quit }
 
 pub struct TrayIcon {
     pub hwnd: std.sync.Atomic<u64>
+    pub icon: std.sync.Atomic<u64>
 }
 
 const TITLE: str = "Runbay · Tray"
@@ -36,6 +37,7 @@ const HWND_MESSAGE: u64 = 0xFFFFFFFFFFFFFFFD
 const SM_CXSMICON: i32 = 49
 const IMAGE_ICON: u32 = 1
 const NIM_ADD: u32 = 0
+const NIM_MODIFY: u32 = 1
 const NIM_DELETE: u32 = 2
 const NIF_ALL: u64 = 7
 
@@ -91,15 +93,16 @@ pub fn run(desk: TrayIcon, requests: std.sync.Channel<TrayRequest>, wake: std.sy
     if hwnd == 0 { return }
     let _ = Shell.set_proc(hwnd, GWLP_WNDPROC, Shell.proc())
     let restarted = Shell.message_id(runbay.sys.utf16z("TaskbarCreated")).to_u64()
-    let _ = Shell.notify(NIM_ADD, notify_icon_data(hwnd))
+    let _ = Shell.notify(NIM_ADD, notify_icon_data(desk, hwnd))
     desk.hwnd.store(hwnd, .Release)
+    let _ = Shell.notify(NIM_MODIFY, notify_icon_data(desk, hwnd))
     let msg: Vec<u64> = [0, 0, 0, 0, 0, 0]
     while Shell.next_message(mut msg, 0, 0, 0) > 0 {
         let ask: Option<TrayRequest> = match (msg[1] & 0xFFFFFFFF).to_u32() {
             WM_ICON_QUEUED => match msg[3] & 0xFFFF { WM_LBUTTONUP => .Some(.Open), WM_RBUTTONUP => .Some(.Menu(runbay.sys.cursor_position())), _ => .None }
             WM_REVEAL => .Some(.Open)
             WM_QUIT_APP => .Some(.Quit)
-            WM_BROADCAST_QUEUED => { if msg[2] == restarted { let _ = Shell.notify(NIM_ADD, notify_icon_data(hwnd)) }; .None }
+            WM_BROADCAST_QUEUED => { if msg[2] == restarted { let _ = Shell.notify(NIM_ADD, notify_icon_data(desk, hwnd)) }; .None }
             _ => { let _ = Shell.dispatch(msg); .None }
         }
         if ask is .Some(a) {
@@ -111,7 +114,16 @@ pub fn run(desk: TrayIcon, requests: std.sync.Channel<TrayRequest>, wake: std.sy
 
 pub fn remove_icon(desk: TrayIcon) needs { Shell, runbay.sys.Win32 } {
     let hwnd = desk.hwnd.load(.Acquire)
-    if hwnd != 0 { let _ = Shell.notify(NIM_DELETE, notify_icon_data(hwnd)) }
+    if hwnd != 0 { let _ = Shell.notify(NIM_DELETE, notify_icon_data(desk, hwnd)) }
+}
+
+pub fn icon_side() -> u64 needs { Shell } { Shell.metric(SM_CXSMICON).to_u64() }
+
+pub fn change_icon(desk: TrayIcon, icon: u64) needs { Shell, runbay.sys.Win32 } {
+    let old = desk.icon.swap(icon, .AcqRel)
+    let hwnd = desk.hwnd.load(.Acquire)
+    if hwnd != 0 { let _ = Shell.notify(NIM_MODIFY, notify_icon_data(desk, hwnd)) }
+    if old != 0 { let _ = runbay.sys.Win32.drop_icon(old) }
 }
 
 pub fn remove_foreign_icons(hwnd: u64) needs { Shell } {
@@ -126,14 +138,15 @@ pub fn remove_foreign_icons(hwnd: u64) needs { Shell } {
 
 const FOREIGN_ICON_IDS: u64 = 16
 
-priv fn notify_icon_data(hwnd: u64) -> Vec<u64> needs { Shell, runbay.sys.Win32 } {
+priv fn notify_icon_data(desk: TrayIcon, hwnd: u64) -> Vec<u64> needs { Shell, runbay.sys.Win32 } {
     let d = Vec.filled<u64>(NOTIFY_ICON_WORDS, 0)
     let side = Shell.metric(SM_CXSMICON)
     d[0] = NOTIFY_ICON_WORDS * 8
     d[1] = hwnd
     d[2] = NIF_ALL << 32
     d[3] = WM_ICON.to_u64()
-    d[4] = runbay.sys.Win32.load_image(runbay.sys.Win32.module(0), 1, IMAGE_ICON, side, side, LR_SHARED)
+    let own = desk.icon.load(.Acquire)
+    d[4] = if own != 0 { own } else { runbay.sys.Win32.load_image(runbay.sys.Win32.module(0), 1, IMAGE_ICON, side, side, LR_SHARED) }
     let tip = runbay.sys.utf16z(runbay.sys.TITLE)
     for i in 0..tip.len() { d[5 + i / 4] |= tip[i].to_u64() << (i % 4 * 16) }
     d

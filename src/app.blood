@@ -8,6 +8,8 @@
 /// - A list is requested once at a time. Changes that arrive meanwhile mark it stale and it is asked again.
 /// - Ids in `selected` match those in `Target`. A filter hides selected rows without clearing them, but no
 ///   action touches what is hidden.
+/// - The user quits with `MenuPicked(.Quit)` or `CloseApp`, which may stop the engine first. `Quit` is what the
+///   installer asks for to replace the program, and it never touches the engine.
 /// - Opening a window is slow and Windows takes seconds to recover its memory, so one that goes out of sight
 ///   is kept for `UNSEEN_WINDOW_S` in case it comes back.
 namespace runbay
@@ -198,6 +200,7 @@ pub enum Msg {
     UseEngine(Source)
     Setup(installer.Job)
     StopWhenIdle(bool)
+    StopOnQuit(bool)
     ConfirmEngineRemoval
     InstallWsl
     Autostart(bool)
@@ -221,6 +224,7 @@ pub enum Msg {
     SetVolumeName(str)
     CreateVolume
     SwapWindow
+    NextFrame
     CloseApp
     Quit
     Reveal(WindowChoice)
@@ -265,7 +269,13 @@ pub fn keep_unseen_windows(mut s: State, elapsed_s: u64) {
     s.menu_kept_s = if s.shows_menu() { UNSEEN_WINDOW_S } else { s.menu_kept_s - std.num.min(s.menu_kept_s, elapsed_s) }
 }
 
+pub fn State.is_waiting(s: State) -> bool { !(s.docker_status is .Up) && (s.setup_job.is_some() || !(s.docker_status is .Down)) }
+
+pub fn State.shows_waiting(s: State) -> bool { s.is_waiting() && !s.hidden && (s.panel_mode || !(s.page is .Settings)) }
+
 pub fn State.uses_own_engine(s: State) -> bool { !s.docker_host_forced && s.prefs.engine is .Runbay }
+
+pub fn State.stops_on_quit(s: State) -> bool { s.prefs.stop_on_quit && s.uses_own_engine() && s.setup_job.is_none() && s.docker_status is .Up | .Resting | .Waiting | .Starting }
 
 pub fn State.lacks_engine(s: State) -> bool { s.setup.surveyed && !s.docker_host_forced && if s.uses_own_engine() { !s.setup.installed } else { !s.setup.has_desktop } }
 
@@ -545,6 +555,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
         .OpenPanel(on) => { s.prefs.open_panel = on; effects.push(.Save) }
         .HideDesktopUi(on) => { s.prefs.hide_desktop_ui = on; effects.push(.Save) }
         .StopWhenIdle(on) => { s.prefs.stop_when_idle = on; effects.push(.Save) }
+        .StopOnQuit(on) => { s.prefs.stop_on_quit = on; effects.push(.Save) }
         .ConfirmEngineRemoval => s.confirming_engine_removal = true
         .InstallWsl => effects.push(.InstallWsl)
         .UseEngine(to) => {
@@ -590,7 +601,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
             s.chart_hover = .None
             if !s.panel_mode && s.logs_scrolled_back == 0 { read_open_logs(mut s, mut effects) }
         }
-        .CloseApp => if s.prefs.background { s.hidden = true } else { s.closed = true }
+        .CloseApp => if s.prefs.background { s.hidden = true } else { quit(mut s, mut cmds, mut effects) }
         .Quit => s.closed = true
         .Reveal(want) => {
             s.menu_open = false
@@ -607,6 +618,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
             if !(s.docker_status is .Resting) { refresh_containers(mut s, mut effects) }
         }
         .CloseMenu => s.menu_open = false
+        .NextFrame => {}
         .MenuPicked(choice) => {
             s.menu_open = false
             match choice {
@@ -616,20 +628,26 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
                 .Start => update(mut s, .Power(.Start), mut cmds, mut effects)
                 .Restart | .Stop => { update(mut s, .ConfirmPower(if choice is .Stop { .Stop } else { .Restart }), mut cmds, mut effects); update(mut s, .Reveal(.Main), mut cmds, mut effects) }
                 .Desktop => update(mut s, .OpenDocker, mut cmds, mut effects)
-                .QuitAndStop => {
-                    s.quit_when_stopped = true
-                    if s.containers.any({ c => c.is_active() }) {
-                        s.pending_power = .Some(.Stop)
-                        update(mut s, .Reveal(.Main), mut cmds, mut effects)
-                    } else { update(mut s, .Power(.Stop), mut cmds, mut effects) }
-                }
-                .Quit => s.closed = true
+                .QuitAndStop => quit_and_stop(mut s, mut cmds, mut effects)
+                .Quit => quit(mut s, mut cmds, mut effects)
             }
         }
         .KeepInBackground(on) => { s.prefs.background = on; effects.push(.Save) }
         .TogglePin => { s.prefs.pinned = !s.prefs.pinned; effects.push(.Pin(s.prefs.pinned)); effects.push(.Save) }
         .DragPanel => effects.push(.DragPanel)
     }
+}
+
+priv fn quit(mut s: State, mut cmds: ui.Cmds<Msg>, mut effects: Vec<Effect>) {
+    if s.stops_on_quit() { quit_and_stop(mut s, mut cmds, mut effects) } else { s.closed = true }
+}
+
+priv fn quit_and_stop(mut s: State, mut cmds: ui.Cmds<Msg>, mut effects: Vec<Effect>) {
+    s.quit_when_stopped = true
+    if s.containers.any({ c => c.is_active() }) {
+        s.pending_power = .Some(.Stop)
+        update(mut s, .Reveal(.Main), mut cmds, mut effects)
+    } else { update(mut s, .Power(.Stop), mut cmds, mut effects) }
 }
 
 priv fn scroll_to(mut s: State, across: bool, at: f32) { if across { s.scroll_x = at } else { s.scroll_y = at } }

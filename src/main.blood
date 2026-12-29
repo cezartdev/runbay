@@ -45,7 +45,7 @@ pub fn main() -> u8 {
         let _ = chores.send(.Survey)
         let folders = installer.folders()
         let ui_closer = desktop.new_closer()
-        let corner = tray.TrayIcon { hwnd: std.sync.Atomic.new<u64>(0) }
+        let corner = tray.TrayIcon { hwnd: std.sync.Atomic.new<u64>(0), icon: std.sync.Atomic.new<u64>(0) }
         scope {
             let watch = fork { watcher(desk, outcomes) }
             let reader = fork { query_worker(desk, queries, outcomes) }
@@ -118,6 +118,31 @@ priv fn paint(hwnd: u64, s: State) needs { sys.Win32 } {
     sys.paint_frame(hwnd, caption, border)
 }
 
+priv struct Badge { hwnd: u64 = 0, tone: look.Tone = .Forest, small: u64 = 0, big: u64 = 0 }
+
+const SMALL_ICON: f32 = 16.0
+const TASKBAR_ICON: f32 = 24.0
+
+priv fn logo_pixels(side: u64, tone: look.Tone) -> Vec<u8> needs { sys.Win32 } {
+    let pixels = sys.icon_pixels(side)
+    if !pixels.is_empty() { look.recolor_logo(mut pixels, side, tone) }
+    pixels
+}
+
+priv fn wear_logo(mut b: Badge, hwnd: u64, tone: look.Tone) needs { sys.Win32 } {
+    if b.hwnd == hwnd && b.tone == tone { return }
+    let (small, big): (u64, u64) = (0, 0)
+    if hwnd != 0 {
+        let (a, z) = (sys.points_to_pixels(hwnd, SMALL_ICON), sys.points_to_pixels(hwnd, TASKBAR_ICON))
+        small = sys.icon_from_pixels(logo_pixels(a, tone), a)
+        big = sys.icon_from_pixels(logo_pixels(z, tone), z)
+        sys.set_window_icon(hwnd, small, big)
+    }
+    for old in [b.small, b.big] { if old != 0 { let _ = sys.Win32.drop_icon(old) } }
+    b = Badge { hwnd, tone, small, big }
+}
+
+const FRAME_MS: i64 = 16
 const SWAP_WARMUP_FRAMES: u64 = 3
 
 priv fn window(
@@ -135,6 +160,8 @@ priv fn window(
     let title_bar_w: f32 = 0.0
     let main_placement: Option<Vec<u32>> = .None
     let logo_side: u64 = 0
+    let logo_tone: Option<look.Tone> = .None
+    let (main_badge, mini_badge) = (Badge {}, Badge {})
     let swap_frames: u64 = 0
     let frame_colors = look.window_frame_colors(s.light, s.prefs.tone)
     let edge_drag: Option<sys.EdgeDrag> = .None
@@ -178,6 +205,7 @@ priv fn window(
             shell.on_close(.CloseMenu)
         }
         shell.every("clock", std.time.seconds(1), .Tick)
+        if s.shows_waiting() && is_any_window_visible(handles) && sys.wants_animation() { shell.every("frame", std.time.millis(FRAME_MS), .NextFrame) }
     }, { id, s, mut v =>
         opened = true
         match id {
@@ -273,11 +301,20 @@ priv fn window(
             let _ = runner.with_window(Win.Main) { mut w => { let _ = w.set_cursor(if wide { .ResizeEW } else { .Default }) } }
         }
         let side = if shown == 0 { 0 } else { sys.points_to_pixels(shown, LOGO_SIZE) }
-        if side != logo_side {
+        let tone = s.prefs.tone
+        if logo_tone != .Some(tone) {
+            let small = tray.icon_side()
+            tray.change_icon(corner, sys.icon_from_pixels(logo_pixels(small, tone), small))
+        }
+        wear_logo(mut main_badge, handles.main.load(.Relaxed), tone)
+        wear_logo(mut mini_badge, handles.mini.load(.Relaxed), tone)
+        if side != logo_side || logo_tone != .Some(tone) {
+            let before = if side == logo_side { s.logo ?? ui.ImageId.none() } else { ui.ImageId.none() }
             logo_side = side
+            logo_tone = .Some(tone)
             s.logo = .None
-            let pixels: Vec<u8> = if side == 0 { [] } else { sys.icon_pixels(side) }
-            if !pixels.is_empty() { let _ = runner.with_window(Win.Main) { mut w => s.logo = .Some(w.upload_image(pixels, side, side)) } }
+            let pixels: Vec<u8> = if side == 0 { [] } else { logo_pixels(side, tone) }
+            if !pixels.is_empty() { let _ = runner.with_window(Win.Main) { mut w => s.logo = .Some(w.replace_image(before, pixels, side, side)) } }
             runner.invalidate_all()
         }
         let mini = handles.mini.load(.Relaxed)

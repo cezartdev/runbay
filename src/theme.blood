@@ -5,6 +5,10 @@
 ///   one, to match the buttons of Windows. The box icon is drawn here.
 /// - The UI engine wraps text but does not shorten it, aligns labels to the left and blends in linear light,
 ///   where light on dark stands out much more than the opposite.
+/// - The logo is only drawn in green. For the other tones, each pixel is split into how white it is and how
+///   dark the green under it is, and the green is replaced.
+/// - The other tones color the same grays. `Blood` has its own, warm ones, and a solid selection, after the demos
+///   of the Blood language.
 /// - `stop` is darker than `bad`, which is lighter in the dark theme so that text can be read.
 namespace runbay.look
 
@@ -40,12 +44,12 @@ pub const ICON_LANGUAGE: str = "\u{F2B7}"
 pub const ICON_ENGINE: str = "\u{E950}"
 
 @derive(Copy, Eq, Show)
-pub enum Tone { Forest, Ocean, Iris, Ember, Cherry, Graphite }
+pub enum Tone { Forest, Ocean, Iris, Ember, Cherry, Graphite, Blood }
 
-pub fn tones() -> Vec<Tone> { [.Forest, .Ocean, .Iris, .Ember, .Cherry, .Graphite] }
+pub fn tones() -> Vec<Tone> { [.Forest, .Ocean, .Iris, .Ember, .Cherry, .Graphite, .Blood] }
 
 pub fn Tone.key(t: Tone) -> str {
-    match t { .Forest => "forest", .Ocean => "ocean", .Iris => "iris", .Ember => "ember", .Cherry => "cherry", .Graphite => "graphite" }
+    match t { .Forest => "forest", .Ocean => "ocean", .Iris => "iris", .Ember => "ember", .Cherry => "cherry", .Graphite => "graphite", .Blood => "blood" }
 }
 
 priv fn Tone.inks(t: Tone, light: bool) -> (u32, u32) {
@@ -56,8 +60,32 @@ priv fn Tone.inks(t: Tone, light: bool) -> (u32, u32) {
         .Ember => if light { (0xa84a08, 0x7d6200) } else { (0xff9f62, 0xe8cd5c) }
         .Cherry => if light { (0xbd1f5e, 0x6a48c4) } else { (0xff7dab, 0xb39dff) }
         .Graphite => if light { (0x3f3f46, 0x5a6b80) } else { (0xd0d0d8, 0x8fa3bd) }
+        .Blood => if light { (0xc0142e, 0x7d5f3c) } else { (0xf5405a, 0xdcc6a8) }
     }
 }
+
+priv fn Tone.porthole(t: Tone) -> u32 {
+    match t { .Forest => 0x23b877, .Ocean => 0x2f86e8, .Iris => 0x8263ea, .Ember => 0xe37a2c, .Cherry => 0xe64a86, .Graphite => 0x74747f, .Blood => 0xe0213c }
+}
+
+pub fn recolor_logo(mut rgba: Vec<u8>, side: u64, tone: Tone) {
+    if tone is .Forest { return }
+    let paint = tone.porthole()
+    for i in 0..side * side {
+        let (red, green) = (rgba[i * 4].to_f32(), rgba[i * 4 + 1].to_f32())
+        let sea_or_sky = LOGO_TOP_RED + (LOGO_BOTTOM_RED - LOGO_TOP_RED) * (i / side).to_f32() / side.to_f32()
+        let white = std.num.max((red - sea_or_sky) / (255.0 - sea_or_sky), 0.0)
+        let shade = if white > 0.98 { 0.0 } else { std.num.max(std.num.min((green - 255.0 * white) / (1.0 - white) / LOGO_TOP_GREEN, 1.0), 0.0) }
+        for k in 0..3u64 {
+            let full = ((paint >> (16 - k * 8).to_u32()) & 0xff).to_f32()
+            rgba[i * 4 + k] = std.num.min(255.0 * white + full * shade * (1.0 - white) + 0.5, 255.0).to_u8()
+        }
+    }
+}
+
+const LOGO_TOP_RED: f32 = 35.0
+const LOGO_BOTTOM_RED: f32 = 10.0
+const LOGO_TOP_GREEN: f32 = 184.0
 
 pub struct Palette {
     pub light: bool
@@ -79,6 +107,9 @@ pub struct Palette {
     pub bad: ui.Color
     pub stop: ui.Color
     pub neutral: ui.Color
+    pub nav: ui.Color
+    pub nav_text: ui.Color
+    pub nav_icon: ui.Color
 }
 
 fn opaque(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
@@ -99,6 +130,7 @@ priv fn tinted(hex: u32, light: bool, tone: Tone) -> u32 {
 }
 
 pub fn window_frame_colors(light: bool, tone: Tone) -> (u32, u32) {
+    if tone is .Blood { return if light { (0xefebe5, 0xd5cec5) } else { (0x100f0e, 0x3b3631) } }
     if light { (tinted(0xededf0, light, tone), 0xd0d0d6) } else { (tinted(0x070708, light, tone), 0x34343a) }
 }
 
@@ -107,13 +139,15 @@ priv fn tinted_color(hex: u32, light: bool, tone: Tone) -> ui.Color { opaque(tin
 pub fn palette(light: bool, tone: Tone) -> Palette {
     let (accent, second) = tone.inks(light)
     let (vivid, vivid_second) = tone.inks(false)
+    if tone is .Blood { return blood_palette(light, Palette { nav: opaque(if light { 0xc8152f } else { 0xe0213c }), nav_text: opaque(0xffffff), nav_icon: opaque(0xffffff), ..palette(light, .Cherry) }) }
+    let nav = ui.Color.over_srgb(tinted_color(if light { 0xededf0 } else { 0x070708 }, light, tone), opaque(accent), 0.2)
     if light {
         return Palette {
             light
             bg: tinted_color(0xf6f6f7, light, tone), side: tinted_color(0xededf0, light, tone), panel: opaque(0xffffff), raised: tinted_color(0xf0f0f2, light, tone), line: tinted_color(0xe4e4e8, light, tone)
             text: opaque(0x18181b), muted: opaque(0x5b5b64), accent: opaque(accent), second: opaque(second), accent_wash: opaque(vivid), second_wash: opaque(vivid_second)
             primary: opaque(0x18181b), primary_ink: opaque(0xffffff)
-            good: opaque(0x0a7a4c), warn: opaque(0x9a5b00), bad: opaque(0xc22f30), stop: opaque(0xd92d2e), neutral: opaque(0xb4b4bd)
+            good: opaque(0x0a7a4c), warn: opaque(0x9a5b00), bad: opaque(0xc22f30), stop: opaque(0xd92d2e), neutral: opaque(0xb4b4bd), nav, nav_text: opaque(0x18181b), nav_icon: opaque(accent)
         }
     }
     Palette {
@@ -121,7 +155,23 @@ pub fn palette(light: bool, tone: Tone) -> Palette {
         bg: tinted_color(0x0c0c0e, light, tone), side: tinted_color(0x070708, light, tone), panel: tinted_color(0x161618, light, tone), raised: tinted_color(0x222226, light, tone), line: tinted_color(0x2b2b30, light, tone)
         text: opaque(0xf4f4f5), muted: opaque(0xa1a1aa), accent: opaque(accent), second: opaque(second), accent_wash: opaque(vivid), second_wash: opaque(vivid_second)
         primary: opaque(0xf4f4f5), primary_ink: opaque(0x111113)
-        good: opaque(0x3ecf8e), warn: opaque(0xfbb315), bad: opaque(0xff7b7c), stop: opaque(0xf0444a), neutral: opaque(0x5d5d68)
+        good: opaque(0x3ecf8e), warn: opaque(0xfbb315), bad: opaque(0xff7b7c), stop: opaque(0xf0444a), neutral: opaque(0x5d5d68), nav, nav_text: opaque(0xf4f4f5), nav_icon: opaque(accent)
+    }
+}
+
+priv fn blood_palette(light: bool, base: Palette) -> Palette {
+    let (accent, second) = Tone.Blood.inks(light)
+    let (vivid, vivid_second) = Tone.Blood.inks(false)
+    let inked = Palette { accent: opaque(accent), second: opaque(second), accent_wash: opaque(vivid), second_wash: opaque(vivid_second), ..base }
+    if light {
+        return Palette {
+            bg: opaque(0xf8f6f3), side: opaque(0xefebe5), raised: opaque(0xf2eee9), line: opaque(0xe6e0d8), text: opaque(0x1f1b18), muted: opaque(0x655d55)
+            primary: opaque(0x1f1b18), neutral: opaque(0xbab1a7), ..inked
+        }
+    }
+    Palette {
+        bg: opaque(0x191816), side: opaque(0x100f0e), panel: opaque(0x23211f), raised: opaque(0x2e2b28), line: opaque(0x38342f), text: opaque(0xf6f2ed), muted: opaque(0xaaa299)
+        primary: opaque(0xf6f2ed), primary_ink: opaque(0x191816), neutral: opaque(0x69615a), ..inked
     }
 }
 

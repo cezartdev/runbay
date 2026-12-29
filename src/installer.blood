@@ -157,10 +157,13 @@ pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.s
                 .Install => install_engine(session, outcomes, folders)?
                 .Import { every_image } => import_desktop(session, outcomes, folders, every_image)?
                 .Start => start_engine(session, outcomes, folders)?
-                .Stop => stop_engine(session, outcomes, folders)?
+                .Stop => {
+                    stop_engine(session, outcomes, folders)?
+                    shut_down_unused_wsl(folders)
+                }
                 .Restart => {
                     stop_engine(session, outcomes, folders)?
-                    if is_only_distro_running(folders) { let _ = runbay.proc.run("wsl.exe --shutdown", "", "", MINUTE_MS) }
+                    shut_down_unused_wsl(folders)
                     start_engine(session, outcomes, folders)?
                 }
                 .Tune(gb) => write_tuning(folders, gb)?
@@ -212,22 +215,26 @@ priv fn survey_machine(folders: Folders) -> SetupStatus needs { runbay.proc.Proc
     SetupStatus { surveyed: true, installed: !read_text(installed_version_path(folders)).is_empty(), has_desktop: has_desktop(folders), is_tuned: is_tuned(config), limit_gb: tuned_limit(config) ?? default_limit(bytes), max_limit_gb: std.num.max(whole_gb(bytes) / 2, 1) }
 }
 
-priv fn distros(folders: Folders, running: bool) -> Vec<str> needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+priv fn distros(folders: Folders, running: bool) -> Option<Vec<str>> needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
     let output = "${folders.data}\\distros.txt"
     let line = if running { "wsl.exe --list --running --quiet" } else { "wsl.exe --list --quiet" }
-    if !(runbay.proc.run(line, "", output, MINUTE_MS) is .Some(0)) { return [] }
+    if !(runbay.proc.run(line, "", output, MINUTE_MS) is .Some(0)) { return .None }
     let all = [x.trim().clone() for x in read_text(output).split("\n") if !x.trim().is_empty()]
     delete_file(output)
-    all
+    .Some(all)
 }
 
-priv fn is_only_distro_running(folders: Folders) -> bool needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } { !distros(folders, true).any { x => x != runbay.engine.DISTRO } }
+priv fn shut_down_unused_wsl(folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    let .Some(running) = distros(folders, true) else { return }
+    if running.any({ x => x != runbay.engine.DISTRO }) { return }
+    let _ = runbay.proc.run("wsl.exe --shutdown", "", "", MINUTE_MS)
+}
 
 priv fn install_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
     report_step(session, outcomes, .Checking)
     let dir = folders.data.clone()
     if !(runbay.proc.run("wsl.exe --version", "", "", MINUTE_MS) is .Some(0)) { fail SetupFailed { why: .NoWsl } }
-    if !distros(folders, false).any({ x => x == runbay.engine.DISTRO }) {
+    if !(distros(folders, false) ?? []).any({ x => x == runbay.engine.DISTRO }) {
         let system = "$dir\\alpine.tar.gz"
         download(session, outcomes, folders, "Alpine Linux", alpine(), system)?
         report_step(session, outcomes, .Creating)
@@ -436,7 +443,7 @@ priv fn stop_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<ru
 priv fn remove_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
     stop_engine(session, outcomes, folders)?
     report_step(session, outcomes, .Removing)
-    if distros(folders, false).any({ x => x == runbay.engine.DISTRO }) && !(runbay.proc.run("wsl.exe --unregister ${runbay.engine.DISTRO}", "", "", MINUTE_MS * 5) is .Some(0)) { fail SetupFailed { why: .NoRemove } }
+    if (distros(folders, false) ?? []).any({ x => x == runbay.engine.DISTRO }) && !(runbay.proc.run("wsl.exe --unregister ${runbay.engine.DISTRO}", "", "", MINUTE_MS * 5) is .Some(0)) { fail SetupFailed { why: .NoRemove } }
     delete_file(installed_version_path(folders))
     delete_engine_exe(folders)
     if has_desktop(folders) { select_docker_context(folders, .Desktop) }

@@ -400,7 +400,7 @@ test "theme and language follow Windows until one is chosen" {
 }
 
 test "what is saved reads back the same, and missing or odd values do no harm" {
-    let p = Prefs { scheme: .Dark, tone: .Cherry, speech: .En, open_panel: true, start_docker: true, hide_desktop_ui: false, engine: .Runbay, stop_when_idle: false, side_open: false, charts: true, pinned: false, panel_at: .Some(sys.ScreenPoint { x: -1200, y: 40 }) }
+    let p = Prefs { scheme: .Dark, tone: .Cherry, speech: .En, open_panel: true, start_docker: true, hide_desktop_ui: false, engine: .Runbay, stop_when_idle: false, stop_on_quit: false, side_open: false, charts: true, pinned: false, panel_at: .Some(sys.ScreenPoint { x: -1200, y: 40 }) }
     assert read_prefs(p.to_json()) == p
     for t in look.tones() { assert read_prefs(Prefs { tone: t }.to_json()).tone == t }
     assert read_prefs("") == Prefs {}
@@ -522,6 +522,40 @@ test "a hundred containers in every state are drawn in both themes and in the sm
             let w = scene(s, 980.0, 560.0)
             assert (w.rect_of(row_id("", "x99")) is .Some(_)) == (link == .Up)
         }
+    }
+}
+
+test "the ring turns while Docker is on its way, and only where it is seen" {
+    let ring = ui.key("root").child("shell").child("main").child("page").child("offline").child("ring")
+    for link in [DockerStatus.Waiting, .Starting, .Resting, .Stopping, .Restarting, .Up, .Down] {
+        let s = state()
+        s.docker_status = link
+        let busy = !(link is .Up | .Down)
+        for tone in look.tones() {
+            s.prefs.tone = tone
+            assert (scene(s, 980.0, 560.0).rect_of(ring) is .Some(_)) == busy
+        }
+        assert s.shows_waiting() == busy
+        s.page = .Settings
+        assert !s.shows_waiting()
+        s.panel_mode = true
+        assert s.shows_waiting() == busy
+        s.hidden = true
+        assert !s.shows_waiting()
+    }
+    let s = state()
+    s.docker_status = .Down
+    s.setup_job = .Some(.Install)
+    assert s.shows_waiting()
+}
+
+test "no half of the ring needs more dots than a canvas holds" {
+    for i in 0..60u64 {
+        let cells = halftone.ring_cells(i.to_f32() / 60.0)
+        let (top, bottom): (u64, u64) = (0, 0)
+        for k in 0..cells.len() { if cells[k] >= 0.0 { if k < cells.len() / 2 { top += 1 } else { bottom += 1 } } }
+        assert top > 40 && top <= 256
+        assert bottom > 40 && bottom <= 256
     }
 }
 
@@ -908,6 +942,30 @@ test "quitting and stopping Docker closes the app once the engine has stopped" {
     assert (w.hidden, w.closed, w.quit_when_stopped, w.notice.is_empty()) == (false, false, false, false)
 }
 
+test "quitting stops the engine, unless it is told not to or the installer asks" {
+    let s = state()
+    s.prefs.engine = .Runbay
+    let _ = send(mut s, .MenuPicked(.Quit))
+    assert (s.pending_power, s.quit_when_stopped, s.closed) == (.Some(.Stop), true, false)
+
+    let u = state()
+    u.prefs.engine = .Runbay
+    u.prefs.background = false
+    u.containers = []
+    assert send(mut u, .CloseApp).any { e => e is .Setup(.Stop) }
+    let _ = got(mut u, .Done { job: .Stop, setup_error: .None })
+    assert u.closed
+
+    for change in 0..4u64 {
+        let w = state()
+        w.prefs.engine = if change == 0 { .Desktop } else { .Runbay }
+        w.prefs.stop_on_quit = change != 1
+        if change == 2 { w.docker_status = .Down }
+        assert send(mut w, if change == 3 { .Quit } else { .MenuPicked(.Quit) }).is_empty()
+        assert w.closed
+    }
+}
+
 test "dragging the scrollbar takes the table from one end to the other" {
     let s = crowd(60)
     let w = scene(s, 980.0, 596.0)
@@ -953,6 +1011,7 @@ test "the icon menu offers what Docker allows, and each option does its job" {
     s.setup = installer.SetupStatus { surveyed: true, has_desktop: true }
     for link in [DockerStatus.Up, .Down, .Starting, .Resting] {
         s.docker_status = link
+        s.prefs.stop_on_quit = false
         s.prefs.engine = if link is .Starting | .Resting { .Runbay } else { .Desktop }
         let w = ui.Scene.open<Msg>(128, MENU_W, menu_height(s))
         w.prefer(.Instant)
@@ -997,4 +1056,37 @@ test "a chart bubble appears with the mouse and leaves with it" {
     redraw(mut w, s)
     assert s.chart_hover == .None
     assert w.rect_of(bubble) == .None
+}
+
+test "the logo takes the color of the tone and keeps its white and its edges" {
+    let drawn: Vec<u8> = [35, 184, 119, 255, 255, 255, 255, 255, 5, 58, 36, 200, 0, 0, 0, 0]
+    for tone in look.tones() {
+        let pixels = drawn.clone()
+        look.recolor_logo(mut pixels, 2, tone)
+        if tone is .Forest { assert pixels == drawn; continue }
+        assert pixels[4] == 255 && pixels[5] == 255 && pixels[6] == 255
+        for i in 0..4u64 { assert pixels[i * 4 + 3] == drawn[i * 4 + 3] }
+        assert !(pixels[0] == 35 && pixels[1] == 184)
+        assert pixels[8] < pixels[0]
+    }
+    let red = drawn.clone()
+    look.recolor_logo(mut red, 2, .Blood)
+    assert red[0] == 0xe0 && red[1] == 0x21 && red[2] == 0x3c
+}
+
+test "a page and a settings topic are whole in the first frame after the click" {
+    let s = library()
+    let w = scene(s, 980.0, 560.0)
+    let pages = ui.key("root").child("shell").child("main").child("side").child("pages")
+    assert click(mut w, mut s, pages.child("items").child("images"))
+    let (Some(back), Some(row)) = (w.rect_of(pages.child("pick").child("back")), w.rect_of(pages.child("items").child("images"))) else { assert false; return }
+    assert back.y == row.y
+    assert w.rect_of(search_id(.Images)) is .Some(_)
+    s.page = .Settings
+    s.topic = .General
+    redraw(mut w, s)
+    s.topic = .Look
+    redraw(mut w, s)
+    assert w.rect_of(form_id(.Look)) is .Some(_)
+    assert w.rect_of(form_id(.General)) == .None
 }

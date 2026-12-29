@@ -28,7 +28,7 @@ fn settings_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>)
                 let on = s.topic == t
                 let fill = if p.light { p.line } else { p.raised }
                 let bg = if on { fill } else { p.bg.with_alpha(0.0) }
-                let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(fill), radius: 10.0 })
+                let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on { fill } else { fill.with_alpha(0.45) }), radius: 10.0, transition: .Snap })
                 v.row(t.key(), ui.Box { h: .Fixed(36.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 10.0 }, style: st }) { mut v =>
                     look.glyph(mut v, "icon", topic_icon(t), 20.0, if on { p.accent } else { p.muted })
                     look.fitted_text(mut v, "label", topic_name(s, t), 13.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { p.text } else { p.muted }, TOPICS_W - 50.0)
@@ -51,8 +51,6 @@ fn settings_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>)
                     }
                 }
             }
-            let at: f32 = match s.topic { .General => 0.0, .Look => 1.0, .Language => 2.0, .Docker => 3.0 }
-            reveal_cover(mut v, "veil", v.spring("turn", at, motion.SETTLE) - at, p.panel, ui.Insets.all(1.0))
         }
     }
 }
@@ -73,6 +71,12 @@ fn general_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
         mut v, "background", s.t("Seguir en segundo plano al cerrar la ventana", "Keep running in the background when the window closes")
         s.t("Queda un icono junto al reloj: desde ahí se vuelve a abrir o se sale del todo.", "An icon stays next to the clock: use it to open the app again or to quit."), s.prefs.background, w, p, .KeepInBackground(!s.prefs.background)
     )
+    if s.uses_own_engine() {
+        switch_row(
+            mut v, "stop_on_quit", s.t("Detener Docker al salir de Runbay", "Stop Docker when quitting Runbay")
+            s.t("Para los contenedores y libera la memoria. Sin esto, docker sigue en la terminal.", "Stops the containers and frees the memory. Turn it off to keep docker in the terminal."), s.prefs.stop_on_quit, w, p, .StopOnQuit(!s.prefs.stop_on_quit)
+        )
+    }
     section_gap(mut v, "after_closing")
     section_heading(mut v, "view", s.t("Abrir con", "Open with"), p)
     choice_row(mut v, "window", s.t("La ventana grande", "The full window"), "", !s.prefs.open_panel, w, p, .OpenPanel(false))
@@ -213,16 +217,20 @@ fn look_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
     section_gap(mut v, "after_schemes")
     section_heading(mut v, "tone", s.t("Tono", "Tone"), p)
     let all = look.tones()
+    let quarter = std.f32.floor((w - FORM_GAP * 3.0) / 4.0)
     for k in 0..2u64 {
         v.row("tones$k", ui.Box { gap: FORM_GAP }) { mut v =>
-            for i in k * 3..k * 3 + 3 {
+            for i in k * 4..std.num.min(k * 4 + 4, all.len()) {
                 let tone = all[i]
                 let on = s.prefs.tone == tone
                 let name = tone_name(s, tone)
-                v.col(tone.key(), ui.Box { w: .Fixed(third), gap: 10.0, align: .Center, pad: ui.Insets { left: 8.0, top: 14.0, right: 8.0, bottom: 10.0 }, style: row_style(mut v, on, p) }) { mut v =>
+                v.col(tone.key(), ui.Box { w: .Fixed(quarter), gap: 10.0, align: .Center, pad: ui.Insets { left: 8.0, top: 14.0, right: 8.0, bottom: 10.0 }, style: row_style(mut v, on, p) }) { mut v =>
                     v.row("balls", ui.Box { w: .Hug, gap: 14.0 }) { mut v =>
-                        tone_ball(mut v, "light", look.palette(true, tone), p)
-                        tone_ball(mut v, "dark", look.palette(false, tone), p)
+                        for light in [true, false] {
+                            let q = look.palette(light, tone)
+                            let key = if light { "light" } else { "dark" }
+                            if tone is .Blood { halftone.ball(mut v, key, TONE_BALL, look.Palette { light: p.light, bg: p.bg, text: p.text, ..q }) } else { tone_ball(mut v, key, q, p) }
+                        }
                     }
                     look.plain_text(mut v, "name", name, 13.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { p.text } else { p.muted })
                 }
@@ -242,6 +250,7 @@ fn tone_name(s: State, t: look.Tone) -> str {
         .Ember => s.t("Brasa", "Ember")
         .Cherry => s.t("Cereza", "Cherry")
         .Graphite => s.t("Grafito", "Graphite")
+        .Blood => s.t("Sangre", "Blood")
     }
 }
 
