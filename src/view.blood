@@ -40,13 +40,11 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
                 v.col("page", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets.all(PAGE_PAD) }) { mut v =>
                     let left = vp.h - TITLE_BAR_H - STATUS_BAR_H - PAGE_PAD * 2.0
                     if !s.notice.is_empty() { notice(s, w, p, mut v); left -= NOTICE_H + GAP }
-                    if s.docker_status is .Up || s.page is .Settings { page(s, w, left, p, mut v) } else { offline(s, p, mut v) }
+                    if s.docker_status is .Up || s.page is .Settings { page(s, w, left, p, mut v) } else { offline(s, 128.0, p, mut v) }
                 }
             }
             status_bar(s, p, mut v)
         }
-        let left = v.spring("turn", page_index(s.page).to_f32(), motion.SETTLE) - page_index(s.page).to_f32()
-        reveal_cover(mut v, "veil", left, p.bg, ui.Insets { left: side_w, top: TITLE_BAR_H, bottom: STATUS_BAR_H })
         if vp.w >= MIN_W_WITH_SIDEBAR { sidebar_toggle(s, side_w, p, mut v) }
         if !wide { nav_tip(s, p, mut v) }
         if s.pending_delete is .None && s.pending_power is .None && !s.confirming_engine_removal && s.new_volume_name is .None {
@@ -85,15 +83,6 @@ fn title_bar(s: State, p: look.Palette, mut v: ui.View<Msg>) {
 }
 
 pub const LOGO_SIZE: f32 = 20.0
-
-fn reveal_cover(mut v: ui.View<Msg>, key: str, left: f32, bg: ui.Color, pad: ui.Insets) {
-    let part = std.num.min(left.abs(), 1.0)
-    if part < 0.01 { return }
-    v.col(key, ui.Box { h: .Fill, pad }) { mut v =>
-        v.rect("back", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(bg.with_alpha(part)) }) })
-        v.decorative()
-    }
-}
 
 fn page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
     v.col(s.page.key(), ui.Box { h: .Fill, gap: GAP }) { mut v =>
@@ -142,15 +131,13 @@ fn panel_name(s: State) -> str { s.t("Panel flotante", "Floating panel") }
 fn sidebar(s: State, w: f32, open: f32, p: look.Palette, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(p.side), clip_children: true })
     v.col("side", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets { left: NAV_PAD, top: NAV_TOP, right: NAV_PAD, bottom: NAV_PAD }, style: st }) { mut v =>
-        let on = nav_fill(p)
+        let on = p.nav
         v.stack("pages", ui.Box { h: .Fixed(NAV_STEP * 3.0) }) { mut v =>
-            let y = v.spring("pick", std.num.min(page_index(s.page), 2).to_f32() * NAV_STEP, motion.SNAP)
-            v.col("pick", ui.Box { h: .Fill }) { mut v =>
-                v.spacer("above", .Fill, .Fixed(y))
-                let ink = if s.page is .Settings { on.with_alpha(0.0) } else { on }
-                v.rect("back", ui.Box { h: .Fixed(NAV_ROW), style: v.style(ui.Style { bg: .Some(ink), radius: 10.0 }) })
+            if !(s.page is .Settings) { v.col("pick", ui.Box { h: .Fill }) { mut v =>
+                v.spacer("above", .Fill, .Fixed(page_index(s.page).to_f32() * NAV_STEP))
+                v.rect("back", ui.Box { h: .Fixed(NAV_ROW), style: v.style(ui.Style { bg: .Some(on), radius: 10.0, transition: .Snap }) })
                 v.decorative()
-            }
+            } }
             v.col("items", ui.Box { h: .Fill, gap: NAV_GAP }) { mut v =>
                 for page in [Page.Containers, .Images, .Volumes] {
                     nav_item(mut v, page.key(), page_icon(page), page_name(s, page), s.page == page, open, p, .ShowPage(page))
@@ -169,13 +156,11 @@ fn sidebar(s: State, w: f32, open: f32, p: look.Palette, mut v: ui.View<Msg>) {
     }
 }
 
-fn nav_fill(p: look.Palette) -> ui.Color { ui.Color.over_srgb(p.side, p.accent, 0.2) }
-
 fn nav_item(mut v: ui.View<Msg>, key: str, icon: str, label: str, on: bool, open: f32, p: look.Palette, move msg: Msg) {
-    let st = v.style(ui.Style { bg: .Some(p.side.with_alpha(0.0)), hover_bg: .Some(p.raised.with_alpha(if on { 0.0 } else { 0.7 })), radius: 10.0 })
-    let ink = if on { p.text } else { p.muted }
+    let st = v.style(ui.Style { bg: .Some(p.side.with_alpha(0.0)), hover_bg: .Some(p.raised.with_alpha(if on { 0.0 } else { 0.7 })), radius: 10.0, transition: .Snap })
+    let ink = if on { p.nav_text } else { p.muted }
     v.row(key, ui.Box { h: .Fixed(NAV_ROW), gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0 }, style: st }) { mut v =>
-        let tint = if on { p.accent } else { p.muted }
+        let tint = if on { p.nav_icon } else { p.muted }
         if icon.is_empty() { look.box_icon(mut v, "icon", tint) } else { look.glyph(mut v, "icon", icon, 20.0, tint) }
         if open > 0.05 {
             let text = look.style(13.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, ink.with_alpha(open))
@@ -278,7 +263,7 @@ fn notice(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
     }
 }
 
-fn offline(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+fn offline(s: State, ring: f32, p: look.Palette, mut v: ui.View<Msg>) {
     let soon = if s.uses_own_engine() { s.t("Tarda unos segundos.", "It takes a few seconds.") } else { s.t("Suele tardar menos de un minuto.", "It usually takes less than a minute.") }
     let install = s.docker_status is .Down && s.lacks_engine()
     let (title, text) = if install { (s.t("Falta el motor de Docker", "The Docker engine is missing"), s.t("Runbay instala el suyo en WSL 2, sin Docker Desktop.", "Runbay installs its own in WSL 2, without Docker Desktop.")) } else { match s.docker_status {
@@ -290,6 +275,10 @@ fn offline(s: State, p: look.Palette, mut v: ui.View<Msg>) {
         _ => (s.t("Conectando con Docker…", "Connecting to Docker…"), "")
     } }
     v.col("offline", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        if s.is_waiting() {
+            halftone.ring(mut v, "ring", ring, p)
+            v.spacer("under", .Fixed(1.0), .Fixed(ring / 10.0 - 8.0))
+        }
         look.plain_text(mut v, "title", title, 18.0, ui.FACE_SEMIBOLD, p.text)
         if s.setup_job.is_some() { look.plain_text(mut v, "step", setup_step_text(s), 13.5, ui.FACE_REGULAR, p.muted); return }
         if !text.is_empty() { look.plain_text(mut v, "text", text, 13.5, ui.FACE_REGULAR, p.muted) }

@@ -1,0 +1,120 @@
+/// Shapes drawn with dots, like the ones in Blood's own demos: a ring that turns while Docker starts, and a
+/// ball that stands for the Blood tone.
+///
+/// - The ring is a torus sampled point by point and kept by depth, one sample per cell. Odd rows are shifted by
+///   half a cell, as in a halftone print.
+/// - In the light theme it is ink on paper: the more light, the smaller the dot.
+/// - A canvas holds 256 strokes, so each half of the ring has its own.
+/// - It moves with the time of the frame. `main` asks for frames only while the ring is on screen.
+namespace runbay.halftone
+
+const CELLS: u64 = 32
+const MIDDLE: f32 = 15.5
+const TURN: f32 = 6.2831855
+const AROUND: u64 = 96
+const ACROSS: u64 = 40
+const RING_RADIUS: f32 = 8.6
+const TUBE_RADIUS: f32 = 4.0
+const UNLIT: f32 = -1.0
+const RIPPLE_DOTS: u64 = 28
+const RIPPLE_NS: u64 = 1_800_000_000
+const TUMBLE_NS: u64 = 6_000_000_000
+
+priv const TOWARD_LIGHT: (f32, f32, f32) = (-0.48, -0.62, 0.62)
+
+priv fn turn_at(now_ns: u64, period_ns: u64) -> f32 { (now_ns % period_ns).to_f32() / period_ns.to_f32() }
+
+priv fn lit(nx: f32, ny: f32, nz: f32) -> f32 {
+    let toward = nx * TOWARD_LIGHT.0 + ny * TOWARD_LIGHT.1 + nz * TOWARD_LIGHT.2
+    let shine = std.num.max(2.0 * toward * nz - TOWARD_LIGHT.2, 0.0)
+    let sharp = shine * shine * shine * shine
+    std.num.min(0.16 + 0.54 * std.num.max(toward, 0.0) + 0.5 * sharp * sharp, 1.0)
+}
+
+pub fn ring_cells(part: f32) -> Vec<f32> {
+    let light = Vec.filled<f32>(CELLS * CELLS, UNLIT)
+    let depth = Vec.filled<f32>(CELLS * CELLS, -1000.0)
+    let (sin_a, cos_a) = (0.55 + 0.45 * (part * TURN).sin()).sin_cos()
+    let (sin_b, cos_b) = (part * TURN).sin_cos()
+    for i in 0..AROUND {
+        let (sin_u, cos_u) = (i.to_f32() / AROUND.to_f32() * TURN).sin_cos()
+        for j in 0..ACROSS {
+            let (sin_w, cos_w) = (j.to_f32() / ACROSS.to_f32() * TURN).sin_cos()
+            let far = RING_RADIUS + TUBE_RADIUS * cos_w
+            let (x, y, z) = turned((far * cos_u, far * sin_u, TUBE_RADIUS * sin_w), sin_a, cos_a, sin_b, cos_b)
+            let row = std.f32.floor(MIDDLE + y + 0.5)
+            let shift: f32 = if row.to_u64() % 2 == 1 { 0.5 } else { 0.0 }
+            let cell = row.to_u64() * CELLS + std.f32.floor(MIDDLE + x - shift + 0.5).to_u64()
+            if z <= depth[cell] { continue }
+            depth[cell] = z
+            let (nx, ny, nz) = turned((cos_w * cos_u, cos_w * sin_u, sin_w), sin_a, cos_a, sin_b, cos_b)
+            light[cell] = lit(nx, ny, nz)
+        }
+    }
+    light
+}
+
+priv fn turned(a: (f32, f32, f32), sin_a: f32, cos_a: f32, sin_b: f32, cos_b: f32) -> (f32, f32, f32) {
+    let (y, z) = (a.1 * cos_a - a.2 * sin_a, a.1 * sin_a + a.2 * cos_a)
+    (a.0 * cos_b + z * sin_b, y, z * cos_b - a.0 * sin_b)
+}
+
+priv fn ball_cells(cells: u64) -> Vec<f32> {
+    let light = Vec.filled<f32>(cells * cells, UNLIT)
+    let radius = cells.to_f32() / 2.0
+    for row in 0..cells {
+        let shift: f32 = if row % 2 == 1 { 0.5 } else { 0.0 }
+        for col in 0..cells {
+            let (nx, ny) = ((col.to_f32() + shift + 0.5) / radius - 1.0, (row.to_f32() + 0.5) / radius - 1.0)
+            let out = nx * nx + ny * ny
+            if out < 0.94 { light[row * cells + col] = lit(nx, ny, std.f32.sqrt(1.0 - out)) }
+        }
+    }
+    light
+}
+
+priv fn print(mut c: ui.canvas.Ctx, light: Vec<f32>, cells: u64, rows: (u64, u64), pitch: f32, p: runbay.look.Palette) {
+    for row in rows.0..rows.1 {
+        let shift: f32 = if row % 2 == 1 { 0.5 } else { 0.0 }
+        for col in 0..cells {
+            let l = light[row * cells + col]
+            if l < 0.0 { continue }
+            put_dot(mut c, (col.to_f32() + shift + 0.5) * pitch, (row.to_f32() + 0.5) * pitch, pitch * (if p.light { 1.02 - 0.72 * l } else { 0.42 + 0.66 * l }), dot_ink(l, p))
+        }
+    }
+}
+
+priv fn dot_ink(l: f32, p: runbay.look.Palette) -> ui.Color {
+    if p.light { return ui.Color.mix_srgb(p.text, p.accent, std.num.min(0.45 + l, 1.0)) }
+    if l < 0.7 { return ui.Color.mix_srgb(p.bg, p.accent, 0.3 + l) }
+    ui.Color.mix_srgb(p.accent, p.text, (l - 0.7) / 0.3)
+}
+
+priv fn put_dot(mut c: ui.canvas.Ctx, x: f32, y: f32, across: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt.new(x - 0.01, y), ui.canvas.Pt.new(x + 0.01, y), ui.canvas.StrokeStyle { width: across, ink, caps: ui.CAP_ROUND })
+}
+
+pub fn ring<Msg>(mut v: ui.View<Msg>, key: str, side: f32, p: runbay.look.Palette) {
+    let now = v.now_ns
+    let light = ring_cells(turn_at(now, TUMBLE_NS))
+    let pitch = side / CELLS.to_f32()
+    let box = ui.Size { w: side, h: side }
+    v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
+        v.canvas("ripple", box) { mut c, _ =>
+            let part = turn_at(now, RIPPLE_NS)
+            let far = (12.6 + 2.8 * part) * pitch
+            for i in 0..RIPPLE_DOTS {
+                let (up, along) = (i.to_f32() / RIPPLE_DOTS.to_f32() * TURN).sin_cos()
+                put_dot(mut c, side / 2.0 + along * far, side / 2.0 + up * far, pitch * 0.55, p.accent.with_alpha(0.6 * (1.0 - part)))
+            }
+        }
+        v.canvas("top", box) { mut c, _ => print(mut c, light, CELLS, (0, CELLS / 2), pitch, p) }
+        v.canvas("bottom", box) { mut c, _ => print(mut c, light, CELLS, (CELLS / 2, CELLS), pitch, p) }
+    }
+    v.decorative()
+}
+
+pub fn ball<Msg>(mut v: ui.View<Msg>, key: str, side: f32, p: runbay.look.Palette) {
+    v.canvas_static(key, ui.Size { w: side, h: side }) { mut c => print(mut c, ball_cells(16), 16, (0, 16), side / 16.0, p) }
+    v.decorative()
+}

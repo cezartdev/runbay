@@ -108,6 +108,8 @@ pub shareable extern service Win32 {
     fn cursor(@ptr mut at: [i32]) -> i32 = "GetCursorPos";
     fn ask_limits(hwnd: u64, message: u32, wparam: u64, @ptr mut limits: [i32]) -> u64 = "SendMessageW";
     fn foreground() -> u64 = "GetForegroundWindow";
+    fn send_message(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> u64 = "SendMessageW";
+    fn create_icon(@ptr bits: [u8], size: u32, is_icon: i32, version: u32, w: i32, h: i32, flags: u32) -> u64 = "CreateIconFromResourceEx";
     fn tell(event: u32, hwnd: u64, object: i32, child: i32) = "NotifyWinEvent";
     fn is_visible(hwnd: u64) -> i32 = "IsWindowVisible";
     fn monitor_info(monitor: u64, @ptr mut info: [i32]) -> i32 = "GetMonitorInfoW";
@@ -249,6 +251,12 @@ pub fn make_transparent(hwnd: u64) needs { Win32 } {
     set_alpha(hwnd, 0.0)
 }
 
+pub fn wants_animation() -> bool needs { Win32 } {
+    let wants: Vec<i32> = [1, 0, 0, 0]
+    let _ = Win32.system_rect(SPI_GETCLIENTAREAANIMATION, 0, mut wants, 0)
+    wants[0] != 0
+}
+
 const SWAP_ANIMATION_MS: u32 = 260
 
 pub fn swap_windows(old: u64, new: u64) needs { Win32 } {
@@ -263,9 +271,7 @@ pub fn swap_windows(old: u64, new: u64) needs { Win32 } {
     let _ = Win32.show_window(new, SW_RESTORE)
     let _ = Win32.set_foreground(new)
     let _ = Win32.show_window(old, SW_SHOWMINNOACTIVE)
-    let wants: Vec<i32> = [1, 0, 0, 0]
-    let _ = Win32.system_rect(SPI_GETCLIENTAREAANIMATION, 0, mut wants, 0)
-    if wants[0] != 0 { Win32.pause(SWAP_ANIMATION_MS) }
+    if wants_animation() { Win32.pause(SWAP_ANIMATION_MS) }
     remove_added_frame(new, styles.1)
     let _ = Win32.show_window(old, SW_HIDE)
     show_transparent(old)
@@ -354,6 +360,32 @@ pub fn bring_to_front(hwnd: u64) needs { Win32 } {
 pub fn points_to_pixels(hwnd: u64, points: f32) -> u64 needs { Win32 } {
     std.f32.floor(points * Win32.dpi(hwnd).to_f32() / 96.0 + 0.5).to_u64()
 }
+
+pub fn icon_from_pixels(rgba: Vec<u8>, side: u64) -> u64 needs { Win32 } {
+    if rgba.is_empty() { return 0 }
+    let bits = Vec.filled<u8>(ICON_HEAD + side * side * 4 + (side + 31) / 32 * 4 * side, 0)
+    bits[0] = ICON_HEAD.to_u8()
+    bits[4] = side.to_u8()
+    bits[8] = (side * 2 % 256).to_u8()
+    bits[9] = (side * 2 / 256).to_u8()
+    bits[12] = 1
+    bits[14] = 32
+    for y in 0..side { for x in 0..side {
+        let (from, to) = ((y * side + x) * 4, ICON_HEAD + ((side - 1 - y) * side + x) * 4)
+        for k in 0..4u64 { bits[to + k] = rgba[from + if k == 3 { 3 } else { 2 - k }] }
+    } }
+    Win32.create_icon(bits, bits.len().to_u32(), 1, ICON_VERSION, side.to_i32(), side.to_i32(), 0)
+}
+
+const ICON_HEAD: u64 = 40
+const ICON_VERSION: u32 = 0x30000
+
+pub fn set_window_icon(hwnd: u64, small: u64, big: u64) needs { Win32 } {
+    let _ = Win32.send_message(hwnd, WM_SETICON, 0, small)
+    let _ = Win32.send_message(hwnd, WM_SETICON, 1, big)
+}
+
+const WM_SETICON: u32 = 0x80
 
 pub fn icon_pixels(side: u64) -> Vec<u8> needs { Win32 } {
     let px = side.to_i32()

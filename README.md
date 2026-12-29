@@ -49,7 +49,7 @@ Everything updates by itself. Also:
 
 **Without Docker Desktop on the machine**, Runbay also installs `docker`, Compose, Buildx and the program that keeps registry passwords, adds them to PATH and serves the `docker_engine` pipe as well, which is the one many tools look for. If Docker Desktop is uninstalled later, open Runbay once and it does all this, without stopping anything; terminals that were open must be opened again. Uninstalling Docker Desktop deletes its own containers, images and volumes, so bring them first.
 
-The engine is a separate process (`runbay-engine.exe`) and goes on after quitting Runbay, so that `docker` still works in the terminal, until you press "Stop Docker". "Quit and stop Docker", in the menu of the icon next to the clock, closes everything at once. The engine runs from its own copy of the program, so `Runbay.exe` can be deleted, moved or replaced as soon as you quit. A new version of the engine is used from the next time Docker starts. What works as in Docker Desktop: Windows paths in volumes, `host.docker.internal`, published ports, `docker build` and Compose. What does not:
+The engine is a separate process (`runbay-engine.exe`) and it stops when you quit Runbay or press "Stop Docker", after asking if there are running containers. If no other WSL distro is open, WSL is shut down too, so the memory is free at once. Closing the window is not quitting: the app stays next to the clock. To go on using `docker` in the terminal after quitting, turn off "Stop Docker when quitting Runbay" in "Settings › General". The engine runs from its own copy of the program, so `Runbay.exe` can be deleted, moved or replaced as soon as you quit. A new version of the engine is used from the next time Docker starts. What works as in Docker Desktop: Windows paths in volumes, `host.docker.internal`, published ports, `docker build` and Compose. What does not:
 
 - There is no Kubernetes and there are no extensions.
 - Published ports can be reached from this machine, not from others on the network, and only over TCP.
@@ -71,14 +71,14 @@ The first button in the title bar, next to minimize, swaps the main window for a
 
 ## In the background
 
-When the window or the panel is closed, the app stays open with an icon next to the clock. There it takes up about 10 MB, against 95-130 with a window open: most of that belongs to the graphics driver, which is released. A window that goes out of sight is kept for 10 seconds in case it comes back, so going back and forth between the window and the panel stays at about 150 MB. A click shows it again. A right click opens a menu with Docker's status, which leads to the main window, the floating panel or the settings, starts, restarts or stops Docker, opens Docker Desktop, or quits, with or without stopping Docker. Windows keeps new icons behind the `^` arrow; they can be dragged out. Running the program again shows the copy that is already open. "General" has an option to quit the app when the window closes.
+When the window or the panel is closed, the app stays open with an icon next to the clock. There it takes up about 10 MB, against 95-130 with a window open: most of that belongs to the graphics driver, which is released. A window that goes out of sight is kept for 10 seconds in case it comes back, so going back and forth between the window and the panel stays at about 150 MB. A click shows it again. A right click opens a menu with Docker's status, which leads to the main window, the floating panel or the settings, starts, restarts or stops Docker, opens Docker Desktop, or quits. Windows keeps new icons behind the `^` arrow; they can be dragged out. Running the program again shows the copy that is already open. "General" has an option to quit the app when the window closes.
 
 ## Settings
 
 | Topic | Options |
 | --- | --- |
 | General | Open Runbay on sign-in, start Docker when it opens, keep running in the background when closed, begin with the main window or the panel |
-| Appearance | Light, dark or same as Windows, and six color tones |
+| Appearance | Light, dark or same as Windows, and seven color tones, one of them after the demos of the Blood language. The logo, the taskbar icon and the one next to the clock follow the tone; the icon of the file and its shortcuts stay green |
 | Language | Same as Windows, Spanish or English. English if Windows is not in Spanish |
 | Docker | Choose the engine; start, restart or stop it; stop it when it is not used; tune WSL; bring what Docker Desktop has, or use it without its interface |
 
@@ -127,7 +127,7 @@ Each file starts with a comment about what it does and why; there are no others.
 | `src/containers.blood`, `src/logs.blood`, `src/images_volumes.blood` | Pages for containers (with their logs), images and volumes |
 | `src/table.blood`, `src/columns.blood` | Tables: scrolling, scrollbars, fixed buttons, and the order and width of the columns |
 | `src/settings.blood`, `src/prefs.blood` | Settings page, and what is saved and the languages |
-| `src/panel.blood`, `src/chart.blood`, `src/theme.blood` | Floating panel, charts, colors and shared pieces |
+| `src/panel.blood`, `src/chart.blood`, `src/halftone.blood`, `src/theme.blood` | Floating panel, charts, the dotted ring shown while Docker starts, colors and shared pieces |
 | `src/tray.blood`, `src/menu.blood` | The icon next to the clock and its menu |
 | `src/engine.blood`, `src/requests.blood` | Runbay's engine on the Windows side: its pipe, the data going to Linux, when it stops and when it wakes up; and the requests that have to be changed |
 | `src/installer.blood`, `src/proc.blood` | Installing the engine, starting it, copying from Docker Desktop and tuning WSL; and running programs without a window |

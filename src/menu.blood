@@ -1,7 +1,7 @@
 /// The menu of the icon next to the clock: a small window that looks like the app.
 ///
-/// Quitting leaves Runbay's engine running, so that `docker` still works in the terminal. Whoever wants
-/// nothing left behind has another option for that.
+/// Quitting stops Runbay's engine too, so that nothing is left taking up memory. Whoever turns that off in the
+/// settings, to keep `docker` working in the terminal, gets both options here.
 namespace runbay
 
 pub const MENU_W: f32 = 290.0
@@ -16,7 +16,7 @@ priv fn docker_choices(s: State) -> Vec<MenuChoice> {
     all
 }
 
-priv fn exit_choices(s: State) -> Vec<MenuChoice> { if s.uses_own_engine() && s.setup_job.is_none() && s.docker_status is .Up | .Resting { [.QuitAndStop, .Quit] } else { [.Quit] } }
+priv fn exit_choices(s: State) -> Vec<MenuChoice> { if !s.prefs.stop_on_quit && s.uses_own_engine() && s.setup_job.is_none() && s.docker_status is .Up | .Resting { [.QuitAndStop, .Quit] } else { [.Quit] } }
 
 pub fn menu_height(s: State) -> f32 {
     let n = docker_choices(s).len()

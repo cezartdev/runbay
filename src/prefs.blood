@@ -28,6 +28,7 @@ pub struct Prefs {
     pub hide_desktop_ui: bool = true
     pub engine: Source = .Desktop
     pub stop_when_idle: bool = true
+    pub stop_on_quit: bool = true
     pub background: bool = true
     pub side_open: bool = true
     pub charts: bool = false
@@ -57,6 +58,7 @@ priv struct RawPrefs {
     without_desktop: Option<bool>
     engine: Option<str>
     rest: Option<bool>
+    stop_on_quit: Option<bool>
     background: Option<bool>
     side_open: Option<bool>
     charts: Option<bool>
@@ -76,7 +78,7 @@ pub fn Prefs.to_json(p: Prefs) -> str {
     }
     std.json.encode(RawPrefs {
         scheme: .Some(scheme.clone()), tone: .Some(p.tone.key()), language: .Some(language.clone())
-        open_panel: .Some(p.open_panel), start_docker: .Some(p.start_docker), without_desktop: .Some(p.hide_desktop_ui), engine: .Some(if p.engine is .Runbay { "runbay" } else { "desktop" }), rest: .Some(p.stop_when_idle), background: .Some(p.background)
+        open_panel: .Some(p.open_panel), start_docker: .Some(p.start_docker), without_desktop: .Some(p.hide_desktop_ui), engine: .Some(if p.engine is .Runbay { "runbay" } else { "desktop" }), rest: .Some(p.stop_when_idle), stop_on_quit: .Some(p.stop_on_quit), background: .Some(p.background)
         side_open: .Some(p.side_open), charts: .Some(p.charts), pinned: .Some(p.pinned)
         panel_x: if p.panel_at is .Some(at) { .Some(at.x) } else { .None }, panel_y: if p.panel_at is .Some(at) { .Some(at.y) } else { .None }
         tables: .Some(tables)
@@ -106,7 +108,7 @@ pub fn read_prefs(text: str) -> Prefs {
         scheme: if scheme == "light" { .Light } else if scheme == "dark" { .Dark } else { .System }
         speech: if language == "es" { .Es } else if language == "en" { .En } else { .System }
         tone
-        open_panel: raw.open_panel ?? base.open_panel, start_docker: raw.start_docker ?? base.start_docker, hide_desktop_ui: raw.without_desktop ?? base.hide_desktop_ui, engine: if (raw.engine.clone() ?? "") == "runbay" { .Runbay } else { .Desktop }, stop_when_idle: raw.rest ?? base.stop_when_idle, background: raw.background ?? base.background
+        open_panel: raw.open_panel ?? base.open_panel, start_docker: raw.start_docker ?? base.start_docker, hide_desktop_ui: raw.without_desktop ?? base.hide_desktop_ui, engine: if (raw.engine.clone() ?? "") == "runbay" { .Runbay } else { .Desktop }, stop_when_idle: raw.rest ?? base.stop_when_idle, stop_on_quit: raw.stop_on_quit ?? base.stop_on_quit, background: raw.background ?? base.background
         side_open: raw.side_open ?? base.side_open, charts: raw.charts ?? base.charts, pinned: raw.pinned ?? base.pinned
         panel_at: if raw.panel_x is .Some(x) && raw.panel_y is .Some(y) { .Some(sys.ScreenPoint { x, y }) } else { .None }
         grids
