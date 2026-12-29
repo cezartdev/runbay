@@ -48,6 +48,7 @@ pub const ICON_BACK: str = "\u{E72B}"
 pub const ICON_TERMINAL: str = "\u{E756}"
 pub const ICON_COPY: str = "\u{E8C8}"
 pub const ICON_DONE: str = "\u{E73E}"
+pub const ICON_EXPORT: str = "\u{EDE1}"
 
 @derive(Copy, Eq, Show)
 pub enum Tone { Forest, Ocean, Iris, Ember, Cherry, Graphite, Blood }

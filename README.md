@@ -4,9 +4,9 @@ A Docker dashboard in a native Windows window, written in [Blood](https://github
 
 ## Install
 
-Download `Runbay-Setup.exe` from [Releases](https://github.com/cezartdev/runbay/releases/latest) and open it. It installs for your user, without an administrator. If WSL 2 is missing it offers to install it, which does ask for one and may need a restart. Then open Runbay and press "Install the engine", which takes an internet connection.
+Download `Runbay-Setup.exe` from [Releases](https://github.com/cezartdev/runbay/releases/latest) and open it. It installs for your user, without an administrator. If WSL 2 is missing it offers to install it, which does ask for one and may need a restart; Runbay then opens by itself. Press "Install the engine", which takes an internet connection.
 
-`Runbay.exe` alone works too, without installing anything: it needs nothing but WSL 2.
+`Runbay.exe` alone works too, without installing anything: it needs nothing but WSL 2. If WSL is missing, Runbay says so and has a button to install it, and if Windows has to be restarted, it opens afterwards and goes on with the engine. If virtualization is turned off, it says that instead.
 
 You need 64-bit Windows 10 2004 or later, with virtualization turned on in the BIOS or UEFI. The programs are not signed, so Windows SmartScreen may warn you: "More info" › "Run anyway". ["Where the downloads come from"](#where-the-downloads-come-from) explains how to check them.
 
@@ -20,7 +20,7 @@ The sidebar, which can be folded down to icons, leads to four pages and the sett
 
 - **Containers**: grouped by Compose project, which unfolds with a click, with their status, id, image, ports, CPU, memory and last start. At the top, total usage over the last two minutes; hover over a chart to see the value at each moment.
 - **Images**: tag, size, age and which ones are used by a container.
-- **Volumes**: size, age and who uses them. They can be created here too.
+- **Volumes**: size, age and who uses them. They can be created here too, and [exported and restored](#backing-up-volumes).
 - **Builds**: what has been built with `docker build` or Compose, with its status, steps, how long it took and its logs, also while it is still running. The history is read with the `docker` command and Buildx.
 
 A click on a container opens it, with these tabs and a button that opens a terminal inside it:
@@ -35,7 +35,7 @@ A click on the name of a project opens it too: its containers on one side, and t
 Everything updates by itself. Also:
 
 - Starts, stops and deletes a container or a whole project, following the `depends_on` order. Deleting asks for confirmation and keeps the volumes.
-- The checkboxes in each list select several containers, images or volumes to start, pause, stop or delete them at once. A filter leaves out what it hides, and whatever is in use is kept when deleting.
+- The checkboxes in each list select several containers, images or volumes to start, pause, stop, export or delete them at once. A filter leaves out what it hides, and whatever is in use is kept when deleting.
 - Copies names, ids, images, tags and paths with the button that appears beside them with the mouse over the row, and whole logs with "Copy all".
 - Opens the port you click in the browser.
 - Searches by name or image, and filters what is running, in use or unused.
@@ -69,6 +69,20 @@ The engine is a separate process (`runbay-engine.exe`) and it stops when you qui
 - As in Docker Desktop, a container sees the changes made to files in `C:\`, but Linux does not announce them, so development servers inside it do not reload by themselves. `docker compose watch` works, and so does polling (`server.watch.usePolling` in Vite).
 - Images for other processors, such as ARM on an Intel or AMD machine, do not run.
 
+## Backing up volumes
+
+The arrow on each volume saves it to a `.tar.gz` file, wherever you choose; with several selected, they go to a new folder, one file each. "Restore a backup…" turns such a file into a volume again, a new one or one that already exists, after asking. It works with Runbay's engine.
+
+- A volume used by a running container is neither exported nor replaced: stop the container first. A database copied while it writes may be useless.
+- Each exported file is read again and compared before saying that it is done, and it only gets its name then.
+- Restoring unpacks the whole backup beside the volume first. If the file is damaged or there is not enough room, the volume stays as it was.
+- The files keep their owners, permissions and links. It is an ordinary `tar`, which other tools can open.
+- Volumes with options of their own, such as those that point to another folder or to the network, are left out.
+
+## Giving disk space back
+
+The engine's disk is a file that grows with use, but Windows does not get the room back when images or volumes are deleted. "Compact…", in "Settings › Docker", says how much it takes up and shrinks it, without an administrator. Docker is stopped for a few seconds, along with its containers, and starts again afterwards. It does not delete anything: remove first the images and volumes that you do not need. WSL has to shut down for it, so if another distro is open, it says which one and does nothing.
+
 ## Without Docker Desktop's interface
 
 This only matters if you choose to work with Docker Desktop's engine.
@@ -92,10 +106,10 @@ When the window or the panel is closed, the app stays open with an icon next to 
 | General | Open Runbay on sign-in, start Docker when it opens, keep running in the background when closed, begin with the main window or the panel |
 | Appearance | Light, dark or same as Windows, and seven color tones, one of them after the demos of the Blood language. The logo, the taskbar icon and the one next to the clock follow the tone; the icon of the file and its shortcuts stay green |
 | Language | Same as Windows, Spanish or English. English if Windows is not in Spanish |
-| Docker | Choose the engine; start, restart or stop it; stop it when it is not used; tune WSL; bring what Docker Desktop has, uninstall it, or use it without its interface |
+| Docker | Choose the engine; start, restart or stop it; stop it when it is not used; tune WSL; compact its disk; bring what Docker Desktop has, uninstall it, or use it without its interface |
 | About | Version, whether to tell you when there is a new one, author, links to the code and to the releases, and the license |
 
-Changes apply at once and are saved in `%APPDATA%\Runbay\settings.json`, along with whether the sidebar is folded, the charts are expanded and the panel is pinned, the panel's position, and the order and widths of the tables. Opening on sign-in is registered in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
+Changes apply at once and are saved in `%APPDATA%\Runbay\settings.json`, along with whether the sidebar is folded, the charts are expanded and the panel is pinned, the panel's position, and the order and widths of the tables. Opening on sign-in is registered in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and opening once after the restart that WSL needs, in `RunOnce`, beside it.
 
 ## Shortcuts
 
@@ -147,12 +161,15 @@ Each file starts with a comment about what it does and why; there are no others.
 | `src/tray.blood`, `src/menu.blood` | The icon next to the clock and its menu |
 | `src/engine.blood`, `src/requests.blood` | Runbay's engine on the Windows side: its pipe, the data going to Linux, when it stops and when it wakes up; and the requests that have to be changed |
 | `src/installer.blood`, `src/proc.blood` | Installing the engine, starting it, copying from Docker Desktop and tuning WSL; and running programs without a window |
+| `src/wsl.blood` | Installing WSL, what is missing when it does not work, and going on after the restart |
+| `src/backup.blood` | Exporting and restoring volumes, and compacting the engine's disk |
+| `src/native.blood` | Windows' file dialogs, its request for an administrator and its virtual disks |
 | `src/farewell.blood` | Compares Docker Desktop with Runbay's engine and uninstalls it |
 | `src/desktop.blood` | Closes Docker Desktop's interface without stopping the engine |
 | `src/morph.blood` | The main window and the panel turning into each other |
 | `src/windows.blood`, `src/main.blood` | Calls to Windows, and startup |
 | `src/payload.blood` | What is installed in Linux. Generated by `engine/pack.py` |
-| `engine/` | What goes inside Linux: startup, shutdown, import, comparison and the relay in C. After changing it, run `python engine/pack.py`, with `--relay` if `relay.c` has changed: it is compiled in a container |
+| `engine/` | What goes inside Linux: startup, shutdown, import, comparison, volume backups and the relay in C. After changing it, run `python engine/pack.py`, with `--relay` if `relay.c` has changed: it is compiled in a container |
 | `installer/runbay.iss` | The installer, for Inno Setup. What has to be undone when uninstalling is in `src/installer.blood` |
 | `tests/` | Tests, one file per module. Those in `app_tests.blood` draw the views without opening a window |
 | `.github/workflows/build.yml` | Tests and builds everything on GitHub, and prepares the releases |

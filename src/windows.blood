@@ -24,6 +24,7 @@ const RRF_RT_REG_DWORD: u32 = 16
 const REG_SZ: u32 = 1
 const ERROR_FILE_NOT_FOUND: i32 = 2
 const RUN_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+const RUN_ONCE_KEY: str = "Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce"
 const RUN_NAME: str = "Runbay"
 const PRIMARY_LANG_MASK: u16 = 0x3ff
 const LANG_SPANISH: u16 = 0x0a
@@ -115,7 +116,6 @@ pub shareable extern service Win32 {
     fn set_window_long(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
     fn set_attribute(hwnd: u64, attribute: u32, @ptr value: [u32], size: u32) -> i32 = "DwmSetWindowAttribute";
     fn shell_execute(hwnd: u64, verb: u64, @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW";
-    fn shell_execute_as(hwnd: u64, @ptr verb: [u16], @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW";
     fn reg_text(key: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut text: [u16], mut size: u32) -> i32 = "RegGetValueW";
     fn tell_all(hwnd: u64, message: u32, wparam: u64, @ptr what: [u16], flags: u32, ms: u32, result: u64) -> u64 = "SendMessageTimeoutW";
     fn cancel(file: u64, overlapped: u64) -> i32 = "CancelIoEx";
@@ -407,8 +407,6 @@ pub fn docker_desktop(verb: str) -> bool needs { Win32 } {
 
 pub fn launch_program(path: str) -> bool needs { Win32 } { Win32.shell_execute(0, 0, utf16z(path), utf16z(""), 0, SW_SHOWNORMAL) > 32 }
 
-pub fn launch_as_admin(path: str, args: str) -> bool needs { Win32 } { Win32.shell_execute_as(0, utf16z("runas"), utf16z(path), utf16z(args), 0, SW_SHOWNORMAL) > 32 }
-
 priv fn read_user_path() -> Option<str> needs { Win32 } {
     let old = Vec.filled<u16>(MAX_ENV_VALUE, 0)
     let size = MAX_ENV_VALUE.to_u32() * 2
@@ -461,15 +459,19 @@ pub fn exe_path() -> str needs { Win32 } {
     if n == 0 || n >= MAX_PATH { "" } else { std.sys.utf16_to_utf8([path[i] for i in 0..n]) ?? "" }
 }
 
-pub fn set_autostart(on: bool) -> bool needs { Win32 } {
+pub fn set_autostart(on: bool) -> bool needs { Win32 } { set_run_entry(RUN_KEY, on) }
+
+pub fn set_open_after_restart(on: bool) -> bool needs { Win32 } { set_run_entry(RUN_ONCE_KEY, on) }
+
+priv fn set_run_entry(key: str, on: bool) -> bool needs { Win32 } {
     if !on {
-        let status = Win32.delete_reg_value(HKEY_CURRENT_USER, utf16z(RUN_KEY), utf16z(RUN_NAME))
+        let status = Win32.delete_reg_value(HKEY_CURRENT_USER, utf16z(key), utf16z(RUN_NAME))
         return status == 0 || status == ERROR_FILE_NOT_FOUND
     }
     let path = exe_path()
     if path.is_empty() { return false }
     let line = utf16z("\"$path\"")
-    Win32.set_reg_value(HKEY_CURRENT_USER, utf16z(RUN_KEY), utf16z(RUN_NAME), REG_SZ, line, line.len().to_u32() * 2) == 0
+    Win32.set_reg_value(HKEY_CURRENT_USER, utf16z(key), utf16z(RUN_NAME), REG_SZ, line, line.len().to_u32() * 2) == 0
 }
 
 const MAX_PATH: u64 = 1024

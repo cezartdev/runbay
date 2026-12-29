@@ -1,0 +1,89 @@
+/// Windows calls whose structures hold addresses: the file dialogs, running a program as administrator and
+/// compacting a virtual disk.
+///
+/// - Texts are copied to memory that does not move, whose address goes in the structure, and freed at the end.
+///   Structures are arrays of 64-bit words, in the order of their fields.
+/// - The dialogs hold up the thread that opens them, so they are opened by the one that does the slow jobs.
+///   Their owner is a window of another thread, which Windows disables meanwhile.
+/// - Compacting only gives back what Linux has told the disk that it no longer uses, so no administrator and
+///   no mounting are needed. The disk must not be open: WSL keeps it until its virtual machine is gone.
+/// - `comdlg32` and `virtdisk` are loaded on first use, or they would take up memory all the time.
+namespace runbay.native
+
+const SAVE_FLAGS: u64 = 0x2880800 | 0xE
+const OPEN_FLAGS: u64 = 0x2881800 | 0xC
+const MAX_FILE: u64 = 4096
+const WAIT_FOR_PROCESS: u64 = 0x140
+const SHOW_NORMAL: u64 = 1
+const ACCESS_METAOPS: u32 = 0x200000
+
+@target(os: "windows")
+pub shareable extern service Native {
+    fn heap() -> u64 = "GetProcessHeap";
+    fn alloc(heap: u64, flags: u32, size: u64) -> u64 = "HeapAlloc";
+    fn free(heap: u64, flags: u32, at: u64) -> i32 = "HeapFree";
+    fn copy_in(to: u64, @ptr from: [u16], len: u64) = "RtlMoveMemory";
+    fn copy_out(@ptr mut to: [u16], from: u64, len: u64) = "RtlMoveMemory";
+    fn ask_save(@ptr mut form: [u64]) -> i32 = "GetSaveFileNameW";
+    fn ask_open(@ptr mut form: [u64]) -> i32 = "GetOpenFileNameW";
+    fn execute(@ptr mut info: [u64]) -> i32 = "ShellExecuteExW";
+    fn open_disk(@ptr kind: [u32], @ptr path: [u16], access: u32, flags: u32, parameters: u64, mut disk: u64) -> u32 = "OpenVirtualDisk";
+    fn compact(disk: u64, flags: u32, parameters: u64, overlapped: u64) -> u32 = "CompactVirtualDisk";
+}
+
+priv fn pin(units: Vec<u16>) -> u64 needs { Native } {
+    let at = Native.alloc(Native.heap(), 0, units.len() * 2)
+    if at != 0 { Native.copy_in(at, units, units.len() * 2) }
+    at
+}
+
+priv fn release(all: Vec<u64>) needs { Native } { for at in all { if at != 0 { let _ = Native.free(Native.heap(), 0, at) } } }
+
+fn filter_units(name: str, pattern: str) -> Vec<u16> {
+    let all = runbay.sys.utf16z("$name ($pattern)")
+    for unit in runbay.sys.utf16z(pattern) { all.push(unit) }
+    all.push(0)
+    all
+}
+
+priv fn ask_file(save: bool, owner: u64, title: str, kind: str, pattern: str, name: str) -> Option<str> needs { Native } {
+    let units = runbay.sys.utf16z(name)
+    while units.len() < MAX_FILE { units.push(0) }
+    let (file, words, filter) = (pin(units), pin(runbay.sys.utf16z(title)), pin(filter_units(kind, pattern)))
+    defer { release([file, words, filter]) }
+    if file == 0 || words == 0 || filter == 0 { return .None }
+    let form: Vec<u64> = [152, owner, 0, filter, 0, 1 << 32, file, MAX_FILE, 0, 0, 0, words, if save { SAVE_FLAGS } else { OPEN_FLAGS }, 0, 0, 0, 0, 0, 0]
+    let chosen = if save { Native.ask_save(mut form) } else { Native.ask_open(mut form) }
+    if chosen == 0 { return .None }
+    Native.copy_out(mut units, file, MAX_FILE * 2)
+    let n: u64 = 0
+    while n < MAX_FILE && units[n] != 0 { n += 1 }
+    try { .Some(std.sys.utf16_to_utf8([units[i] for i in 0..n])?) } catch { std.sys.Utf16Invalid { .. } => .None }
+}
+
+pub fn ask_where_to_save(owner: u64, title: str, kind: str, pattern: str, name: str) -> Option<str> needs { Native } { ask_file(true, owner, title, kind, pattern, name) }
+
+pub fn ask_what_to_open(owner: u64, title: str, kind: str, pattern: str) -> Option<str> needs { Native } { ask_file(false, owner, title, kind, pattern, "") }
+
+pub fn start_as_admin(program: str, arguments: str) -> u64 needs { Native } {
+    let (verb, file, words) = (pin(runbay.sys.utf16z("runas")), pin(runbay.sys.utf16z(program)), pin(runbay.sys.utf16z(arguments)))
+    defer { release([verb, file, words]) }
+    if verb == 0 || file == 0 || words == 0 { return 0 }
+    let info: Vec<u64> = [112 | WAIT_FOR_PROCESS << 32, 0, verb, file, words, 0, SHOW_NORMAL, 0, 0, 0, 0, 0, 0, 0]
+    if Native.execute(mut info) == 0 { 0 } else { info[13] }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Compacted { Done, InUse, Failed(u32) }
+
+const ERROR_SHARING_VIOLATION: u32 = 32
+
+pub fn compact_disk(path: str) -> Compacted needs { Native, runbay.sys.Win32 } {
+    let disk: u64 = 0
+    let status = Native.open_disk([0, 0, 0, 0, 0], runbay.sys.utf16z(path), ACCESS_METAOPS, 0, 0, mut disk)
+    if status == ERROR_SHARING_VIOLATION { return .InUse }
+    if status != 0 { return .Failed(status) }
+    let end = Native.compact(disk, 0, 0, 0)
+    let _ = runbay.sys.Win32.close_handle(disk)
+    if end == 0 { .Done } else { .Failed(end) }
+}

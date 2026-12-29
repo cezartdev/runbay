@@ -2,7 +2,7 @@
 /// into the executable, which would otherwise need the Visual C++ package that Windows does not include.
 Package {
     name: "runbay"
-    version: "0.5.0"
+    version: "0.6.0"
     entry: "runbay.main"
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "motion", source: .Blood }]
     windows: Windows { icon: "assets/runbay.ico", product: "Runbay", description: "Runbay" }
@@ -23,9 +23,9 @@ Package {
             "CreateProcessW", "GlobalMemoryStatusEx", "SendMessageTimeoutW", "WaitForSingleObject", "GetExitCodeProcess", "SetEnvironmentVariableW"
             "CreateNamedPipeW", "ConnectNamedPipe", "ConvertStringSecurityDescriptorToSecurityDescriptorW"
             "CreateIoCompletionPort", "GetQueuedCompletionStatus", "PostQueuedCompletionStatus", "CancelIoEx"
-            "GetLastError", "GetTickCount64", "GetProcessHeap", "HeapAlloc", "HeapFree", "RtlMoveMemory"
+            "GetLastError", "GetSaveFileNameW", "GetOpenFileNameW", "ShellExecuteExW", "OpenVirtualDisk", "CompactVirtualDisk", "GetTickCount64", "GetProcessHeap", "HeapAlloc", "HeapFree", "RtlMoveMemory"
             "WSAStartup", "WSASocketW", "connect", "bind", "listen", "accept", "setsockopt", "send", "recv", "shutdown", "closesocket"
         ]
-        windows: Link { libs: ["libvcruntime", "kernel32", "user32", "dwmapi", "shell32", "advapi32", "gdi32", "comctl32", "ws2_32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+        windows: Link { libs: ["libvcruntime", "kernel32", "user32", "dwmapi", "shell32", "advapi32", "gdi32", "comctl32", "ws2_32", "comdlg32", "virtdisk"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/DELAYLOAD:comdlg32.dll", "-Wl,/DELAYLOAD:virtdisk.dll"] }
     }
 }

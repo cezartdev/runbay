@@ -39,7 +39,7 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
                 sidebar(s, side_w, open, p, mut v)
                 v.col("page", ui.Box { h: .Fill, gap: GAP, pad: ui.Insets.all(PAGE_PAD) }) { mut v =>
                     let left = vp.h - TITLE_BAR_H - STATUS_BAR_H - PAGE_PAD * 2.0
-                    if !s.notice.is_empty() { notice(s, w, p, mut v); left -= NOTICE_H + GAP }
+                    if !s.notice.is_empty() || !s.news.is_empty() { notice(s, w, p, mut v); left -= NOTICE_H + GAP }
                     if s.docker_status is .Up || s.page is .Settings { page(s, w, left, p, mut v) } else { offline(s, w, 160.0, p, mut v) }
                 }
             }
@@ -47,7 +47,7 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
         }
         if vp.w >= MIN_W_WITH_SIDEBAR { sidebar_toggle(s, side_w, p, mut v) }
         if !wide { nav_tip(s, p, mut v) }
-        if s.pending_delete is .None && s.pending_power is .None && !s.confirming_engine_removal && s.new_volume_name is .None && !s.shows_update() && !s.leaving_desktop {
+        if s.pending_delete is .None && s.pending_power is .None && !s.confirming_engine_removal && s.new_volume_name is .None && !s.shows_update() && !s.leaving_desktop && s.restoring is .None && !s.confirming_compact {
             v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
             v.key(.F { n: 5 }, ui.Mods {}, .Refresh)
             v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .ShowPage(.Containers))
@@ -66,6 +66,8 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
         new_volume_dialog(s, p, mut v)
         update_dialog(s, p, mut v)
         leave_desktop_dialog(s, p, mut v)
+        restore_dialog(s, p, mut v)
+        compact_dialog(s, p, mut v)
     }
 }
 
@@ -271,13 +273,17 @@ fn setup_step_text(s: State) -> str { if s.setup_step is .Some(step) { step.text
 const NOTICE_H: f32 = 44.0
 
 fn notice(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let is_error = !s.notice.is_empty()
+    let ink = if is_error { p.bad } else { p.good }
+    let opens = !is_error && !s.news_place.is_empty()
     let st = ui.Style {
-        bg: .Some(ui.Color.over_srgb(p.bg, p.bad, 0.12)), radius: 10.0, border_w: 1.0, border: .Some(p.bad.with_alpha(0.4))
+        bg: .Some(ui.Color.over_srgb(p.bg, ink, 0.12)), radius: 10.0, border_w: 1.0, border: .Some(ink.with_alpha(0.4))
     }
     v.row("notice", ui.Box { h: .Fixed(NOTICE_H), gap: 10.0, align: .Center, pad: ui.Insets { left: 14.0, right: 6.0 }, style: v.style(st) }) { mut v =>
-        look.glyph(mut v, "icon", look.ICON_ALERT, 20.0, p.bad)
-        look.fitted_text(mut v, "text", s.notice, 13.0, ui.FACE_REGULAR, p.text, w - 170.0)
+        look.glyph(mut v, "icon", if is_error { look.ICON_ALERT } else { look.ICON_DONE }, 20.0, ink)
+        look.fitted_text(mut v, "text", if is_error { s.notice } else { s.news }, 13.0, ui.FACE_REGULAR, p.text, w - if opens { 320.0 } else { 170.0 })
         v.space()
+        if opens { look.button(mut v, "open", s.t("Abrir carpeta", "Open folder"), .Ghost, p, .OpenUrl(s.news_place.clone())) }
         look.button(mut v, "hide", s.t("Entendido", "Got it"), .Ghost, p, .HideNotice)
     }
 }
@@ -303,11 +309,14 @@ fn offline(s: State, w: f32, ship: f32, p: look.Palette, mut v: ui.View<Msg>) {
         if !text.is_empty() { look.centered_text(mut v, "text", text, 13.5, ui.FACE_REGULAR, p.muted, w) }
         if s.docker_status is .Down {
             v.spacer("gap", .Fixed(1.0), .Fixed(8.0))
+            if install && s.setup_error is .Some(why) && (why is .NoWsl | .OldWsl) { wsl_button(s, why is .OldWsl, p, mut v); return }
             if install { look.button(mut v, "install", s.t("Instalar el motor", "Install the engine"), .Primary, p, .Setup(.Install)); return }
             look.button(mut v, "start", s.t("Iniciar Docker", "Start Docker"), .Primary, p, .Power(.Start))
         }
     }
 }
+
+fn wsl_button(s: State, old: bool, p: look.Palette, mut v: ui.View<Msg>) { look.button(mut v, "wsl", if old { s.t("Actualizar WSL", "Update WSL") } else { s.t("Instalar WSL", "Install WSL") }, .Primary, p, .InstallWsl) }
 
 fn in_use_text(s: State, ids: Vec<str>, images: bool) -> str {
     let kept = [id.clone() for id in ids if !s.users_of(id, images).is_empty()]
@@ -461,6 +470,44 @@ fn new_volume_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
             v.space()
             look.button(mut v, "cancel", s.t("Cancelar", "Cancel"), .Ghost, p, .Cancel)
             look.button(mut v, "make", s.t("Crear", "Create"), if ok { .Primary } else { .Plain }, p, .CreateVolume)
+        }
+    }
+}
+
+fn restore_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let .Some(what) = s.restoring else { return }
+    ui.kit.dialog(mut v, "restore", true, s.t("Restaurar un volumen", "Restore a volume"), p.theme(), .Cancel) { mut v =>
+        look.fitted_text(mut v, "file", installer.file_name(what.file), 12.5, ui.FACE_REGULAR, p.muted, NAMES_W)
+        let field = v.style(look.field_style(v.scope_id().child("field"), what.name, p))
+        v.field("field", s.t("Nombre del volumen", "Volume name"), what.name, ui.FieldSpec { w: .Fill, h: .Fixed(TOOLBAR_H), style: field }) { move text => .SetRestoreName(text) }
+        let name = what.name.trim().clone()
+        let users = s.active_users_of(name)
+        let (ok, exists) = (is_volume_name(name) && users.is_empty(), s.has_volume(name))
+        let who = summarize_names(users, s.lang)
+        let (text, ink) = if !is_volume_name(name) { (s.t("Letras sin acento, números, puntos y guiones; mínimo dos.", "Plain letters, numbers, dots and dashes; at least two."), if name.is_empty() { p.muted } else { p.warn }) }
+            else if !users.is_empty() { (s.t("Lo usa $who, que está en ejecución. Detenlo antes.", "Used by $who, which is running. Stop it first."), p.warn) }
+            else if exists { (s.t("Ese volumen ya existe: todo lo que tiene ahora se cambia por lo de la copia. No se puede deshacer.", "That volume already exists: everything it has now is replaced with the backup. This cannot be undone."), p.warn) }
+            else { (s.t("Se crea un volumen nuevo con lo que hay en la copia.", "A new volume is created with what is in the backup."), p.muted) }
+        v.text_box("effect", text, .Fixed(NAMES_W), .Hug, v.style(look.style(12.5, ui.FACE_REGULAR, ink)))
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            look.button(mut v, "cancel", s.t("Cancelar", "Cancel"), .Ghost, p, .Cancel)
+            look.button(mut v, "go", if exists { s.t("Reemplazar", "Replace") } else { s.t("Restaurar", "Restore") }, if !ok { .Plain } else if exists { .Danger } else { .Primary }, p, .RestoreVolume)
+        }
+    }
+}
+
+fn compact_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    if !s.confirming_compact { return }
+    let up: u64 = 0
+    for c in s.containers { if c.is_active() { up += 1 } }
+    ui.kit.dialog(mut v, "compact", true, s.t("¿Compactar el disco de Runbay?", "Compact Runbay's disk?"), p.theme(), .Cancel) { mut v =>
+        if up > 0 { v.text_box("running", if up == 1 { s.t("Se detiene el contenedor que está en ejecución. Después habrá que iniciarlo.", "The running container is stopped. It has to be started again afterwards.") } else { s.t("Se detienen los $up contenedores en ejecución. Después habrá que iniciarlos.", "The $up running containers are stopped. They have to be started again afterwards.") }, .Fixed(NAMES_W), .Hug, v.style(look.style(12.5, ui.FACE_REGULAR, p.warn))) }
+        help_note(mut v, "text", s.t("Docker se detiene un momento, Windows recupera el espacio que sobra y Docker vuelve a arrancar. No se borra ningún dato.", "Docker stops for a moment, Windows gets back the room that is left over and Docker starts again. No data is deleted."), NAMES_W, p)
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            look.button(mut v, "cancel", s.t("Cancelar", "Cancel"), .Ghost, p, .Cancel)
+            look.button(mut v, "go", s.t("Compactar", "Compact"), .Primary, p, .Compact)
         }
     }
 }

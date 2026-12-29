@@ -113,6 +113,9 @@ pub enum WindowChoice { Last, Main, Panel }
 @derive(Copy, Eq, Show)
 pub enum MenuChoice { Open, Panel, Settings, Start, Restart, Stop, Desktop, QuitAndStop, Quit }
 
+@derive(Eq, Show)
+pub struct Restoring { pub file: str, pub name: str }
+
 pub struct State {
     pub panel_mode: bool = false
     pub panel_page: Page = .Containers
@@ -197,6 +200,11 @@ pub struct State {
     pub setup_error: Option<installer.SetupError> = .None
     pub setup_message: str = ""
     pub notice: str = ""
+    pub news: str = ""
+    pub news_place: str = ""
+    pub restoring: Option<Restoring> = .None
+    pub confirming_compact: bool = false
+    engine_bytes_before: u64 = 0
     unread_errors: u64 = 0
     startup_handled: bool = false
     ticks: u64 = 0
@@ -254,6 +262,12 @@ pub enum Msg {
     InstallUpdate
     DownloadUpdate
     RemoveDesktop
+    ExportVolumes(Vec<str>)
+    ChooseArchive
+    SetRestoreName(str)
+    RestoreVolume
+    ConfirmCompact
+    Compact
     Autostart(bool)
     HideNotice
     Scroll { x: f32, y: f32 }
@@ -297,7 +311,6 @@ pub enum Effect {
     Copy(str)
     Power(Power)
     Setup(installer.Job)
-    InstallWsl
     Save
     Autostart(bool)
     Pin(bool)
@@ -586,14 +599,28 @@ priv fn show_error(mut s: State, text: str) {
     s.notice = if more == 0 { text.clone() } else { "${s.t("Fallaron ${s.unread_errors} acciones. La última:", "${s.unread_errors} actions failed. The last one:")} $text" }
 }
 
+pub fn State.can_back_up(s: State) -> bool { s.uses_own_engine() && s.setup.installed }
+
+pub fn State.active_users_of(s: State, volume: str) -> Vec<str> { [c.name.clone() for c in s.containers if c.is_active() && c.volumes.contains(volume)] }
+
+pub fn State.has_volume(s: State, name: str) -> bool { s.volumes.any { v => v.name == name } }
+
+priv fn start_backup_job(mut s: State, move job: installer.Job, mut effects: Vec<Effect>) -> bool {
+    if s.setup_job.is_some() { show_error(mut s, s.t("Espera a que termine lo que está en curso.", "Wait for what is in progress to finish.")); return false }
+    s.news = ""
+    start_setup_job(mut s, job, mut effects)
+}
+
+priv fn tell(mut s: State, move text: str, move place: str) { s.news = text; s.news_place = place }
+
 priv fn start_setup_job(mut s: State, job: installer.Job, mut effects: Vec<Effect>) -> bool {
     if s.setup_job.is_some() { return false }
     if s.setup_error is .Some(why) && s.notice == why.text(s.lang) { s.notice = ""; s.unread_errors = 0 }
-    s.setup_job = .Some(job)
+    s.setup_job = .Some(job.clone())
     s.setup_step = .None
     s.setup_error = .None
     s.setup_message = ""
-    effects.push(.Setup(job))
+    effects.push(.Setup(job.clone()))
     true
 }
 
@@ -695,7 +722,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
                 _ => request_action(mut s, .Delete, t, mut effects)
             }
         }
-        .Cancel => { s.pending_delete = .None; s.pending_power = .None; s.quit_when_stopped = false; s.confirming_engine_removal = false; s.new_volume_name = .None; s.update_open = false; s.leaving_desktop = false }
+        .Cancel => { s.pending_delete = .None; s.pending_power = .None; s.quit_when_stopped = false; s.confirming_engine_removal = false; s.new_volume_name = .None; s.update_open = false; s.leaving_desktop = false; s.restoring = .None; s.confirming_compact = false }
         .OpenContainer(id) => { s.container = id; start_reading(mut s, mut effects) }
         .OpenStack(project) => { s.container = ""; s.stack = project; start_reading(mut s, mut effects) }
         .OpenBuild(id) => { s.build = id; start_reading(mut s, mut effects) }
@@ -718,7 +745,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
         }
         .ConfirmPower(what) => { s.pending_power = .Some(what); s.quit_when_stopped = false }
         .OpenDocker => effects.push(.Open(DOCKER_DESKTOP_URL))
-        .HideNotice => { s.notice = ""; s.unread_errors = 0 }
+        .HideNotice => if s.notice.is_empty() { s.news = "" } else { s.notice = ""; s.unread_errors = 0 }
         .ShowTopic(topic) => s.topic = topic
         .SetScheme(scheme) => { s.prefs.scheme = scheme; s.apply_prefs(); effects.push(.Save) }
         .SetTone(tone) => { s.prefs.tone = tone; effects.push(.Save) }
@@ -728,7 +755,31 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
         .StopWhenIdle(on) => { s.prefs.stop_when_idle = on; effects.push(.Save) }
         .StopOnQuit(on) => { s.prefs.stop_on_quit = on; effects.push(.Save) }
         .ConfirmEngineRemoval => s.confirming_engine_removal = true
-        .InstallWsl => effects.push(.InstallWsl)
+        .InstallWsl => {
+            let update = s.setup_error is .Some(why) && why is .OldWsl
+            let _ = start_setup_job(mut s, .InstallWsl { update }, mut effects)
+        }
+        .ExportVolumes(names) => {
+            let used = [name.clone() for name in names if !s.active_users_of(name).is_empty()]
+            if !used.is_empty() { show_error(mut s, installer.SetupError.VolumeInUse(summarize_names(used, s.lang)).text(s.lang)); return }
+            let _ = start_backup_job(mut s, .ExportVolumes { names, lang: s.lang }, mut effects)
+        }
+        .ChooseArchive => { let _ = start_backup_job(mut s, .PickArchive(s.lang), mut effects) }
+        .SetRestoreName(name) => if s.restoring is .Some(what) { s.restoring = .Some(Restoring { file: what.file.clone(), name }) }
+        .RestoreVolume => {
+            let .Some(what) = std.mem.take(mut s.restoring) else { return }
+            let name = what.name.trim().clone()
+            if !is_volume_name(name) || !s.active_users_of(name).is_empty() { s.restoring = .Some(what); return }
+            let replace = s.has_volume(name)
+            let _ = start_backup_job(mut s, .RestoreVolume { file: what.file.clone(), name, replace }, mut effects)
+        }
+        .ConfirmCompact => s.confirming_compact = true
+        .Compact => {
+            s.confirming_compact = false
+            if !start_backup_job(mut s, .Compact, mut effects) { return }
+            s.engine_bytes_before = s.setup.engine_bytes
+            if !(s.docker_status is .Down) { s.docker_status = .Restarting }
+        }
         .CheckUpdates(on) => {
             s.prefs.check_updates = on
             s.update_check_in_s = 0
@@ -1014,6 +1065,10 @@ pub fn receive(mut s: State, move got: Outcome, mut effects: Vec<Effect>) {
             if step is .Waking && s.docker_status is .Restarting { forget_docker(mut s); s.docker_status = .Starting }
             s.setup_step = .Some(step)
         }
+        .RestartFinished => { let _ = start_setup_job(mut s, .ResumeInstall, mut effects) }
+        .ArchivePicked { file, name } => s.restoring = .Some(Restoring { file, name })
+        .VolumesSaved { place, count } => tell(mut s, if count == 1 { s.t("Volumen exportado en $place", "Volume exported to $place") } else { s.t("$count volúmenes exportados en $place", "$count volumes exported to $place") }, place)
+        .VolumeRestored(name) => tell(mut s, s.t("$name está restaurado.", "$name has been restored."), "")
         .Done { job, setup_error } => {
             if s.setup_job is .Some(now) && now == job { s.setup_job = .None; s.setup_step = .None }
             if job is .Update { .. } { s.update_failed = true; return }
@@ -1021,12 +1076,12 @@ pub fn receive(mut s: State, move got: Outcome, mut effects: Vec<Effect>) {
                 show_error(mut s, why.text(s.lang))
                 s.setup_error = .Some(why.clone())
                 if s.quit_when_stopped { s.quit_when_stopped = false; s.hidden = false; effects.push(.BringToFront) }
-                if s.uses_own_engine() && s.docker_status is .Starting | .Restarting { s.docker_status = .Down }
+                if s.uses_own_engine() && s.docker_status is .Starting | .Restarting { s.docker_status = if job is .Compact { .Waiting } else { .Down }; if job is .Compact { refresh_containers(mut s, mut effects) } }
                 if s.uses_own_engine() && s.docker_status is .Stopping { s.docker_status = .Waiting; refresh_containers(mut s, mut effects) }
                 return
             }
             match job {
-                .Install => {
+                .Install | .InstallWsl { .. } | .ResumeInstall => {
                     s.prefs.start_docker = true
                     switch_engine_source(mut s, .Runbay, mut effects)
                 }
@@ -1041,6 +1096,12 @@ pub fn receive(mut s: State, move got: Outcome, mut effects: Vec<Effect>) {
                     s.setup_message = if left == 0 { s.t("Docker Desktop ya no está. Su disco ocupaba $freed.", "Docker Desktop is gone. Its disk took up $freed.") }
                         else { s.t("Docker Desktop ya no está, pero queda su disco (${disk_text(left)}) en %LOCALAPPDATA%\\Docker\\wsl.", "Docker Desktop is gone, but its disk (${disk_text(left)}) is still in %LOCALAPPDATA%\\Docker\\wsl.") }
                     refresh_containers(mut s, mut effects)
+                }
+                .RestoreVolume { .. } => { refresh_containers(mut s, mut effects); reload_page(mut s, .Volumes, mut effects) }
+                .Compact => {
+                    let (before, now) = (s.engine_bytes_before, s.setup.engine_bytes)
+                    tell(mut s, if now < before { s.t("El disco de Runbay pasó de ${disk_text(before)} a ${disk_text(now)}.", "Runbay's disk went from ${disk_text(before)} to ${disk_text(now)}.") } else { s.t("El disco de Runbay ya estaba compacto.", "Runbay's disk was already compact.") }, "")
+                    if s.docker_status is .Starting | .Restarting { s.docker_status = .Starting; refresh_containers(mut s, mut effects) }
                 }
                 .Start | .Restart => if s.uses_own_engine() && s.docker_status is .Starting | .Restarting { s.docker_status = .Starting; refresh_containers(mut s, mut effects) }
                 .Stop => {
@@ -1129,5 +1190,7 @@ pub fn Page.key(p: Page) -> str { match p { .Containers => "containers", .Images
 pub fn page_id(p: Page) -> ui.Id { ui.key("root").child("shell").child("main").child("page").child(p.key()) }
 
 pub fn search_id(p: Page) -> ui.Id { page_id(p).child("tools").child("search") }
+
+pub fn restore_field_id() -> ui.Id { ui.key("root").child("restore").child("center").child("middle").child("panel").child("field") }
 
 pub fn new_volume_field_id() -> ui.Id { ui.key("root").child("name").child("center").child("middle").child("panel").child("field") }
