@@ -108,6 +108,20 @@ priv fn ui_pid() -> Option<u32> needs { Kernel, runbay.sys.Win32 } {
     .None
 }
 
+pub fn is_running(program: str) -> bool needs { Kernel, runbay.sys.Win32 } {
+    let all = Kernel.snapshot(SNAPSHOT_PROCESSES, 0)
+    if all == BAD_HANDLE { return false }
+    defer { let _ = runbay.sys.Win32.close_handle(all) }
+    let e = Vec.filled<u32>(PROCESS_ENTRY_WORDS, 0)
+    e[0] = PROCESS_ENTRY_WORDS.to_u32() * 4
+    let more = Kernel.first_process(all, mut e) != 0
+    while more {
+        if process_entry_name(e) == program { return true }
+        more = Kernel.next_process(all, mut e) != 0
+    }
+    false
+}
+
 pub fn process_entry_name(e: Vec<u32>) -> str {
     let units: Vec<u16> = []
     for i in 0..MAX_NAME {

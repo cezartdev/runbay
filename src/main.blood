@@ -5,6 +5,7 @@
 /// - The installer uses `--quit`, which closes the app that is open, and `--uninstall`, which undoes what
 ///   Runbay has changed in Windows and exits with 0 if it could. With `--delete-engine` it also deletes the
 ///   engine, with its containers, images and volumes.
+/// - `--after-update` is how a new `Runbay.exe` that has replaced the old one closes it first (`upgrade.blood`).
 /// - Windows does not let a folder be deleted while a program works in it, and the engine outlives the
 ///   window, so both move out of the folder they were opened from.
 /// - Worker threads never touch the state: they send outcomes and wake the loop.
@@ -31,6 +32,7 @@ pub fn main() -> u8 {
             run_engine()
             sys.Win32.exit_process(0)
         }
+        if args.contains(installer.AFTER_UPDATE) { installer.finish_update() }
         if tray.reveal_running_instance() { sys.Win32.exit_process(0) }
         let host = std.sys.Env.var("DOCKER_HOST") ?? ""
         let desk = DockerSession {
@@ -257,7 +259,7 @@ priv fn window(
     }) {
         let changed = false
         s.clock = sys.time_of_day()
-        ui_closer.enabled.store(if s.prefs.hide_desktop_ui && (!s.uses_own_engine() || (s.setup_job is .Some(job) && job is .Import { .. })) { 1 } else { 0 }, .Release)
+        ui_closer.enabled.store(if s.prefs.hide_desktop_ui && (!s.uses_own_engine() || (s.setup_job is .Some(job) && job is .Import { .. } | .CompareDesktop)) { 1 } else { 0 }, .Release)
         desk.switch_engine(s.uses_own_engine())
         while outcomes.try_recv() is .Ok(got) {
             receive(mut s, move got, mut effects)
@@ -389,7 +391,7 @@ priv fn window(
                     }
                 }
                 .Setup(job) => {
-                    if job is .Import { .. } { ui_closer.expect_startup() }
+                    if job is .Import { .. } | .CompareDesktop { ui_closer.expect_startup() }
                     let _ = chores.send(job)
                 }
                 .InstallWsl => {

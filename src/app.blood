@@ -172,6 +172,10 @@ pub struct State {
     pub build_filter: BuildFilter = .All
     pub update: Update = .Unknown
     pub update_open: bool = false
+    pub update_failed: bool = false
+    pub desktop_report: Option<installer.DesktopReport> = .None
+    pub leaving_desktop: bool = false
+    desktop_bytes_before: u64 = 0
     update_check_in_s: u64 = FIRST_UPDATE_CHECK_S
     pub copied: str = ""
     copied_ticks: u64 = 0
@@ -247,7 +251,9 @@ pub enum Msg {
     CheckUpdates(bool)
     FindUpdate
     ShowUpdate
+    InstallUpdate
     DownloadUpdate
+    RemoveDesktop
     Autostart(bool)
     HideNotice
     Scroll { x: f32, y: f32 }
@@ -317,7 +323,11 @@ pub fn keep_unseen_windows(mut s: State, elapsed_s: u64) {
     s.menu_kept_s = if s.shows_menu() { UNSEEN_WINDOW_S } else { s.menu_kept_s - std.num.min(s.menu_kept_s, elapsed_s) }
 }
 
-pub fn State.is_waiting(s: State) -> bool { !(s.docker_status is .Up) && (s.setup_job.is_some() || !(s.docker_status is .Down)) }
+pub fn State.is_updating(s: State) -> bool { s.setup_job is .Some(job) && job is .Update { .. } }
+
+pub fn State.engine_is_busy(s: State) -> bool { s.setup_job.is_some() && !s.is_updating() }
+
+pub fn State.is_waiting(s: State) -> bool { !(s.docker_status is .Up) && (s.engine_is_busy() || !(s.docker_status is .Down)) }
 
 pub fn State.shows_waiting(s: State) -> bool { s.is_waiting() && !s.hidden && (s.panel_mode || !(s.page is .Settings)) }
 
@@ -578,6 +588,7 @@ priv fn show_error(mut s: State, text: str) {
 
 priv fn start_setup_job(mut s: State, job: installer.Job, mut effects: Vec<Effect>) -> bool {
     if s.setup_job.is_some() { return false }
+    if s.setup_error is .Some(why) && s.notice == why.text(s.lang) { s.notice = ""; s.unread_errors = 0 }
     s.setup_job = .Some(job)
     s.setup_step = .None
     s.setup_error = .None
@@ -684,7 +695,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
                 _ => request_action(mut s, .Delete, t, mut effects)
             }
         }
-        .Cancel => { s.pending_delete = .None; s.pending_power = .None; s.quit_when_stopped = false; s.confirming_engine_removal = false; s.new_volume_name = .None; s.update_open = false }
+        .Cancel => { s.pending_delete = .None; s.pending_power = .None; s.quit_when_stopped = false; s.confirming_engine_removal = false; s.new_volume_name = .None; s.update_open = false; s.leaving_desktop = false }
         .OpenContainer(id) => { s.container = id; start_reading(mut s, mut effects) }
         .OpenStack(project) => { s.container = ""; s.stack = project; start_reading(mut s, mut effects) }
         .OpenBuild(id) => { s.build = id; start_reading(mut s, mut effects) }
@@ -726,7 +737,16 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
         .FindUpdate => find_update(mut s, mut effects)
         .ShowUpdate => if s.newer_version() is .Some(_) {
             s.update_open = true
+            if !s.is_updating() { s.update_failed = false }
             if s.panel_mode { update(mut s, .SwapWindow, mut cmds, mut effects) }
+        }
+        .InstallUpdate => if s.newer_version() is .Some(version) && numbers_of(version) is .Some(to) {
+            if start_setup_job(mut s, .Update { to: (to[0], to[1], to[2]) }, mut effects) { s.update_failed = false }
+        }
+        .RemoveDesktop => {
+            s.leaving_desktop = false
+            s.desktop_bytes_before = s.setup.desktop_bytes
+            let _ = start_setup_job(mut s, .RemoveDesktop, mut effects)
         }
         .DownloadUpdate => if s.newer_version() is .Some(version) {
             s.update_open = false
@@ -738,6 +758,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
         }
         .Setup(job) => {
             s.confirming_engine_removal = false
+            s.leaving_desktop = false
             if job is .Tune(limit_gb) { s.setup.is_tuned = limit_gb is .Some(_); s.setup.limit_gb = limit_gb ?? s.setup.limit_gb; effects.push(.Setup(job)); return }
             let _ = start_setup_job(mut s, job, mut effects)
         }
@@ -988,12 +1009,14 @@ pub fn receive(mut s: State, move got: Outcome, mut effects: Vec<Effect>) {
             if s.uses_own_engine() && s.docker_status is .Down | .Waiting { s.docker_status = .Resting; s.startup_handled = true }
         }
         .SetupStatus(kit) => s.setup = kit
+        .DesktopCompared(r) => { s.desktop_report = .Some(r); s.leaving_desktop = true }
         .Step(step) => {
             if step is .Waking && s.docker_status is .Restarting { forget_docker(mut s); s.docker_status = .Starting }
             s.setup_step = .Some(step)
         }
         .Done { job, setup_error } => {
             if s.setup_job is .Some(now) && now == job { s.setup_job = .None; s.setup_step = .None }
+            if job is .Update { .. } { s.update_failed = true; return }
             if setup_error is .Some(why) {
                 show_error(mut s, why.text(s.lang))
                 s.setup_error = .Some(why.clone())
@@ -1011,6 +1034,13 @@ pub fn receive(mut s: State, move got: Outcome, mut effects: Vec<Effect>) {
                     s.setup_message = s.t("Copia terminada. En Docker Desktop todo sigue igual.", "Copy finished. Nothing changed in Docker Desktop.")
                     refresh_containers(mut s, mut effects)
                     reload_images_and_volumes(mut s, mut effects)
+                }
+                .RemoveDesktop => {
+                    let left = s.setup.desktop_bytes
+                    let freed = disk_text(s.desktop_bytes_before - std.num.min(left, s.desktop_bytes_before))
+                    s.setup_message = if left == 0 { s.t("Docker Desktop ya no está. Su disco ocupaba $freed.", "Docker Desktop is gone. Its disk took up $freed.") }
+                        else { s.t("Docker Desktop ya no está, pero queda su disco (${disk_text(left)}) en %LOCALAPPDATA%\\Docker\\wsl.", "Docker Desktop is gone, but its disk (${disk_text(left)}) is still in %LOCALAPPDATA%\\Docker\\wsl.") }
+                    refresh_containers(mut s, mut effects)
                 }
                 .Start | .Restart => if s.uses_own_engine() && s.docker_status is .Starting | .Restarting { s.docker_status = .Starting; refresh_containers(mut s, mut effects) }
                 .Stop => {

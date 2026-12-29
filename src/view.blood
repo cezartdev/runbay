@@ -47,7 +47,7 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
         }
         if vp.w >= MIN_W_WITH_SIDEBAR { sidebar_toggle(s, side_w, p, mut v) }
         if !wide { nav_tip(s, p, mut v) }
-        if s.pending_delete is .None && s.pending_power is .None && !s.confirming_engine_removal && s.new_volume_name is .None && !s.shows_update() {
+        if s.pending_delete is .None && s.pending_power is .None && !s.confirming_engine_removal && s.new_volume_name is .None && !s.shows_update() && !s.leaving_desktop {
             v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
             v.key(.F { n: 5 }, ui.Mods {}, .Refresh)
             v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .ShowPage(.Containers))
@@ -65,6 +65,7 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
         remove_engine_dialog(s, p, mut v)
         new_volume_dialog(s, p, mut v)
         update_dialog(s, p, mut v)
+        leave_desktop_dialog(s, p, mut v)
     }
 }
 
@@ -298,7 +299,7 @@ fn offline(s: State, w: f32, ship: f32, p: look.Palette, mut v: ui.View<Msg>) {
             v.spacer("under", .Fixed(1.0), .Fixed(ship / 10.0 - 8.0))
         }
         look.fitted_text(mut v, "title", title, 18.0, ui.FACE_SEMIBOLD, p.text, w)
-        if s.setup_job.is_some() { look.fitted_text(mut v, "step", setup_step_text(s), 13.5, ui.FACE_REGULAR, p.muted, w); return }
+        if s.engine_is_busy() { look.fitted_text(mut v, "step", setup_step_text(s), 13.5, ui.FACE_REGULAR, p.muted, w); return }
         if !text.is_empty() { look.centered_text(mut v, "text", text, 13.5, ui.FACE_REGULAR, p.muted, w) }
         if s.docker_status is .Down {
             v.spacer("gap", .Fixed(1.0), .Fixed(8.0))
@@ -412,6 +413,39 @@ fn remove_engine_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
             look.button(mut v, "cancel", s.t("Cancelar", "Cancel"), .Ghost, p, .Cancel)
             look.button(mut v, "go", s.t("Quitar", "Remove"), .Danger, p, .Setup(.Remove))
         }
+    }
+}
+
+const NAMES_W: f32 = 380.0
+
+fn leave_desktop_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    if !s.leaving_desktop { return }
+    let .Some(r) = s.desktop_report else { return }
+    let safe = r.has_everything()
+    ui.kit.dialog(mut v, "leave", true, if safe { s.t("¿Desinstalar Docker Desktop?", "Uninstall Docker Desktop?") } else { s.t("Hay cosas que solo están en Docker Desktop", "Some things are only in Docker Desktop") }, p.theme(), .Cancel) { mut v =>
+        if safe { help_note(mut v, "safe", s.t("Sus contenedores y volúmenes ya están en Runbay.", "Its containers and volumes are already in Runbay."), NAMES_W, p) }
+        names_left(s, mut v, "containers", s.t("Contenedores sin traer", "Containers not brought"), r.containers, p.warn, p)
+        names_left(s, mut v, "volumes", s.t("Volúmenes sin traer", "Volumes not brought"), r.volumes, p.warn, p)
+        names_left(s, mut v, "changed", s.t("Volúmenes que cambiaron allí después de traerlos", "Volumes that changed there after being brought"), r.changed, p.warn, p)
+        names_left(s, mut v, "inside", s.t("Contenedores con archivos fuera de sus volúmenes, que no se copian", "Containers with files outside their volumes, which are not copied"), r.inside, p.warn, p)
+        names_left(s, mut v, "images", s.t("Imágenes que solo están allí", "Images that are only there"), r.images, p.muted, p)
+        let size = disk_text(s.setup.desktop_bytes)
+        help_note(mut v, "lost", s.t("Se abre su desinstalador, que pide permiso y borra todo lo que tiene. Su disco ocupa $size. No se puede deshacer.", "Its uninstaller opens, asks for permission and deletes everything it has. Its disk takes up $size. This cannot be undone."), NAMES_W, p)
+        if s.setup.has_linux_docker { help_note(mut v, "linux", s.t("El comando docker dejará de funcionar dentro de Ubuntu y otros Linux de WSL.", "The docker command will stop working inside Ubuntu and other Linux distros in WSL."), NAMES_W, p) }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            look.button(mut v, "cancel", s.t("Cancelar", "Cancel"), .Ghost, p, .Cancel)
+            look.button(mut v, "go", if safe { s.t("Desinstalar", "Uninstall") } else { s.t("Desinstalar igualmente", "Uninstall anyway") }, .Danger, p, .RemoveDesktop)
+            if r.can_bring() { look.button(mut v, "bring", s.t("Traer lo que falta", "Bring what is missing"), .Primary, p, .Setup(.Import { every_image: false })) }
+        }
+    }
+}
+
+fn names_left(s: State, mut v: ui.View<Msg>, key: str, title: str, names: Vec<str>, ink: ui.Color, p: look.Palette) {
+    if names.is_empty() { return }
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        v.text_box("title", title, .Fixed(NAMES_W), .Hug, v.style(look.style(12.5, ui.FACE_SEMIBOLD, ink)))
+        v.text_box("names", summarize_names(names, s.lang), .Fixed(NAMES_W), .Hug, v.style(look.style(12.5, ui.FACE_REGULAR, p.text)))
     }
 }
 

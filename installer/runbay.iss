@@ -8,6 +8,7 @@
 ;   running it to find out may leave it waiting for a key.
 ; - Runbay itself quits and undoes what it changed in Windows (`--quit` and `--uninstall`): it knows what
 ;   that was. Files are only deleted here once it has finished.
+; - Runbay updates itself by running this silently with `/UPDATE=1`, which opens it again at the end.
 ; - Uninstalling keeps the engine, with its containers, images and volumes, unless the user chooses to
 ;   delete it. A silent uninstall always keeps it, and installing Runbay again finds it.
 
@@ -81,6 +82,7 @@ Name: "{autodesktop}\Runbay"; Filename: "{app}\Runbay.exe"; Tasks: desktopicon
 
 [Run]
 Filename: "{app}\Runbay.exe"; Description: "{cm:LaunchProgram,Runbay}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Runbay.exe"; Flags: nowait; Check: IsUpdate
 
 [Code]
 var
@@ -89,6 +91,11 @@ var
 function IsWslInstalled: Boolean;
 begin
   Result := FileExists(ExpandConstant('{commonpf64}\WSL\wsl.exe'));
+end;
+
+function IsUpdate: Boolean;
+begin
+  Result := ExpandConstant('{param:UPDATE|0}') = '1';
 end;
 
 function IsVirtualizationOff: Boolean;

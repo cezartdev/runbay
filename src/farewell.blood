@@ -1,0 +1,135 @@
+/// Uninstalls Docker Desktop once what it has is in Runbay.
+///
+/// - Its uninstaller deletes its containers, images and volumes, so they are compared first with Runbay's by
+///   `engine/compare.sh`. Two volumes with the same name count as the same one; what is told apart is whether
+///   it was written in Docker Desktop after being copied.
+/// - The uninstaller asks for an administrator by itself, starts copies of itself and shows a window that the
+///   user closes, so what is watched is whether any of its programs is running. If none is and Docker Desktop
+///   is still there, the user said no.
+/// - It may leave its disk behind, which is what takes up the room. It is deleted here, but only when WSL no
+///   longer has the distro it belongs to. The other files it leaves are small and are not touched:
+///   `%USERPROFILE%\.docker` is also Runbay's.
+/// - Its settings say whether it lent `docker` to other WSL distros, which is lost.
+/// - `docker` in the terminal was Docker Desktop's, so Runbay installs its own at once.
+namespace runbay.installer
+
+@derive(Eq, Show)
+pub struct DesktopReport {
+    pub containers: Vec<str> = []
+    pub volumes: Vec<str> = []
+    pub changed: Vec<str> = []
+    pub inside: Vec<str> = []
+    pub images: Vec<str> = []
+}
+
+pub fn DesktopReport.has_everything(r: DesktopReport) -> bool { r.containers.is_empty() && r.volumes.is_empty() && r.changed.is_empty() && r.inside.is_empty() }
+
+pub fn DesktopReport.can_bring(r: DesktopReport) -> bool { !r.containers.is_empty() || !r.volumes.is_empty() }
+
+const DESKTOP_DISTRO: str = "docker-desktop"
+const UNINSTALLER: str = "Docker Desktop Installer.exe"
+const UNINSTALLER_HELPER: str = "InstallerCli.exe"
+const UNINSTALL_POLL_MS: u32 = 500
+const UNINSTALL_POLLS: u64 = 3600
+const POLLS_TO_BE_GONE: u64 = 6
+const POLLS_TO_GIVE_UP: u64 = 30
+const DISK_RETRIES: u64 = 10
+
+fn desktop_bytes(folders: Folders) -> u64 needs { std.sys.Fs } {
+    let all: u64 = 0
+    for disk in ["disk\\docker_data.vhdx", "main\\ext4.vhdx", "data\\ext4.vhdx", "distro\\ext4.vhdx"] { all += file_size("${folders.desktop_disks}\\$disk") }
+    all
+}
+
+@derive(std.Json)
+priv struct RawDesktopSettings { @std.Json(rename: "IntegratedWslDistros") distros: Option<Vec<str>> }
+
+fn has_linux_docker(folders: Folders) -> bool needs { std.sys.Fs } { lends_docker(read_text(folders.desktop_settings)) }
+
+fn lends_docker(settings: str) -> bool {
+    let raw = try { std.json.decode_bytes<RawDesktopSettings>(std.bytes.of_str(settings))? } catch { std.json.Bad { .. } => return false }
+    !(raw.distros.clone() ?? []).is_empty()
+}
+
+fn read_report(text: str) -> DesktopReport {
+    let r = DesktopReport {}
+    for line in text.split("\n") {
+        let w = line.trim().split(" ")
+        if w.len() != 3 || w[0] != "+" { continue }
+        let name = w[2].clone()
+        match w[1] {
+            "container" => r.containers.push(name)
+            "volume" => r.volumes.push(name)
+            "changed" => r.changed.push(name)
+            "inside" => r.inside.push(name)
+            "image" => r.images.push(name)
+            _ => {}
+        }
+    }
+    r
+}
+
+fn compare_desktop(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    start_engine(session, outcomes, folders)?
+    let was = open_desktop(session, outcomes, folders)?
+    let found: Option<DesktopReport> = .None
+    let end: SetupError = .NoComparison
+    try { found = .Some(run_comparison(session, outcomes, folders)?) } catch { SetupFailed { why } => end = why }
+    leave_desktop(session, outcomes, folders, was)
+    let .Some(r) = found else { fail SetupFailed { why: end } }
+    runbay.report(session, outcomes, .DesktopCompared(r.clone()))
+}
+
+priv fn run_comparison(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) -> DesktopReport needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    let (script, output) = ("${folders.data}\\compare.sh", "${folders.data}\\compare.txt")
+    if !write_text(script, runbay.payload.COMPARE) { fail SetupFailed { why: .NoComparison } }
+    defer { delete_file(script); delete_file(output) }
+    for _ in 0..DESKTOP_READY_POLLS {
+        let process = runbay.proc.spawn("wsl.exe -d ${runbay.engine.DISTRO} --exec sh -s", script, output)
+        if process == 0 { fail SetupFailed { why: .NoComparison } }
+        let told = ""
+        while !runbay.proc.wait(process, 250) {
+            let now = last_stage(read_text(output))
+            if now == told { continue }
+            told = now
+            if parse_import_step(told) is .Some(.Volume { at, of, name }) { report_step(session, outcomes, .Comparing { at, of, name: name.clone() }) }
+        }
+        match runbay.proc.take_exit_code(process) {
+            0 => return read_report(read_text(output))
+            IMPORT_DESKTOP_NOT_READY => runbay.sys.Win32.pause(3000)
+            IMPORT_DESKTOP_BUSY => fail SetupFailed { why: .DesktopBusy }
+            _ => fail SetupFailed { why: .NoComparison }
+        }
+    }
+    fail SetupFailed { why: .NoDesktop }
+}
+
+fn remove_desktop(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.desktop.Kernel, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    if runbay.pipe.is_served(runbay.pipe.desktop_pipes()) { report_step(session, outcomes, .Closing); close_desktop(folders) }
+    report_step(session, outcomes, .Uninstalling)
+    let process = runbay.proc.spawn("\"${folders.desktop}\\$UNINSTALLER\" uninstall", "", "")
+    if process == 0 { fail SetupFailed { why: .DesktopStays } }
+    let _ = runbay.sys.Win32.close_handle(process)
+    let quiet: u64 = 0
+    for _ in 0..UNINSTALL_POLLS {
+        runbay.sys.Win32.pause(UNINSTALL_POLL_MS)
+        quiet = if runbay.desktop.is_running(UNINSTALLER) || runbay.desktop.is_running(UNINSTALLER_HELPER) { 0 } else { quiet + 1 }
+        if quiet >= if has_desktop(folders) { POLLS_TO_GIVE_UP } else { POLLS_TO_BE_GONE } { break }
+    }
+    if has_desktop(folders) { fail SetupFailed { why: .DesktopStays } }
+    delete_desktop_disks(session, outcomes, folders)
+    install_cli(session, outcomes, folders)?
+    select_docker_context(folders, .Runbay)
+}
+
+priv fn delete_desktop_disks(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    if desktop_bytes(folders) == 0 { return }
+    let .Some(all) = distros(folders, false) else { return }
+    if all.any({ x => x == DESKTOP_DISTRO }) { return }
+    report_step(session, outcomes, .Cleaning)
+    for _ in 0..DISK_RETRIES {
+        let _ = runbay.proc.run("\"${folders.system}\\cmd.exe\" /d /c rd /s /q \"${folders.desktop_disks}\"", "", "", MINUTE_MS * 5)
+        if desktop_bytes(folders) == 0 { return }
+        runbay.sys.Win32.pause(1000)
+    }
+}
