@@ -10,14 +10,8 @@ const USED_BAR: f32 = 180.0
 
 fn images_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
     page_head(mut v, page_name(s, .Images), if s.images_feed.ready { s.t("${s.images.len()} en total", "${s.images.len()} total") } else { "" }, p) { mut v =>
-        let used: u64 = 0
-        let seen: Vec<str> = []
-        for i in s.images {
-            if seen.contains(i.id) || s.image_users(i).is_empty() { continue }
-            seen.push(i.id.clone())
-            used += i.size
-        }
         if s.images_size == 0 { return }
+        let used = s.used_images_size()
         look.plain_text(mut v, "used", s.t("${disk_text(used)} en uso de ${disk_text(s.images_size)}", "${disk_text(used)} in use of ${disk_text(s.images_size)}"), 12.5, ui.FACE_REGULAR, p.muted)
         let part = v.spring("part", std.num.min(used.to_f32() / s.images_size.to_f32(), 1.0), motion.DRIFT)
         look.proportion_bar(mut v, "bar", part, USED_BAR, 6.0, p.accent, p)
@@ -34,15 +28,15 @@ fn images_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
     table(s, mut v, w, std.num.max(h - PAGE_HEAD_H - TOOLBAR_H - GAP * 2.0, 120.0), n, ROW_BUTTON, p) { mut v, g, r =>
         for i in shown {
             let used = !s.image_users(i).is_empty()
-            let name = if i.repo.is_empty() { s.t("Sin nombre", "Untitled") } else { i.repo.clone() }
+            let name = image_name(s, i)
             let back = library_row_colors(s.selected.contains(i.handle), p)
             table_row(mut v, "i_${i.handle}", LIBRARY_ROW, back) { mut v =>
                 row_cells(mut v, g, cols, { mut v => row_checkbox(s, i.handle, name, used, p, mut v) }) { mut v, col, cw, _ => match col {
-                    .Tag => look.fitted_cell(mut v, "tag", if i.tag.is_empty() { s.t("Sin etiqueta", "No tag") } else { i.tag }, 12.5, ui.FACE_REGULAR, if i.tag.is_empty() { p.muted } else { p.text }, cw)
-                    .Id => look.fitted_cell(mut v, "id", i.id, 12.0, ui.FACE_MONO, p.muted, cw)
+                    .Tag => if i.tag.is_empty() { look.fitted_cell(mut v, "tag", s.t("Sin etiqueta", "No tag"), 12.5, ui.FACE_REGULAR, p.muted, cw) } else { copy_cell(s, mut v, "tag", i.tag, i.tag, i.handle, 12.5, ui.FACE_REGULAR, p.text, cw, back.hovered, p) }
+                    .Id => copy_cell(s, mut v, "id", i.id, i.id, i.handle, 12.0, ui.FACE_MONO, p.muted, cw, back.hovered, p)
                     .Age => look.fitted_cell(mut v, "age", time_since(i.age, s.lang), 12.5, ui.FACE_REGULAR, p.muted, cw)
                     .Size => look.right_aligned_cell(mut v, "size", disk_text(i.size), 12.5, p.text, cw)
-                    _ => look.fitted_cell(mut v, "name", name, 13.5, ui.FACE_MEDIUM, p.text, cw)
+                    _ => if i.repo.is_empty() { look.fitted_cell(mut v, "name", name, 13.5, ui.FACE_MEDIUM, p.text, cw) } else { copy_cell(s, mut v, "name", name, name, i.handle, 13.5, ui.FACE_MEDIUM, p.text, cw, back.hovered, p) }
                 } }
                 pinned_actions(mut v, g, back, p) { mut v => delete_button(s, i.handle, name, !used, .Images([i.handle.clone()]), p, mut v) }
             }
@@ -73,7 +67,7 @@ fn volumes_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) 
                     .Users => look.fitted_cell(mut v, "users", if users.is_empty() { s.t("Nadie", "Nothing") } else { std.text.join(users, ", ") }, 12.5, ui.FACE_REGULAR, p.muted, cw)
                     .Age => look.fitted_cell(mut v, "age", if x.age is .Some(n) { time_since(n, s.lang) } else { "" }, 12.5, ui.FACE_REGULAR, p.muted, cw)
                     .Size => look.right_aligned_cell(mut v, "size", if x.size is .Some(n) { disk_text(n) } else { "" }, 12.5, p.text, cw)
-                    _ => look.fitted_cell(mut v, "name", x.name, 13.5, ui.FACE_MEDIUM, p.text, cw)
+                    _ => copy_cell(s, mut v, "name", x.name, x.name, x.name, 13.5, ui.FACE_MEDIUM, p.text, cw, back.hovered, p)
                 } }
                 pinned_actions(mut v, g, back, p) { mut v => delete_button(s, x.name, x.name, users.is_empty(), .Volumes([x.name.clone()]), p, mut v) }
             }
@@ -81,6 +75,8 @@ fn volumes_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) 
         }
     }
 }
+
+fn image_name(s: State, i: Image) -> str { if i.repo.is_empty() { s.t("Sin nombre", "Untitled") } else { i.repo.clone() } }
 
 fn usage_chips(s: State, all: str, p: look.Palette, mut v: ui.View<Msg>) {
     look.chip(mut v, "all", all, s.usage_filter is .All, .Hug, p, .ShowUsage(.All))

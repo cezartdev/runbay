@@ -32,9 +32,16 @@ pub fn scroll_for_thumb(from: f32, view: f32, total: f32, track: f32) -> f32 {
     clamp_scroll(from / free * most, most)
 }
 
+const FOLLOW_END: f32 = -1.0
+
+priv fn dragged_to(from: f32, view: f32, total: f32, track: f32, follow: bool) -> f32 {
+    let at = scroll_for_thumb(from, view, total, track)
+    if follow && at >= std.f32.floor(total - view) { FOLLOW_END } else { at }
+}
+
 priv fn clamp_scroll(x: f32, most: f32) -> f32 { std.f32.floor(std.num.max(std.num.min(x, most), 0.0) + 0.5) }
 
-fn scrollbar(s: State, mut v: ui.View<Msg>, key: str, across: bool, at: f32, view: f32, total: f32, track: f32, p: look.Palette) {
+fn scrollbar(s: State, mut v: ui.View<Msg>, key: str, across: bool, at: f32, view: f32, total: f32, track: f32, p: look.Palette, follow: bool = false) {
     let t = thumb(at, view, total, track)
     let held = s.scroll_drag is .Some(g) && g.across == across
     let ink = p.text.with_alpha(if held { 0.6 } else if p.light { 0.4 } else { 0.24 })
@@ -51,12 +58,12 @@ fn scrollbar(s: State, mut v: ui.View<Msg>, key: str, across: bool, at: f32, vie
             .Down { button, .. } => {
                 if !(button is .Left) { return .Pass }
                 let inside = if pos >= t.from && pos < t.from + t.size { pos - t.from } else { t.size / 2.0 }
-                .Send(.GrabScrollbar { across, inside, at: scroll_for_thumb(pos - inside, view, total, track) })
+                .Send(.GrabScrollbar { across, inside, at: dragged_to(pos - inside, view, total, track, follow) })
             }
             .Move => {
                 let .Some(g) = s.scroll_drag else { return .Pass }
                 if g.across != across { return .Pass }
-                .Send(.DragScrollbar { across, at: scroll_for_thumb(pos - g.inside, view, total, track) })
+                .Send(.DragScrollbar { across, at: dragged_to(pos - g.inside, view, total, track, follow) })
             }
             .Up { .. } | .Cancel => if s.scroll_drag is .Some(_) { .Send(.ReleaseScrollbar) } else { .Pass }
             _ => .Pass
@@ -93,7 +100,7 @@ priv fn scrolling_rows(s: State, mut v: ui.View<Msg>, h: f32, total: f32, wide: 
         }
     }
     v.on_input { move e => r.on_wheel(e) }
-    if most > 0.0 && s.logs_container.is_empty() {
+    if most > 0.0 {
         v.key(.PageUp, ui.Mods {}, .Scroll { x: r.x, y: clamp_scroll(r.y - h, most) })
         v.key(.PageDown, ui.Mods {}, .Scroll { x: r.x, y: clamp_scroll(r.y + h, most) })
         v.key(.Home, ui.Mods {}, .Scroll { x: r.x, y: 0.0 })

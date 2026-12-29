@@ -135,8 +135,11 @@ priv fn library() -> State {
     s.containers[0].volumes = ["data"]
     let _ = got(mut s, .Images { all: [image("web", "aaa"), image("old", "bbb")], images_size: 1500 })
     let _ = got(mut s, .Volumes([Volume { name: "data", size: .Some(10), age: .Some(86400) }, Volume { name: "standalone", size: .None, age: .None }]))
+    let _ = got(mut s, .Builds([make_build("b1", "web", .Done), make_build("b2", "", .Failed), make_build("b3", "api", .Running)]))
     s
 }
+
+priv fn make_build(id: str, name: str, phase: BuildPhase) -> Build { Build { id: id.clone(), name: name.clone(), phase, steps: 11, cached: 3, age: 60, took_ms: 2420 } }
 
 test "filters separate what a container uses" {
     let s = library()
@@ -181,15 +184,16 @@ test "a volume is only created with a valid name" {
     assert s.new_volume_name is .None
 }
 
-test "changing page clears the search and stops reading logs" {
+test "changing page clears the search, goes back to the list and stops reading logs" {
     let s = library()
-    let _ = send(mut s, .ShowLogs("1"))
-    let _ = got(mut s, .Logs { id: "1", lines: ["hello"] })
+    let _ = send(mut s, .OpenContainer("1"))
+    let _ = got(mut s, .Logs { key: "c:1", lines: ["hello"], who: [], names: [] })
     let _ = send(mut s, .Search("x"))
     let _ = send(mut s, .ShowPage(.Images))
     assert s.search_text.is_empty()
-    for _ in 0..12 { for e in send(mut s, .Tick) { assert !(e is .Ask(.Logs(_))) } }
-    assert send(mut s, .ShowPage(.Containers)).any { e => e is .Ask(.Logs(_)) }
+    for _ in 0..12 { for e in send(mut s, .Tick) { assert !(e is .Ask(.Logs { .. })) } }
+    let _ = send(mut s, .ShowPage(.Containers))
+    assert s.open_key().is_empty()
 }
 
 test "chart history does not grow forever" {
@@ -258,12 +262,12 @@ test "without background mode, closing the window closes the app" {
 
 test "logs are not read with the panel, and are read again in the main window" {
     let s = state()
-    let _ = send(mut s, .ShowLogs("1"))
-    let _ = got(mut s, .Logs { id: "1", lines: ["hello"] })
+    let _ = send(mut s, .OpenContainer("1"))
+    let _ = got(mut s, .Logs { key: "c:1", lines: ["hello"], who: [], names: [] })
     let _ = send(mut s, .SwapWindow)
     s.swapping_windows = false
-    assert !send(mut s, .Tick).any { e => e is .Ask(.Logs(_)) }
-    assert send(mut s, .SwapWindow).any { e => e is .Ask(.Logs(_)) }
+    assert !send(mut s, .Tick).any { e => e is .Ask(.Logs { .. }) }
+    assert send(mut s, .SwapWindow).any { e => e is .Ask(.Logs { .. }) }
 }
 
 test "a failed list is explained and does not mean Docker has stopped" {
@@ -277,32 +281,32 @@ test "a failed list is explained and does not mean Docker has stopped" {
 
 test "if the container is gone, its logs and its confirmation close" {
     let s = state()
-    let _ = send(mut s, .ShowLogs("1"))
+    let _ = send(mut s, .OpenContainer("1"))
     let _ = send(mut s, .ConfirmDelete(.Containers(["1"])))
     let _ = got(mut s, .Containers([make("4", "", "standalone", .Exited, [])]))
-    assert s.logs_container.is_empty()
+    assert s.container.is_empty()
     assert s.pending_delete is .None
 }
 
 test "logs of another container are thrown away" {
     let s = state()
-    let _ = send(mut s, .ShowLogs("1"))
-    let _ = send(mut s, .ShowLogs("2"))
-    let _ = got(mut s, .Logs { id: "1", lines: ["old"] })
+    let _ = send(mut s, .OpenContainer("1"))
+    let _ = send(mut s, .OpenContainer("2"))
+    let _ = got(mut s, .Logs { key: "c:1", lines: ["old"], who: [], names: [] })
     assert s.logs.is_empty()
-    let _ = got(mut s, .Logs { id: "2", lines: ["new"] })
+    let _ = got(mut s, .Logs { key: "c:2", lines: ["new"], who: [], names: [] })
     assert s.logs == ["new"]
 }
 
 test "when a container stops, its last lines are read" {
     let s = state()
-    let _ = send(mut s, .ShowLogs("1"))
-    let _ = got(mut s, .Logs { id: "1", lines: ["hello"] })
+    let _ = send(mut s, .OpenContainer("1"))
+    let _ = got(mut s, .Logs { key: "c:1", lines: ["hello"], who: [], names: [] })
     let items = s.containers.clone()
     items[0].phase = .Exited
     let effects = got(mut s, .Containers(items))
     assert effects.len() == 1
-    assert effects[0] is .Ask(.Logs(_))
+    assert effects[0] is .Ask(.Logs { .. })
 }
 
 test "without Docker the list is emptied, and filled again when it is back" {
@@ -480,19 +484,19 @@ priv fn rows_id(p: Page) -> ui.Id { page_id(p).child("list").child("rows").child
 
 priv fn row_id(project: str, id: str) -> ui.Id { rows_id(.Containers).child("k_$project").child("c_$id") }
 
-test "the stop button does not open the logs, and the row does" {
+test "the stop button does not open the container, and the row does" {
     let s = state()
     let w = scene(s, W, H)
     let .Some(b) = w.rect_of(row_id("shop", "1").child("end").child("pin").child("stop")) else { assert false; return }
     w.input_with(mut s, .Down { x: b.x + 16.0, y: b.y + 16.0 }, draw_main, on_msg)
     w.input_with(mut s, .Up { x: b.x + 16.0, y: b.y + 16.0 }, draw_main, on_msg)
     assert s.busy_with("1") == .Some(.Stop)
-    assert s.logs_container.is_empty()
+    assert s.container.is_empty()
     redraw(mut w, s)
     let .Some(r) = w.rect_of(row_id("shop", "2")) else { assert false; return }
     w.input_with(mut s, .Down { x: r.x + 120.0, y: r.y + 10.0 }, draw_main, on_msg)
     w.input_with(mut s, .Up { x: r.x + 120.0, y: r.y + 10.0 }, draw_main, on_msg)
-    assert s.logs_container == "2"
+    assert s.container == "2"
 }
 
 test "project rows and container rows share columns" {
@@ -516,8 +520,6 @@ test "a hundred containers in every state are drawn in both themes and in the sm
             s.notice = "A very long notice"
             s.history = [TotalUsage { cpu: i.to_f32(), mem: i * 1000000 } for i in 0..HISTORY_LEN]
             for i in 0..100u64 { s.containers.push(make("x$i", "", "service-$i", .Running, [])) }
-            s.logs_container = "x99"
-            s.logs = ["hello", "goodbye"]
             s.pending_delete = .Some(.Project("shop"))
             let w = scene(s, 980.0, 560.0)
             assert (w.rect_of(row_id("", "x99")) is .Some(_)) == (link == .Up)
@@ -542,6 +544,7 @@ test "the ship sails while Docker is on its way, and only where it is seen" {
         assert s.shows_waiting() == busy
         s.hidden = true
         assert !s.shows_waiting()
+        assert !s.shows_dots()
     }
     let s = state()
     s.docker_status = .Down
@@ -572,9 +575,9 @@ test "the ship starts over where it ended" {
     assert apart < 12
 }
 
-test "the three pages and the dialogs are drawn with the sidebar open and folded" {
+test "the pages and the dialogs are drawn with the sidebar open and folded" {
     for width in [980.0f32, 1300.0] {
-        for page in [Page.Containers, .Images, .Volumes] {
+        for page in LIST_PAGES {
             let s = library()
             s.page = page
             s.lang = if width > 1000.0 { .Es } else { .En }
@@ -601,7 +604,7 @@ test "deleting what is in use explains why it cannot be done" {
 }
 
 test "the floating panel is as tall as its rows" {
-    for n in [0u64, 1, 7] {
+    for n in [0u64, 1, 4, 7] {
         let s = state()
         s.containers = [make("m$i", "shop", "s$i", .Running, []) for i in 0..n]
         let h = mini_height(s)
@@ -610,10 +613,127 @@ test "the floating panel is as tall as its rows" {
         let sh = ui.FakeShell {}
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_mini)
         if n == 0 { continue }
-        let .Some(last) = w.rect_of(ui.key("root").child("rows").child("m_m${n - 1}")) else { assert false; return }
+        let .Some(last) = w.rect_of(ui.key("root").child("rows_containers").child("m_m${n - 1}")) else { assert false; return }
         assert last.y + last.h <= h
-        assert h - (last.y + last.h) < 12.0
+        if n >= MINI_FEWEST_ROWS { assert h - (last.y + last.h) < 12.0 }
     }
+}
+
+test "the floating panel sums up each list in its tab and keeps its size" {
+    let s = library()
+    s.panel_mode = true
+    let h = mini_height(s)
+    assert send(mut s, .ShowPanelPage(.Containers)).is_empty()
+    for (page, row) in [(Page.Images, "i_web:1"), (.Volumes, "v_data"), (.Builds, "b_b3"), (.Containers, "m_1")] {
+        let asked = send(mut s, .ShowPanelPage(page))
+        assert !asked.is_empty()
+        assert s.page is .Containers
+        assert mini_height(s) == h
+        for lang in [Lang.Es, .En] {
+            s.lang = lang
+            let w = panel_scene(s)
+            assert w.rect_of(ui.key("root").child("rows_${page.key()}").child(row)) is .Some(_)
+            let items = ui.key("root").child("tabs").child("track").child("items")
+            let far: f32 = 0.0
+            for one in LIST_PAGES {
+                let .Some(r) = w.rect_of(items.child(one.key())) else { assert false; return }
+                assert r.x >= far && r.x + r.w <= MINI_W - 10.0
+                far = r.x + r.w
+            }
+        }
+    }
+    let empty = state()
+    empty.containers = []
+    empty.builds_error = .Some(.NoProgram)
+    for page in LIST_PAGES {
+        empty.panel_page = page
+        assert panel_scene(empty).rect_of(ui.key("root").child("empty")) is .Some(_)
+    }
+}
+
+test "a deleted build that comes back is deleted again without being shown" {
+    let s = library()
+    let all = s.builds.clone()
+    let _ = send(mut s, .ShowPage(.Builds))
+    let _ = got(mut s, .Builds(all.clone()))
+    let _ = send(mut s, .ConfirmDelete(.Builds(["b1"])))
+    let _ = send(mut s, .Delete)
+    assert got(mut s, .ActionFinished { id: "b1", verb: .Delete, error: .None }).any { e => e is .Save }
+    assert s.prefs.deleted_builds == ["b1"]
+    assert read_prefs(s.prefs.to_json()).deleted_builds == ["b1"]
+    let _ = got(mut s, .Down)
+    s.docker_status = .Up
+    assert got(mut s, .Builds(all.clone())).any { e => e is .Cli(.DropBuilds(ids)) && ids == ["b1"] }
+    assert [b.id.clone() for b in s.builds] == ["b2", "b3"]
+    assert !got(mut s, .Builds(all.clone())).any { e => e is .Cli(.DropBuilds(_)) }
+    let _ = got(mut s, .ActionFinished { id: "b1", verb: .Delete, error: .Some(.NoReply) })
+    assert s.notice.is_empty() && s.prefs.deleted_builds.is_empty()
+    let _ = got(mut s, .Builds(all))
+    assert s.builds.len() == 3
+    let p = Prefs {}
+    for i in 0..250u64 { p.remember_deleted_build("b$i") }
+    assert p.deleted_builds.len() == 200 && p.deleted_builds[199] == "b249"
+}
+
+test "a new version is looked for once a day, and only if wanted" {
+    let s = state()
+    let asked: u64 = 0
+    for _ in 0..FIRST_UPDATE_CHECK_S + 100 { for e in send(mut s, .Tick) { if e is .Cli(.FindUpdate) { asked += 1 } } }
+    assert asked == 1 && s.update is .Asking
+    let _ = got(mut s, .LatestVersion(.Some(VERSION)))
+    assert s.update is .Current && s.newer_version() is .None
+    let _ = got(mut s, .LatestVersion(.Some("99.0.0")))
+    assert s.newer_version() == .Some("99.0.0")
+    for e in send(mut s, .FindUpdate) { assert e is .Cli(.FindUpdate) }
+    let _ = got(mut s, .LatestVersion(.None))
+    assert s.newer_version() == .Some("99.0.0")
+    s.page = .Settings
+    s.topic = .About
+    assert scene(s, W, H).rect_of(form_id(.About).child("update").child("download")) is .Some(_)
+    let _ = got(mut s, .LatestVersion(.Some(VERSION)))
+    let _ = send(mut s, .FindUpdate)
+    let _ = got(mut s, .LatestVersion(.None))
+    assert s.update is .Failed && s.notice.is_empty()
+    let u = state()
+    let _ = send(mut u, .CheckUpdates(false))
+    assert !read_prefs(u.prefs.to_json()).check_updates
+    for _ in 0..FIRST_UPDATE_CHECK_S + 5 { assert !send(mut u, .Tick).any { e => e is .Cli(.FindUpdate) } }
+    assert send(mut u, .FindUpdate).any { e => e is .Cli(.FindUpdate) }
+}
+
+test "builds are only asked for while they are on screen" {
+    let s = library()
+    s.panel_mode = true
+    assert !s.shows_builds()
+    s.panel_page = .Builds
+    assert s.shows_builds()
+    s.hidden = true
+    assert !s.shows_builds()
+    s.hidden = false
+    s.panel_mode = false
+    assert !s.shows_builds()
+    s.page = .Builds
+    assert s.shows_builds()
+}
+
+test "the version, the author and the license shown are those of the project" {
+    provide { std.sys.Host } {
+        let manifest = std.sys.Fs.read_text("package.blood")?
+        assert manifest.contains("version: \"$VERSION\"")
+        let license = std.sys.Fs.read_text("LICENSE")?
+        assert COPYRIGHT.contains(AUTHOR)
+        assert words_of(license) == words_of("MIT License $COPYRIGHT $LICENSE_TEXT")
+    }
+}
+
+priv fn words_of(text: str) -> str { std.text.join([w.clone() for w in text.replace("\r", " ").replace("\n", " ").split(" ") if !w.is_empty()], " ") }
+
+priv fn panel_scene(s: State) -> ui.Scene<Msg> {
+    let w = ui.Scene.open<Msg>(256, MINI_W, mini_height(s))
+    w.prefer(.Instant)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_mini)
+    w
 }
 
 test "nothing is cut off in the floating panel without Docker" {
@@ -658,14 +778,14 @@ priv fn click(mut w: ui.Scene<Msg>, mut s: State, id: ui.Id) -> bool {
     true
 }
 
-test "the checkbox selects without opening the logs and brings the buttons for several" {
+test "the checkbox selects without opening the container and brings the buttons for several" {
     let s = state()
     let w = scene(s, W, H)
     let bulk = page_id(.Containers).child("tools").child("bulk")
     assert w.rect_of(bulk) is .None
     assert click(mut w, mut s, row_id("shop", "1").child("strip").child("cells").child("tick").child("action"))
     assert s.selected == ["1"]
-    assert s.logs_container.is_empty()
+    assert s.container.is_empty()
     assert click(mut w, mut s, rows_id(.Containers).child("g_shop").child("strip").child("cells").child("tick").child("action"))
     assert s.visible_selection().len() == 3
     assert s.expanded_projects == ["shop", ""]
@@ -679,14 +799,14 @@ test "the checkbox selects without opening the logs and brings the buttons for s
 
 test "the buttons for several fit the smallest window in both languages" {
     for lang in [Lang.Es, .En] {
-        for page in [Page.Containers, .Images, .Volumes] {
+        for page in LIST_PAGES {
             let s = library()
             s.page = page
             s.lang = lang
             s.selected = s.selectable()
             let w = scene(s, 980.0, 560.0)
             let tools = page_id(page).child("tools")
-            let (Option.Some(r), Option.Some(chip)) = (w.rect_of(tools.child("bulk")), w.rect_of(tools.child(if page is .Containers { "up" } else { "unused" }))) else { assert false; return }
+            let (Option.Some(r), Option.Some(chip)) = (w.rect_of(tools.child("bulk")), w.rect_of(tools.child(if page is .Containers { "up" } else if page is .Builds { "failed" } else { "unused" }))) else { assert false; return }
             assert r.x >= chip.x + chip.w
             assert r.x + r.w <= 980.0 - PAGE_PAD + 0.5
         }
@@ -695,7 +815,7 @@ test "the buttons for several fit the smallest window in both languages" {
 
 test "every settings topic is drawn and its options respond" {
     for lang in [Lang.Es, .En] {
-        for topic in [SettingsTopic.General, .Look, .Language, .Docker] {
+        for topic in [SettingsTopic.General, .Look, .Language, .Docker, .About] {
             for link in [DockerStatus.Up, .Down] {
                 let s = state()
                 s.page = .Settings
@@ -719,6 +839,12 @@ test "every settings topic is drawn and its options respond" {
     let u = scene(s, W, 900.0)
     assert click(mut u, mut s, form_id(.General).child("docker"))
     assert s.prefs.start_docker
+    s.topic = .About
+    assert s.shows_dots()
+    let x = scene(s, W, 900.0)
+    let facts = form_id(.About).child("facts")
+    for row in ["made_by", "code"] { assert x.rect_of(facts.child(row).child("link")) is .Some(_) }
+    if send(mut s, .OpenUrl(REPO_URL))[0] is .Open(url) { assert url == "https://github.com/cezartdev/runbay" } else { assert false }
 }
 
 test "choosing Runbay's engine installs it if missing, and then works with it" {
@@ -1158,4 +1284,200 @@ test "the window turns into the panel without leaving its path or a gap" {
         }
     }
     assert morph.cover(big, big) == morph.Area { x: 0.0, y: 0.0, w: big.w, h: big.h }
+}
+
+test "a container opens from the list or from its project, and going back returns there" {
+    let s = state()
+    assert send(mut s, .OpenStack("shop")).any { e => e is .Ask(.Logs { key, ids, names }) && key == "p:shop" && ids == ["1", "2", "3"] && names == ["api", "queue", "zdb"] }
+    let _ = got(mut s, .Logs { key: "p:shop", lines: ["a", "b"], who: [0, 2], names: ["api", "queue", "zdb"] })
+    let copied = send(mut s, .CopyPane)
+    if copied[0] is .Copy(text) { assert text == "api | a\nzdb | b" } else { assert false }
+    let _ = send(mut s, .OpenContainer("2"))
+    assert (s.open_key(), s.logs.is_empty()) == ("c:2", true)
+    let _ = send(mut s, .Back)
+    assert s.open_key() == "p:shop"
+    let _ = send(mut s, .Back)
+    assert s.open_key().is_empty()
+    assert !send(mut s, .Tick).any { e => e is .Ask(.Logs { .. }) }
+    let _ = send(mut s, .OpenContainer("2"))
+    let _ = send(mut s, .Back)
+    assert s.open_key().is_empty()
+}
+
+test "logs wait while something further up is read, and go on at the end" {
+    let s = state()
+    let _ = send(mut s, .OpenContainer("1"))
+    let _ = got(mut s, .Logs { key: "c:1", lines: ["one"], who: [], names: [] })
+    let _ = send(mut s, .ScrollPane(.Some(0)))
+    assert !send(mut s, .Tick).any { e => e is .Ask(.Logs { .. }) }
+    let _ = got(mut s, .Logs { key: "c:1", lines: ["two"], who: [], names: [] })
+    assert s.logs == ["one"]
+    assert send(mut s, .ScrollPane(.None)).any { e => e is .Ask(.Logs { .. }) }
+}
+
+test "each tab asks for what it shows" {
+    let s = state()
+    let _ = send(mut s, .OpenContainer("1"))
+    assert send(mut s, .ShowTab(.Inspect)).any { e => e is .Ask(.Inspect { id, .. }) && id == "1" }
+    assert send(mut s, .ShowTab(.Mounts)).is_empty()
+    assert send(mut s, .ShowTab(.Stats)).is_empty()
+    let _ = got(mut s, .Inspected { key: "c:9", lines: ["other"], mounts: [] })
+    assert !s.inspect_ready
+    let _ = got(mut s, .Inspected { key: "c:1", lines: ["{}"], mounts: [] })
+    assert s.inspected == ["{}"]
+}
+
+test "everything that opens is drawn in the smallest window, inside it" {
+    for lang in [Lang.Es, .En] {
+        for tab in [Tab.Logs, .Inspect, .Mounts, .Stats] {
+            for id in ["1", "4"] {
+                let s = library()
+                s.lang = lang
+                s.containers[0].ports = [Port { host: 8000 + i, container_port: 80 + i } for i in 0..6u64]
+                s.containers[0].image = "registry.example.com/a/very/long/name/that/does/not/end:latest"
+                let _ = send(mut s, .OpenContainer(id.clone()))
+                let _ = send(mut s, .ShowTab(tab))
+                s.logs = ["listening on http://localhost:80/ now", "x"]
+                s.inspected = ["{", "}"]
+                s.mounts = [Mount { kind: "volume", source: "data", target: "/data", writable: false }, Mount { kind: "bind", source: "", target: "/x", writable: true }]
+                let w = scene(s, 980.0, 596.0)
+                for part in ["header", "facts", "tabs"] {
+                    let .Some(r) = w.rect_of(page_id(.Containers).child(part)) else { assert false; return }
+                    assert r.x + r.w <= 980.0 - PAGE_PAD + 0.5
+                }
+                let .Some(last) = w.rect_of(page_id(.Containers).child("header").child("actions").child("delete")) else { assert false; return }
+                assert last.x + last.w <= 980.0 - PAGE_PAD + 0.5
+            }
+        }
+        let s = library()
+        s.lang = lang
+        let _ = send(mut s, .OpenStack("shop"))
+        let _ = got(mut s, .Logs { key: "p:shop", lines: ["a", "b"], who: [0, 2], names: ["api", "queue", "zdb"] })
+        let w = scene(s, 980.0, 596.0)
+        let both = page_id(.Containers).child("both")
+        let (Option.Some(side), Option.Some(card)) = (w.rect_of(both.child("side")), w.rect_of(both.child("card"))) else { assert false; return }
+        let (Option.Some(bin), Option.Some(cells)) = (w.rect_of(both.child("side").child("rows").child("c_1").child("cells").child("actions").child("delete")), w.rect_of(both.child("side").child("rows").child("c_1"))) else { assert false; return }
+        assert bin.x + bin.w <= cells.x + cells.w - 4.0
+        assert side.x + side.w <= card.x && card.x + card.w <= 980.0 - PAGE_PAD + 0.5
+        assert click(mut w, mut s, both.child("side").child("rows").child("c_3"))
+        assert s.open_key() == "c:3"
+    }
+}
+
+test "the name of a project opens it and the rest of the row unfolds it" {
+    let s = state()
+    let w = scene(s, W, H)
+    let row = rows_id(.Containers).child("g_shop")
+    assert click(mut w, mut s, row.child("strip").child("cells").child("status"))
+    assert s.expanded_projects == [""] && s.stack.is_empty()
+    assert click(mut w, mut s, row.child("strip").child("cells").child("name").child("enter"))
+    assert s.stack == "shop"
+}
+
+test "copying says it has been done for a moment, and does not open the row" {
+    let s = library()
+    let w = scene(s, 1500.0, H)
+    let id = row_id("shop", "1").child("strip").child("cells").child("id").child("tail").child("copy").child("action")
+    assert click(mut w, mut s, id)
+    assert s.copied == "1/id" && s.open_key().is_empty()
+    for _ in 0..2 { let _ = send(mut s, .Tick) }
+    assert s.copied.is_empty()
+    s.containers[0].name = "shop-api-1"
+    let effects = send(mut s, .Copy { text: "shop-api-1", spot: "x" })
+    if effects[0] is .Copy(text) { assert text == "shop-api-1" } else { assert false }
+}
+
+test "builds are filtered, opened and deleted, and a missing program is explained" {
+    let s = library()
+    assert send(mut s, .ShowPage(.Builds)).any { e => e is .Cli(.Builds) }
+    let _ = got(mut s, .Builds(s.builds.clone()))
+    assert s.sorted_builds().len() == 3
+    let _ = send(mut s, .ShowBuilds(.Failed))
+    assert [b.id.clone() for b in s.sorted_builds()] == ["b2"]
+    let _ = send(mut s, .ShowBuilds(.All))
+    let w = scene(s, W, H)
+    assert click(mut w, mut s, rows_id(.Builds).child("b_b1"))
+    assert s.open_key() == "b:b1"
+    let _ = got(mut s, .Logs { key: "b:b1", lines: ["#1 DONE"], who: [], names: [] })
+    assert !got(mut s, .Builds(s.builds.clone())).any { e => e is .Cli(.BuildLogs { .. }) }
+    let _ = send(mut s, .OpenBuild("b3"))
+    let _ = got(mut s, .Logs { key: "b:b3", lines: ["#1"], who: [], names: [] })
+    assert got(mut s, .Builds(s.builds.clone())).any { e => e is .Cli(.BuildLogs { id, running }) && id == "b3" && running }
+    let _ = got(mut s, .Logs { key: "b:b3", lines: ["#1"], who: [], names: [] })
+    s.builds[2].phase = .Done
+    assert got(mut s, .Builds(s.builds.clone())).any { e => e is .Cli(.BuildLogs { running, .. }) && !running }
+    let _ = send(mut s, .ConfirmDelete(.Builds(["b3"])))
+    assert send(mut s, .Delete).any { e => e is .Cli(.DropBuilds(ids)) && ids == ["b3"] }
+    let _ = got(mut s, .Builds([make_build("b1", "web", .Done)]))
+    assert s.open_key().is_empty()
+    let _ = send(mut s, .OpenBuild("b1"))
+    let _ = got(mut s, .Down)
+    assert s.open_key().is_empty() && s.builds.is_empty()
+    s.docker_status = .Up
+    let _ = got(mut s, .BuildsFailed(.NoProgram))
+    let _ = scene(s, 980.0, 560.0)
+    assert s.builds_error is .Some(_)
+}
+
+test "the icon of the title bar opens the dialog of the new version, which leads to its installer" {
+    let icon = ui.key("root").child("shell").child("title").child("update").child("action")
+    let panel = ui.key("root").child("update").child("center").child("middle").child("panel")
+    let s = state()
+    assert scene(s, 980.0, 560.0).rect_of(icon) is .None && title_buttons_w(s) == TITLE_BUTTON_W
+    let _ = send(mut s, .ShowUpdate)
+    assert !s.update_open
+    let _ = got(mut s, .LatestVersion(.Some("99.0.0")))
+    for lang in [Lang.Es, .En] {
+        s.lang = lang
+        let w = scene(s, 980.0, 560.0)
+        assert !s.shows_dots()
+        let .Some(r) = w.rect_of(icon) else { assert false; return }
+        w.input_with(mut s, .Move { x: r.x + 10.0, y: r.y + 10.0 }, draw_main, on_msg)
+        redraw(mut w, s)
+        let .Some(tip) = w.rect_of(ui.key("root").child("update_tip").child("tip")) else { assert false; return }
+        assert tip.x + tip.w <= r.x + r.w + 0.5 && tip.y >= TITLE_BAR_H
+        assert click(mut w, mut s, icon)
+        assert s.shows_update() && s.shows_dots()
+        for part in ["anchor", "title", "current", "text"] {
+            let .Some(r) = w.rect_of(panel.child("news").child(part)) else { assert false; return }
+            assert r.x >= (980.0 - 420.0) / 2.0 + 20.0 && r.x + r.w <= (980.0 + 420.0) / 2.0 - 20.0
+        }
+        assert click(mut w, mut s, panel.child("actions").child("later"))
+        assert !s.shows_dots() && w.rect_of(panel) is .None
+    }
+    s.panel_mode = true
+    let _ = send(mut s, .ShowUpdate)
+    assert !s.panel_mode && s.shows_update()
+    if send(mut s, .DownloadUpdate)[0] is .Open(url) { assert url == "https://github.com/cezartdev/runbay/releases/download/v99.0.0/Runbay-Setup.exe" } else { assert false }
+    assert !s.update_open
+}
+
+test "the anchor fits its canvases, moves and starts over where it ended" {
+    for on_paper in [false, true] { for i in 0..30u64 {
+        let cells = halftone.anchor_cells(i.to_f32() / 30.0, halftone.SHIP_CELLS, on_paper)
+        for band in 0..8u64 {
+            let dots: u64 = 0
+            for k in band * 200..(band + 1) * 200 { if cells[k] >= 0.0 { dots += 1 } }
+            assert dots <= 256
+        }
+        for k in 0..40u64 { assert cells[k] < 0.0 && cells[39 * 40 + k] < 0.0 }
+    } }
+    let (first, half, last) = (halftone.anchor_cells(0.0, 40, false), halftone.anchor_cells(0.25, 40, false), halftone.anchor_cells(1.0, 40, false))
+    let (apart, moved): (u64, u64) = (0, 0)
+    for k in 0..first.len() { if (first[k] - last[k]).abs() > 0.05 { apart += 1 }; if (first[k] - half[k]).abs() > 0.05 { moved += 1 } }
+    assert apart < 12 && moved > 100
+}
+
+test "the whole license is copied" {
+    provide { std.sys.Host } {
+        let license = std.sys.Fs.read_text("LICENSE")?
+        let s = state()
+        if send(mut s, .Copy { text: license_copy(), spot: "license" })[0] is .Copy(text) { assert words_of(text) == words_of(license) } else { assert false }
+    }
+    let s = state()
+    s.page = .Settings
+    s.topic = .About
+    let w = scene(s, W, 1400.0)
+    assert click(mut w, mut s, form_id(.About).child("license_text").child("owner").child("copy").child("action"))
+    assert s.copied == "license"
 }

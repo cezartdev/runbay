@@ -15,7 +15,8 @@ pub enum Verb { Start, Stop, Restart, Delete, Pause, Resume }
 pub enum Query {
     Containers
     Samples(Vec<str>)
-    Logs(str)
+    Logs { key: str, ids: Vec<str>, names: Vec<str> }
+    Inspect { key: str, id: str }
     Images
     Volumes
     Info
@@ -32,8 +33,14 @@ pub enum Outcome {
     Changed
     Containers(Vec<Container>)
     Samples(Vec<Sample>)
-    Logs { id: str, lines: Vec<str> }
-    LogsFailed { id: str, error: DockerError }
+    Logs { key: str, lines: Vec<str>, who: Vec<u64>, names: Vec<str> }
+    LogsFailed { key: str, error: DockerError }
+    Inspected { key: str, lines: Vec<str>, mounts: Vec<Mount> }
+    InspectFailed { key: str, error: DockerError }
+    Builds(Vec<Build>)
+    BuildsFailed(CliError)
+    TerminalFailed
+    LatestVersion(Option<str>)
     Images { all: Vec<Image>, images_size: u64 }
     Volumes(Vec<Volume>)
     Info(Engine)
@@ -60,7 +67,7 @@ pub struct DockerSession {
     pub hwnd: std.sync.Atomic<u64>
 }
 
-priv fn DockerSession.names(session: DockerSession) -> Vec<str> { if !session.docker_host_forced && session.use_own_engine.load(.Acquire) == 1 { [engine.PIPE.clone()] } else { session.pipes.clone() } }
+fn DockerSession.names(session: DockerSession) -> Vec<str> { if !session.docker_host_forced && session.use_own_engine.load(.Acquire) == 1 { [engine.PIPE.clone()] } else { session.pipes.clone() } }
 
 pub fn DockerSession.switch_engine(session: DockerSession, own: bool) needs { sys.Win32 } {
     let want: u64 = if own { 1 } else { 0 }
@@ -129,9 +136,20 @@ priv fn run_query(pipes: Vec<str>, q: Query, mut starts: Vec<Start>) -> Outcome 
             }
             .Samples(all)
         }
-        .Logs(id) => {
-            let r = pipe.call(pipes, "GET", "/containers/$id/logs?stdout=1&stderr=1&tail=$LOG_TAIL")?
-            if r.ok() { .Logs { id: id.clone(), lines: read_logs(r.body, r.raw_stream) } } else { .LogsFailed { id: id.clone(), error: read_error(r) } }
+        .Logs { key, ids, names } => {
+            let parts: Vec<Vec<str>> = []
+            for id in ids {
+                let r = pipe.call(pipes, "GET", "/containers/$id/logs?stdout=1&stderr=1&tail=$LOG_TAIL${if names.is_empty() { "" } else { "&timestamps=1" }}")?
+                if r.ok() { parts.push(read_logs(r.body, r.raw_stream)) } else if names.is_empty() { return .LogsFailed { key: key.clone(), error: read_error(r) } } else { parts.push([]) }
+            }
+            if names.is_empty() { return .Logs { key: key.clone(), lines: parts[0].clone(), who: [], names: [] } }
+            let (lines, who) = merge_logs(parts, LOG_TAIL * 2)
+            .Logs { key: key.clone(), lines, who, names: names.clone() }
+        }
+        .Inspect { key, id } => {
+            let r = pipe.call(pipes, "GET", "/containers/$id/json")?
+            if !r.ok() { return .InspectFailed { key: key.clone(), error: read_error(r) } }
+            .Inspected { key: key.clone(), lines: json_lines(r.body), mounts: (try read_mounts(r.body)).ok() ?? [] }
         }
         .Images => {
             let r = pipe.call(pipes, "GET", "/system/df?type=image")?

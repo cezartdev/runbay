@@ -1,14 +1,21 @@
-/// The floating panel: a small window with the usage of each container, which replaces the main window and
-/// can stay on top of the others.
+/// The floating panel: a small window with a summary of the containers, images, volumes and builds, one tab for
+/// each. It replaces the main window and can stay on top of the others.
+///
+/// The height depends on how many containers there are and not on the open tab, so that the window keeps its
+/// size while going from one to another.
 ///
 /// Usage bars move in steps of 5 %; animating every tenth would keep the window drawing all the time.
 namespace runbay
 
-pub const MINI_W: f32 = 320.0
+pub const MINI_W: f32 = 340.0
 const MINI_HEAD: f32 = 42.0
+const MINI_TABS: f32 = 32.0
+const MINI_TAB_PAD: f32 = 3.0
+const MINI_PAD: f32 = 10.0
 const MINI_CARDS: f32 = 62.0
 const MINI_ROW: f32 = 46.0
 const MINI_NOTICE: f32 = 40.0
+pub const MINI_FEWEST_ROWS: u64 = 4
 const MINI_ROWS: u64 = 7
 const MINI_WAITING: f32 = 184.0
 const MINI_STOPPED: f32 = 178.0
@@ -16,8 +23,8 @@ const MINI_STOPPED: f32 = 178.0
 pub fn mini_height(s: State) -> f32 {
     let extra = if s.notice.is_empty() { 0.0 } else { MINI_NOTICE }
     if !(s.docker_status is .Up) { return MINI_HEAD + (if s.is_waiting() { MINI_WAITING } else { MINI_STOPPED }) + extra }
-    let rows = std.num.max(std.num.min(s.containers.len(), MINI_ROWS), 1)
-    MINI_HEAD + MINI_CARDS + 20.0 + rows.to_f32() * MINI_ROW + 6.0 + extra
+    let rows = std.num.max(std.num.min(s.containers.len(), MINI_ROWS), MINI_FEWEST_ROWS)
+    MINI_HEAD + MINI_PAD + MINI_TABS + MINI_CARDS + MINI_PAD * 2.0 + rows.to_f32() * MINI_ROW + 6.0 + extra
 }
 
 pub fn draw_mini(s: State, mut v: ui.View<Msg>) {
@@ -33,31 +40,136 @@ pub fn draw_mini(s: State, mut v: ui.View<Msg>) {
             }
         }
         if !(s.docker_status is .Up) { offline(s, MINI_W - 40.0, 80.0, p, mut v); return }
-        let now = s.total_usage()
-        let half = (MINI_W - 10.0 * 3.0) / 2.0
-        v.row("cards", ui.Box { h: .Fixed(MINI_CARDS + 20.0), gap: 10.0, pad: ui.Insets.all(10.0) }) { mut v =>
-            load_card(s, mut v, "cpu", "CPU", cpu_text(now.cpu), "", cpu_series(s), 5.0, p.accent, p.accent_wash, half, MINI_CARDS, 0.0, p)
-            load_card(s, mut v, "mem", s.t("Memoria", "Memory"), size_text(now.mem), "", mem_series_mb(s), 64.0, p.second, p.second_wash, half, MINI_CARDS, 0.0, p)
-        }
-        if s.containers.is_empty() {
-            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => look.plain_text(mut v, "text", s.t("Todavía no hay contenedores.", "There are no containers yet."), 12.5, ui.FACE_REGULAR, p.muted) }
+        mini_tabs(s, p, mut v)
+        v.row("cards", ui.Box { h: .Fixed(MINI_CARDS + MINI_PAD * 2.0), gap: MINI_PAD, pad: ui.Insets.all(MINI_PAD) }) { mut v => mini_cards(s, p, mut v) }
+        let empty = mini_empty_text(s)
+        if !empty.is_empty() {
+            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => look.centered_text(mut v, "text", empty, 12.5, ui.FACE_REGULAR, p.muted, MINI_W - 40.0) }
             return
         }
-        v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
-            for c in s.containers { if c.is_active() { mini_row(s, c, p, mut v) } }
-            for c in s.containers { if !c.is_active() { mini_row(s, c, p, mut v) } }
+        v.scroll("rows_${s.panel_page.key()}", ui.Box { h: .Fill }) { mut v => match s.panel_page {
+            .Images => for used in [true, false] { for i in s.images { if s.image_users(i).is_empty() != used { image_line(s, i, used, p, mut v) } } }
+            .Volumes => for used in [true, false] { for x in s.volumes { if s.volume_users(x).is_empty() != used { volume_line(s, x, p, mut v) } } }
+            .Builds => for b in s.builds { build_line(s, b, p, mut v) }
+            _ => for active in [true, false] { for c in s.containers { if c.is_active() == active { mini_row(s, c, p, mut v) } } }
+        } }
+    }
+}
+
+priv fn mini_empty_text(s: State) -> str {
+    match s.panel_page {
+        .Images => if !s.images.is_empty() { "" } else if s.images_feed.ready { s.t("Todavía no hay imágenes.", "There are no images yet.") } else { s.t("Leyendo las imágenes…", "Reading images…") }
+        .Volumes => if !s.volumes.is_empty() { "" } else if s.volumes_feed.ready { s.t("Todavía no hay volúmenes.", "There are no volumes yet.") } else { s.t("Leyendo los volúmenes…", "Reading volumes…") }
+        .Builds => if !s.builds.is_empty() { "" } else if s.builds_error is .Some(why) { why.text(s.lang) } else if s.builds_feed.ready { s.t("Todavía no hay compilaciones.", "There are no builds yet.") } else { s.t("Leyendo las compilaciones…", "Reading builds…") }
+        _ => if s.containers.is_empty() { s.t("Todavía no hay contenedores.", "There are no containers yet.") } else { "" }
+    }
+}
+
+fn mini_tabs(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let font = ui.Font.sized(MINI_TAB_TEXT, ui.FACE_SEMIBOLD)
+    let room = MINI_W - (MINI_PAD + MINI_TAB_PAD) * 2.0
+    let words = [v.measure_text(page_name(s, page), font) for page in LIST_PAGES]
+    let spare = room
+    for one in words { spare -= one }
+    let side = std.num.max(spare / LIST_PAGES.len().to_f32(), 0.0)
+    let edges: Vec<f32> = [0.0]
+    let far: f32 = 0.0
+    for one in words { far += one + side; edges.push(std.f32.floor(far + 0.5)) }
+    let picked = page_index(s.panel_page)
+    let high = MINI_TABS - MINI_TAB_PAD * 2.0
+    v.row("tabs", ui.Box { h: .Fixed(MINI_TABS + MINI_PAD), pad: ui.Insets { left: MINI_PAD, top: MINI_PAD, right: MINI_PAD } }) { mut v =>
+        let track = ui.Style { bg: .Some(p.side), radius: 10.0, border_w: 1.0, border: .Some(p.line) }
+        v.stack("track", ui.Box { h: .Fixed(MINI_TABS), pad: ui.Insets.all(MINI_TAB_PAD), style: v.style(track) }) { mut v =>
+            let from = v.spring("from", edges[picked], motion.SNAP)
+            let to = v.spring("to", edges[picked + 1], motion.SNAP)
+            v.row("pick", ui.Box { h: .Fixed(high) }) { mut v =>
+                v.spacer("before", .Fixed(from), .Fixed(1.0))
+                v.rect("back", ui.Box { w: .Fixed(std.num.max(to - from, 1.0)), h: .Fixed(high), style: v.style(ui.Style { bg: .Some(p.nav), radius: 8.0, border_w: 1.0, border: .Some(p.accent.with_alpha(0.35)) }) })
+                v.decorative()
+            }
+            v.row("items", ui.Box { h: .Fixed(high) }) { mut v =>
+                for i in 0..LIST_PAGES.len() {
+                    let page = LIST_PAGES[i]
+                    mini_tab(mut v, page.key(), page_name(s, page), i == picked, edges[i + 1] - edges[i], high, p, .ShowPanelPage(page))
+                }
+            }
+        }
+    }
+}
+
+const MINI_TAB_TEXT: f32 = 12.0
+
+fn mini_tab(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: f32, h: f32, p: look.Palette, move msg: Msg) {
+    let clear = p.side.with_alpha(0.0)
+    let st = ui.Style {
+        font: ui.Font.sized(MINI_TAB_TEXT, ui.FACE_SEMIBOLD), color: .Some(if on { p.nav_text } else { p.muted }), hover_color: .Some(if on { p.nav_text } else { p.text })
+        bg: .Some(clear), hover_bg: .Some(clear), pressed_bg: .Some(clear), radius: 8.0, transition: .Snap
+        pad: look.label_pad(mut v, label, MINI_TAB_TEXT, ui.FACE_SEMIBOLD, .Fixed(w), h, 0.0)
+    }
+    v.button_box(key, label, .Fixed(w), .Fixed(h), v.style(st), move msg)
+    v.describe(if on { ui.SELECTED } else { 0 }, "")
+}
+
+fn mini_cards(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let half = (MINI_W - MINI_PAD * 3.0) / 2.0
+    let on_disk = s.t("En disco", "On disk")
+    let in_use = s.t("En uso", "In use")
+    match s.panel_page {
+        .Images => {
+            let used = s.used_images_size()
+            count_card(mut v, "disk", on_disk, disk_text(s.images_size), "", .None, p.accent, half, p)
+            count_card(mut v, "used", in_use, disk_text(used), "", part_of(used, s.images_size), p.second, half, p)
+        }
+        .Volumes => {
+            let (size, used): (u64, u64) = (0, 0)
+            for x in s.volumes { size += x.size ?? 0; if !s.volume_users(x).is_empty() { used += 1 } }
+            count_card(mut v, "disk", on_disk, disk_text(size), "", .None, p.accent, half, p)
+            count_card(mut v, "used", in_use, "$used", s.t("de ${s.volumes.len()}", "of ${s.volumes.len()}"), part_of(used, s.volumes.len()), p.second, half, p)
+        }
+        .Builds => {
+            let (done, failed): (u64, u64) = (0, 0)
+            for b in s.builds { if b.phase is .Done { done += 1 }; if b.phase is .Failed { failed += 1 } }
+            let all = s.builds.len()
+            count_card(mut v, "done", s.t("Terminadas", "Completed"), "$done", s.t("de $all", "of $all"), part_of(done, all), p.accent, half, p)
+            count_card(mut v, "failed", s.t("Con errores", "Failed"), "$failed", s.t("de $all", "of $all"), part_of(failed, all), p.bad, half, p)
+        }
+        _ => {
+            let now = s.total_usage()
+            load_card(s, mut v, "cpu", "CPU", cpu_text(now.cpu), "", s.history, 5.0, p.accent, p.accent_wash, half, MINI_CARDS, 0.0, p)
+            load_card(s, mut v, "mem", s.t("Memoria", "Memory"), size_text(now.mem), "", s.history, 64.0, p.second, p.second_wash, half, MINI_CARDS, 0.0, p)
+        }
+    }
+}
+
+priv fn part_of(some: u64, all: u64) -> Option<f32> { if all == 0 { .None } else { .Some(some.to_f32() / all.to_f32()) } }
+
+fn count_card(mut v: ui.View<Msg>, key: str, label: str, value: str, of: str, part: Option<f32>, ink: ui.Color, w: f32, p: look.Palette) {
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(MINI_CARDS), style: v.style(look.panel_style(p)) }) { mut v =>
+        v.col("text", ui.Box { gap: 1.0, pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
+            look.plain_text(mut v, "label", label, 12.0, ui.FACE_REGULAR, p.muted)
+            v.row("now", ui.Box { gap: 6.0, align: .End }) { mut v =>
+                look.plain_text(mut v, "value", value, 17.0, ui.FACE_SEMIBOLD, p.text)
+                if !of.is_empty() { look.plain_text(mut v, "of", of, 12.0, ui.FACE_REGULAR, p.muted) }
+            }
+        }
+        if part is .Some(n) {
+            v.col("level", ui.Box { pad: ui.Insets { left: 16.0, top: MINI_CARDS - 11.0 } }) { mut v => look.proportion_bar(mut v, "bar", v.spring("part", n, motion.REFLOW), w - 32.0, 3.0, ink, p) }
         }
     }
 }
 
 fn mini_head(s: State, p: look.Palette, mut v: ui.View<Msg>) {
-    let up: u64 = 0
-    for c in s.containers { if c.is_active() { up += 1 } }
     v.row("head", ui.Box { h: .Fixed(MINI_HEAD), gap: 2.0, align: .Center, pad: ui.Insets { left: 14.0, right: 6.0 }, style: v.style(ui.Style { bg: .Some(p.side) }) }) { mut v =>
         status_dot(mut v, if s.docker_status is .Up { .Some(p.good) } else { .Some(p.bad) }, p)
         v.spacer("gap", .Fixed(6.0), .Fixed(1.0))
-        look.plain_text(mut v, "title", if s.docker_status is .Up { s.t("$up en ejecución", "$up running") } else { "Docker" }, 13.0, ui.FACE_SEMIBOLD, p.text)
+        look.plain_text(mut v, "title", mini_title(s), 13.0, ui.FACE_SEMIBOLD, p.text)
         v.space()
+        if s.newer_version() is .Some(version) {
+            v.stack("update", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0) }) { mut v =>
+                look.icon_button(mut v, "button", update_name(s, version), "", 30.0, p.accent, p, .ShowUpdate)
+                update_mark(mut v, "mark", 30.0, 30.0, p)
+            }
+        }
         look.icon_button(mut v, "open", s.t("Volver a la ventana grande", "Back to the full window"), look.ICON_EXPAND, 30.0, p.muted, p, .SwapWindow)
         look.icon_button(mut v, "pin", if s.prefs.pinned { s.t("Dejar de fijar", "Unpin") } else { s.t("Fijar encima de las demás ventanas", "Keep above other windows") }, if s.prefs.pinned { look.ICON_PINNED } else { look.ICON_PIN }, 30.0, if s.prefs.pinned { p.accent } else { p.muted }, p, .TogglePin)
         v.describe(if s.prefs.pinned { ui.SELECTED } else { 0 }, "")
@@ -67,6 +179,49 @@ fn mini_head(s: State, p: look.Palette, mut v: ui.View<Msg>) {
         .Down { button, .. } => if button is .Left { .Send(.DragPanel) } else { .Pass }
         _ => .Pass
     } }
+}
+
+priv fn mini_title(s: State) -> str {
+    if !(s.docker_status is .Up) { return "Docker" }
+    match s.panel_page {
+        .Images => if s.images_feed.ready { s.t("${s.images.len()} imágenes", "${s.images.len()} images") } else { page_name(s, .Images) }
+        .Volumes => if s.volumes_feed.ready { s.t("${s.volumes.len()} volúmenes", "${s.volumes.len()} volumes") } else { page_name(s, .Volumes) }
+        .Builds => if s.builds_feed.ready { s.t("${s.builds.len()} compilaciones", "${s.builds.len()} builds") } else { page_name(s, .Builds) }
+        _ => {
+            let up: u64 = 0
+            for c in s.containers { if c.is_active() { up += 1 } }
+            s.t("$up en ejecución", "$up running")
+        }
+    }
+}
+
+fn image_line(s: State, i: Image, used: bool, p: look.Palette, mut v: ui.View<Msg>) {
+    mini_line(mut v, "i_${i.handle}", image_name(s, i), if i.tag.is_empty() { s.t("Sin etiqueta", "No tag") } else { i.tag.clone() }, disk_text(i.size), p) { mut v => status_dot(mut v, if used { .Some(p.good) } else { .None }, p) }
+}
+
+fn volume_line(s: State, x: Volume, p: look.Palette, mut v: ui.View<Msg>) {
+    let users = s.volume_users(x)
+    mini_line(mut v, "v_${x.name}", x.name, if users.is_empty() { s.t("Sin usar", "Unused") } else { std.text.join(users, ", ") }, if x.size is .Some(n) { disk_text(n) } else { "" }, p) { mut v => status_dot(mut v, if users.is_empty() { .None } else { .Some(p.good) }, p) }
+}
+
+fn build_line(s: State, b: Build, p: look.Palette, mut v: ui.View<Msg>) {
+    mini_line(mut v, "b_${b.id}", build_name(s, b), "${build_phase_text(b, s.lang)} · ${time_since(b.age, s.lang)}", took_text(b.took_ms), p) { mut v => build_mark(mut v, b, p) }
+}
+
+const MINI_MARK: f32 = 10.0
+const MINI_TAIL: f32 = 72.0
+
+fn mini_line(mut v: ui.View<Msg>, key: str, name: str, note: str, tail: str, p: look.Palette, mark: (mut ui.View<Msg>) -> ()) {
+    let room = MINI_W - 14.0 * 2.0 - MINI_MARK - MINI_TAIL - 8.0 * 2.0
+    v.row(key, ui.Box { h: .Fixed(MINI_ROW), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(p.raised.with_alpha(0.6)) }) }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed(MINI_MARK), align: .Center, justify: .Center }) { mut v => mark(mut v) }
+        v.col("body", ui.Box { w: .Fixed(room), gap: 0.0 }) { mut v =>
+            look.fitted_text(mut v, "name", name, 12.5, ui.FACE_MEDIUM, p.text, room)
+            look.fitted_text(mut v, "note", note, 11.0, ui.FACE_REGULAR, p.muted, room)
+        }
+        look.right_aligned_cell(mut v, "tail", tail, 12.0, p.text, MINI_TAIL)
+    }
+    v.on_input { move _ => .Pass }
 }
 
 fn mini_row(s: State, c: Container, p: look.Palette, mut v: ui.View<Msg>) {

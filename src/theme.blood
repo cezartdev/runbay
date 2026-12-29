@@ -7,7 +7,7 @@
 ///   where light on dark stands out much more than the opposite.
 /// - The logo is only drawn in green. For the other tones, each pixel is split into how white it is and how
 ///   dark the green under it is, and the green is replaced.
-/// - The other tones color the same grays. `Blood` has its own, warm ones, and a solid selection, after the demos
+/// - The other tones color the same grays. `Blood` has its own, warm ones, after the demos
 ///   of the Blood language.
 /// - `stop` is darker than `bad`, which is lighter in the dark theme so that text can be read.
 namespace runbay.look
@@ -42,6 +42,12 @@ pub const ICON_GENERAL: str = "\u{E9E9}"
 pub const ICON_COLORS: str = "\u{E790}"
 pub const ICON_LANGUAGE: str = "\u{F2B7}"
 pub const ICON_ENGINE: str = "\u{E950}"
+pub const ICON_ABOUT: str = "\u{E946}"
+pub const ICON_BUILDS: str = "\u{E90F}"
+pub const ICON_BACK: str = "\u{E72B}"
+pub const ICON_TERMINAL: str = "\u{E756}"
+pub const ICON_COPY: str = "\u{E8C8}"
+pub const ICON_DONE: str = "\u{E73E}"
 
 @derive(Copy, Eq, Show)
 pub enum Tone { Forest, Ocean, Iris, Ember, Cherry, Graphite, Blood }
@@ -139,7 +145,7 @@ priv fn tinted_color(hex: u32, light: bool, tone: Tone) -> ui.Color { opaque(tin
 pub fn palette(light: bool, tone: Tone) -> Palette {
     let (accent, second) = tone.inks(light)
     let (vivid, vivid_second) = tone.inks(false)
-    if tone is .Blood { return blood_palette(light, Palette { nav: opaque(if light { 0xc8152f } else { 0xe0213c }), nav_text: opaque(0xffffff), nav_icon: opaque(0xffffff), ..palette(light, .Cherry) }) }
+    if tone is .Blood { return blood_palette(light, palette(light, .Cherry)) }
     let nav = ui.Color.over_srgb(tinted_color(if light { 0xededf0 } else { 0x070708 }, light, tone), opaque(accent), 0.2)
     if light {
         return Palette {
@@ -166,12 +172,12 @@ priv fn blood_palette(light: bool, base: Palette) -> Palette {
     if light {
         return Palette {
             bg: opaque(0xf8f6f3), side: opaque(0xefebe5), raised: opaque(0xf2eee9), line: opaque(0xe6e0d8), text: opaque(0x1f1b18), muted: opaque(0x655d55)
-            primary: opaque(0x1f1b18), neutral: opaque(0xbab1a7), ..inked
+            primary: opaque(0x1f1b18), neutral: opaque(0xbab1a7), nav: ui.Color.over_srgb(opaque(0xefebe5), opaque(accent), 0.2), nav_text: opaque(0x1f1b18), nav_icon: opaque(accent), ..inked
         }
     }
     Palette {
         bg: opaque(0x191816), side: opaque(0x100f0e), panel: opaque(0x23211f), raised: opaque(0x2e2b28), line: opaque(0x38342f), text: opaque(0xf6f2ed), muted: opaque(0xaaa299)
-        primary: opaque(0xf6f2ed), primary_ink: opaque(0x191816), neutral: opaque(0x69615a), ..inked
+        primary: opaque(0xf6f2ed), primary_ink: opaque(0x191816), neutral: opaque(0x69615a), nav: ui.Color.over_srgb(opaque(0x100f0e), opaque(accent), 0.24), nav_text: opaque(0xf6f2ed), nav_icon: opaque(accent), ..inked
     }
 }
 
@@ -307,6 +313,39 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, icon: str, si
         v.button_box("action", label, .Fill, .Fill, v.style(st), move msg)
         glyph(mut v, "icon", icon, side, ink)
     }
+}
+
+pub const COPY_W: f32 = 24.0
+pub const COPY_GAP: f32 = 6.0
+
+pub fn copy_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, done: bool, on_row: Option<ui.Color>, p: Palette, move msg: Msg) {
+    v.stack(key, ui.Box { w: .Fixed(COPY_W), h: .Fixed(COPY_W) }) { mut v =>
+        let clear = p.panel.with_alpha(0.0)
+        if on_row is .Some(row) {
+            v.rect("back", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if done { row } else { clear }), hover_bg: .Some(row), inherit_hover: true, transition: .Snap }) })
+            v.decorative()
+        }
+        let (over, down) = hover_fills(p.text, p)
+        let st = ui.Style {
+            font: ui.Font.sized(0.0, 0), bg: .Some(clear), hover_bg: .Some(over), pressed_bg: .Some(down)
+            radius: 6.0, pad: ui.Insets.zero(), focus_for: v.scope_id().child("action")
+        }
+        v.button_box("action", label, .Fill, .Fill, v.style(st), move msg)
+        let ink = if done { p.accent } else if on_row is .Some(_) { p.muted.with_alpha(0.0) } else { p.muted }
+        let icon = ui.Style { font: ui.Font.sized(COPY_ICON, THIN_ICONS), color: .Some(ink), hover_color: .Some(if done { p.accent } else { p.muted }), inherit_hover: true, transition: .Snap, pad: ui.Insets.all((COPY_W - COPY_ICON) / 2.0) }
+        v.text_box("icon", if done { ICON_DONE } else { ICON_COPY }, .Fixed(COPY_W), .Fixed(COPY_W), v.style(icon))
+        v.decorative()
+    }
+}
+
+const COPY_ICON: f32 = 14.0
+
+pub fn link<Msg>(mut v: ui.View<Msg>, key: str, label: str, size: f32, face: u8, ink: ui.Color, p: Palette, move msg: Msg) {
+    let st = ui.Style {
+        font: ui.Font.sized(size, face), color: .Some(ink), hover_color: .Some(p.accent), bg: .Some(p.panel.with_alpha(0.0)), hover_bg: .Some(p.panel.with_alpha(0.0)), pressed_bg: .Some(p.panel.with_alpha(0.0))
+        transition: .Snap, pad: label_pad(mut v, label, size, face, .Hug, 24.0, 0.0)
+    }
+    v.button_box(key, label, .Hug, .Fixed(24.0), v.style(st), move msg)
 }
 
 pub fn chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: ui.Sizing, p: Palette, move msg: Msg) {

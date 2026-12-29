@@ -1,0 +1,62 @@
+/// Tests for `src/highlight.blood` and `src/updates.blood`.
+namespace runbay
+
+priv fn inked(line: str, is_json: bool, ink: Ink) -> str {
+    for layer in layers_of(line, inks_of(line, is_json), 0, line.len()) { if layer.ink == ink { return std.text.join([w.clone() for w in layer.text.split(" ") if !w.is_empty()], " ") } }
+    ""
+}
+
+test "an answer in JSON tells keys, texts and values apart" {
+    let line = "  \"State\": \"a \\\"b\\\": c\", \"Pid\": -12.5, \"Dead\": false, \"X\": null"
+    assert inked(line, true, .Second) == "\"State\" \"Pid\" \"Dead\" \"X\""
+    assert inked(line, true, .Accent) == "\"a \\\"b\\\": c\""
+    assert inked(line, true, .Warn) == "-12.5 false"
+    assert inked(line, true, .Faint) == ": , : , : , : null"
+    assert inked("\"open", true, .Accent) == "\"open"
+}
+
+test "a log line shows its date, its level, its texts and its amounts" {
+    let line = "2026-12-28 21:19:41.224 UTC [312] ERROR:  key \"a 1\" took 0.030 s, 14 buffers (0.1%) at 01a2be85-7483"
+    assert inked(line, false, .Faint) == "2026-12-28 21:19:41.224 UTC [312]"
+    assert inked(line, false, .Bad) == "ERROR"
+    assert inked(line, false, .Accent) == "\"a 1\""
+    assert inked(line, false, .Second) == "0.030 14 0.1%"
+    assert inked("[2026-12-28T21:19:41Z] ready", false, .Faint) == "[2026-12-28T21:19:41Z]"
+    assert inked("172.17.0.1 ok", false, .Faint) == ""
+}
+
+test "the level is recognized in its usual forms and not in a sentence" {
+    for (line, ink, word) in [("WARN slow", Ink.Warn, "WARN"), ("[error] x", .Bad, "error"), ("level=info msg=x", .Good, "info"), ("Error: x", .Bad, "Error"), ("{\"level\":\"error\"}", .Bad, "error"), ("x LOG:  y", .Good, "LOG")] {
+        assert inked(line, false, ink) == word
+    }
+    for line in ["finished with no error at all", "\"an ERROR: inside\"", "see the LOG for more", "terror: x"] { assert inked(line, false, .Bad) == "" && inked(line, false, .Good) == "" }
+}
+
+test "a build step shows its number, its stage and how it ended" {
+    assert inked("#10 DONE 1.1s", false, .Good) == "DONE"
+    assert inked("#10 DONE 1.1s", false, .Second) == "1.1s"
+    assert inked("#8 [dev 4/5] RUN npm install", false, .Second) == "[dev 4/5]"
+    assert inked("#8", false, .Faint) == "#8"
+}
+
+test "the layers of a line keep each character in its place" {
+    let line = "ñ ERROR \"é\" 5 http://a.io/ñ"
+    let inks = inks_of(line, false)
+    let wide = "日本 ERROR 5"
+    assert [l.text.clone() for l in layers_of(wide, inks_of(wide, false), 0, wide.len())] == [wide]
+    for layer in layers_of(line, inks, 0, line.len()) {
+        if layer.ink is .Bad { assert layer.text == "  ERROR" }
+        if layer.ink is .Accent { assert layer.text == "        \"é\"" }
+        if layer.ink is .Second { assert layer.text == "            5" }
+        assert !layer.text.contains("http")
+    }
+    assert layers_of("", [], 0, 0).is_empty()
+}
+
+test "only a higher version is an update" {
+    assert version_in("https://github.com/cezartdev/runbay/releases/tag/v0.10.2\n") == .Some("0.10.2")
+    assert version_in("https://github.com/cezartdev/runbay/releases") is .None
+    assert version_in("https://example.com/releases/tag/v1.0.0&calc") is .None
+    assert is_newer("0.10.0", "0.9.9") && is_newer("1.0.0", "0.9.9") && is_newer("0.4.1", "0.4.0")
+    assert !is_newer("0.4.0", "0.4.0") && !is_newer("0.3.9", "0.4.0") && !is_newer("beta", "0.4.0")
+}

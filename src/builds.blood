@@ -1,0 +1,181 @@
+/// The build history, and everything else that is done with the `docker` program.
+///
+/// Docker's API does not tell the history: Buildx reads it from BuildKit, so it is asked for with
+/// `docker buildx history`. The pipe of the engine in use is always given, because the context chosen for the
+/// terminal may point to another one.
+///
+/// - Each run writes to a file, which is read when it ends and then deleted. `history logs` of a build that is still running
+///   does not end, so it is cut short and what it has written so far is shown.
+/// - A terminal opens in a console of its own. It stays open if the container could not run the shell, or the
+///   reason would not be seen.
+namespace runbay
+
+@derive(Copy, Eq, Show)
+pub enum BuildPhase { Running, Done, Failed, Canceled }
+
+@derive(Eq, Show)
+pub struct Build {
+    pub id: str
+    pub name: str
+    pub phase: BuildPhase
+    pub steps: u64
+    pub cached: u64
+    pub age: i64
+    pub took_ms: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum BuildFilter { All, Running, Failed }
+
+@derive(Eq, Show)
+pub enum CliError { NoProgram, NoReply, Message(str) }
+
+pub fn CliError.text(e: CliError, l: Lang) -> str {
+    match e {
+        .NoProgram => l.t("El historial se lee con el programa docker y su complemento Buildx, y no se encontró.", "The history is read with the docker program and its Buildx plugin, and it was not found.")
+        .NoReply => l.t("El programa docker no respondió.", "The docker program did not reply.")
+        .Message(text) => text.clone()
+    }
+}
+
+pub enum CliJob {
+    Builds
+    BuildLogs { id: str, running: bool }
+    InspectBuild(str)
+    DropBuilds(Vec<str>)
+    Terminal { id: str, name: str }
+    FindUpdate
+}
+
+@derive(std.Json)
+priv struct RawBuild {
+    ref: str
+    name: Option<str>
+    status: Option<str>
+    created_at: Option<str>
+    completed_at: Option<str>
+    total_steps: Option<u64>
+    cached_steps: Option<u64>
+}
+
+const MS_NS: i64 = 1_000_000
+
+pub fn read_builds(text: str, now_ns: i64) -> Vec<Build> {
+    let out: Vec<Build> = []
+    for line in text.split("\n") {
+        if !line.starts_with("{") { continue }
+        let raw = try { std.json.decode<RawBuild>(line)? } catch { std.json.Bad { .. } => continue }
+        let parts = raw.ref.split("/")
+        let id = parts[parts.len() - 1].clone()
+        if !is_build_id(id) { continue }
+        let start = nanoseconds(raw.created_at.clone() ?? "") ?? now_ns
+        let end = nanoseconds(raw.completed_at.clone() ?? "")
+        let status = (raw.status.clone() ?? "").lower()
+        let phase: BuildPhase = if status == "error" { .Failed } else if status == "canceled" { .Canceled } else if status == "running" || end is .None { .Running } else { .Done }
+        out.push(Build {
+            id, name: raw.name.clone() ?? "", phase, steps: raw.total_steps ?? 0, cached: raw.cached_steps ?? 0
+            age: std.num.max((now_ns - start) / (MS_NS * 1000), 0), took_ms: (std.num.max((end ?? now_ns) - start, 0) / MS_NS).to_u64()
+        })
+    }
+    out
+}
+
+priv fn nanoseconds(text: str) -> Option<i64> { .Some((try std.time.parse_rfc3339(text)).ok()?.ns) }
+
+priv fn is_build_id(id: str) -> bool {
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !(b >= 'a' && b <= 'z' || b >= '0' && b <= '9') { return false }
+    }
+    !id.is_empty()
+}
+
+pub fn took_text(ms: u64) -> str {
+    if ms < 60_000 { return "${ms / 1000}.${ms % 1000 / 100} s" }
+    if ms < 3_600_000 { return "${ms / 60_000} min ${ms / 1000 % 60} s" }
+    "${ms / 3_600_000} h ${ms / 60_000 % 60} min"
+}
+
+const LIST_MS: u32 = 30_000
+const MOST_LINES: u64 = 5_000
+const UPDATE_MS: u32 = 15_000
+const LIVE_LOGS_MS: u32 = 1_500
+const NEW_CONSOLE_SHELL: str = "exec $(command -v bash || echo sh)"
+const FIRST_SHELL_ERROR: u64 = 126
+
+pub fn cli_worker(session: DockerSession, folders: installer.Folders, jobs: std.sync.Channel<CliJob>, outcomes: std.sync.Channel<Outcome>) needs { proc.Proc, sys.Win32, std.sys.Clock, std.sys.Fs } {
+    let program = ""
+    while true {
+        let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        if program.is_empty() { program = installer.docker_exe(folders) ?? "" }
+        let own = session.use_own_engine.load(.Acquire)
+        let docker = "\"$program\" -H ${docker_address(session)}"
+        let missing = program.is_empty()
+        match job {
+            .Builds => {
+                let answer = if missing { Outcome.BuildsFailed(.NoProgram) } else { match run_program("$docker buildx --builder default history ls --format json", folders, LIST_MS) {
+                    .Ok(text) => Outcome.Builds(read_builds(text, std.sys.Clock.wall().ns))
+                    .Err(why) => Outcome.BuildsFailed(why)
+                } }
+                if session.use_own_engine.load(.Acquire) == own { report(session, outcomes, move answer) }
+            }
+            .BuildLogs { id, running } => {
+                let lines = lines_of_run("$docker buildx --builder default history logs $id --progress plain", folders, if running { LIVE_LOGS_MS } else { LIST_MS })
+                report(session, outcomes, .Logs { key: build_key(id), lines, who: [], names: [] })
+            }
+            .InspectBuild(id) => report(session, outcomes, .Inspected { key: build_key(id), lines: lines_of_run("$docker buildx --builder default history inspect $id --format json", folders, LIST_MS), mounts: [] })
+            .DropBuilds(ids) => for id in ids {
+                let error: Option<DockerError> = match run_program("$docker buildx --builder default history rm $id", folders, LIST_MS) {
+                    .Ok(_) => .None
+                    .Err(why) => .Some(if why is .Message(text) { DockerError.Message(text.clone()) } else { .NoReply })
+                }
+                report(session, outcomes, .ActionFinished { id: id.clone(), verb: .Delete, error })
+            }
+            .FindUpdate => {
+                let answer = run_program("\"${folders.system}\\curl.exe\" $UPDATE_REQUEST $LATEST_URL", folders, UPDATE_MS)
+                report(session, outcomes, .LatestVersion(if answer is .Ok(address) { version_in(address) } else { .None }))
+            }
+            .Terminal { id, name } => {
+                let line = "\"${folders.system}\\cmd.exe\" /d /s /c \"title $name & $docker exec -it $id sh -c \"$NEW_CONSOLE_SHELL\" & if errorlevel $FIRST_SHELL_ERROR pause\""
+                if missing || !proc.open_console(line) { report(session, outcomes, .TerminalFailed) }
+            }
+        }
+    }
+}
+
+pub fn build_key(id: str) -> str { "b:$id" }
+
+priv fn docker_address(session: DockerSession) -> str needs { sys.Win32 } {
+    let names = session.names()
+    let name = if names.find_index({ n => pipe.is_served([n.clone()]) }) is .Some(i) { names[i].clone() } else { names[0].clone() }
+    "npipe://${name.replace("\\", "/")}"
+}
+
+priv fn output_path(folders: installer.Folders) -> str { "${folders.data}\\docker.out" }
+
+priv fn run_program(line: str, folders: installer.Folders, ms: u32) -> Result<str, CliError> needs { proc.Proc, sys.Win32, std.sys.Fs } {
+    let path = output_path(folders)
+    let code = proc.run(line, "", path, ms)
+    let text = proc.read_output(path)
+    installer.delete_file(path)
+    match code {
+        .Some(0) => .Ok(text)
+        .Some(_) => .Err(.Message(last_line(text)))
+        .None => .Err(.NoReply)
+    }
+}
+
+priv fn lines_of_run(line: str, folders: installer.Folders, ms: u32) -> Vec<str> needs { proc.Proc, sys.Win32, std.sys.Fs } {
+    let path = output_path(folders)
+    let _ = proc.run(line, "", path, ms)
+    let lines = read_logs(std.bytes.of_str(proc.read_output(path)), true)
+    installer.delete_file(path)
+    if lines.len() <= MOST_LINES { return lines }
+    [lines[i].clone() for i in lines.len() - MOST_LINES..lines.len()]
+}
+
+pub fn last_line(text: str) -> str {
+    let last = ""
+    for line in text.split("\n") { if !line.trim().is_empty() { last = line.trim().clone() } }
+    last
+}

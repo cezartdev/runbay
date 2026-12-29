@@ -6,6 +6,8 @@
 ///   dropped does not count as memory.
 /// - Docker lists each published port twice, for IPv4 and IPv6, and writes year 1 as the start time of a
 ///   container that has never been started.
+/// - Logs of several containers are asked for with their times and merged by them. A line without one follows
+///   the line before it.
 /// - Log blocks have a head of 8 bytes: the stream, three zeros and the length.
 namespace runbay
 
@@ -32,6 +34,7 @@ pub struct Container {
     pub image_id: str = ""
     pub volumes: Vec<str> = []
     pub started: Option<i64> = .None
+    pub folder: str = ""
 }
 
 @derive(Eq, Show)
@@ -64,6 +67,7 @@ priv struct RawLabels {
     @std.Json(rename: "com.docker.compose.project") project: Option<str>
     @std.Json(rename: "com.docker.compose.service") service: Option<str>
     @std.Json(rename: "com.docker.compose.depends_on") depends_on: Option<str>
+    @std.Json(rename: "com.docker.compose.project.working_dir") folder: Option<str>
 }
 
 @derive(std.Json)
@@ -96,7 +100,7 @@ pub fn read_containers(body: [u8]) -> Vec<Container> fails { std.json.Bad } {
     let out: Vec<Container> = []
     let all = std.json.decode_bytes<Vec<RawContainer>>(body)?
     for raw in move all {
-        let labels = raw.labels.clone() ?? RawLabels { project: .None, service: .None, depends_on: .None }
+        let labels = raw.labels.clone() ?? RawLabels { project: .None, service: .None, depends_on: .None, folder: .None }
         let names = raw.names.clone() ?? []
         let name = if names.is_empty() { raw.id[0..std.num.min(raw.id.len(), 12)].clone() } else { trim_slash(names[0]) }
         let ports: Vec<Port> = []
@@ -115,7 +119,7 @@ pub fn read_containers(body: [u8]) -> Vec<Container> fails { std.json.Bad } {
         out.push(Container {
             id: raw.id.clone(), service: labels.service ?? name.clone(), project: labels.project ?? "", name
             image: raw.image.clone(), phase: phase_of(raw.state), status: raw.status.clone(), ports, depends_on: first
-            image_id: short_id(raw.image_id.clone() ?? ""), volumes
+            image_id: short_id(raw.image_id.clone() ?? ""), volumes, folder: labels.folder ?? ""
         })
     }
     out.sort_by { (a: Container, b: Container) -> Ordering => container_sort_key(a).cmp(container_sort_key(b)) }
@@ -225,6 +229,33 @@ pub fn read_logs(body: [u8], raw_stream: bool) -> Vec<str> {
     for line in std.text.from_utf8_lossy(strip_ansi(text)).split("\n") { lines.push(line.clone()) }
     if !lines.is_empty() && lines[lines.len() - 1].is_empty() { lines.truncate(lines.len() - 1) }
     lines
+}
+
+priv fn split_stamp(line: str) -> (str, str) {
+    let at = line.find(" ") ?? return ("", line.clone())
+    if at < 20 || line.byte(4) != '-' || line.byte(at - 1) != 'Z' { return ("", line.clone()) }
+    (line[0..at].clone(), line[at + 1..].clone())
+}
+
+pub fn merge_logs(parts: Vec<Vec<str>>, most: u64) -> (Vec<str>, Vec<u64>) {
+    let (lines, who): (Vec<str>, Vec<u64>) = ([], [])
+    let stamps = [[split_stamp(line).0.clone() for line in part] for part in parts]
+    let next = Vec.filled<u64>(parts.len(), 0)
+    while true {
+        let first: Option<u64> = .None
+        for i in 0..parts.len() {
+            if next[i] == parts[i].len() { continue }
+            if first is .Some(k) && !(stamps[i][next[i]] < stamps[k][next[k]]) { continue }
+            first = .Some(i)
+        }
+        let .Some(i) = first else { break }
+        lines.push(split_stamp(parts[i][next[i]]).1.clone())
+        who.push(i)
+        next[i] += 1
+    }
+    if lines.len() <= most { return (lines, who) }
+    let from = lines.len() - most
+    ([lines[i].clone() for i in from..lines.len()], [who[i] for i in from..who.len()])
 }
 
 priv fn strip_ansi(raw: [u8]) -> std.bytes.Bytes {

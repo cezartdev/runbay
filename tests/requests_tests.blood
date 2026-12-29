@@ -67,3 +67,11 @@ test "a chunked body is joined, and waited for when incomplete" {
     assert complete_body(plain, std.bytes.of_str("ab")) is .None
     assert (complete_body(plain, std.bytes.of_str("abcd")) ?? []) == std.bytes.of_str("abc")
 }
+
+test "WSL paths go back to Windows, and the others are left alone" {
+    assert windows_path("/mnt/c/Users/me/app") == "C:\\Users\\me\\app"
+    assert windows_path("/run/desktop/mnt/host/d/x") == "D:\\x"
+    assert windows_path("/mnt/c") == "C:\\"
+    assert windows_path("/mnt/data/x") == "/mnt/data/x"
+    assert windows_path("/var/lib") == "/var/lib"
+}

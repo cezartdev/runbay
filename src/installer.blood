@@ -248,7 +248,7 @@ priv fn install_engine(session: runbay.DockerSession, outcomes: std.sync.Channel
     install_cli(session, outcomes, folders)?
 }
 
-priv fn delete_file(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} } }
+pub fn delete_file(path: str) needs { std.sys.Fs } { try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => {} } }
 
 fn last_line(text: str) -> str {
     let last = ""
@@ -320,7 +320,7 @@ fn last_stage(text: str) -> str {
 
 priv fn bin_dir(folders: Folders) -> str { "${folders.data}\\bin" }
 
-priv fn docker_exe(folders: Folders) -> Option<str> needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+pub fn docker_exe(folders: Folders) -> Option<str> needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
     let candidates: Vec<str> = ["${folders.desktop}\\resources\\bin\\docker.exe", "${bin_dir(folders)}\\docker.exe"]
     for path in candidates { if file_exists(path) { return .Some(path.clone()) } }
     if runbay.proc.run("where.exe docker.exe", "", "", MINUTE_MS) is .Some(0) { .Some("docker.exe") } else { .None }

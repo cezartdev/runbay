@@ -10,23 +10,33 @@ Download `Runbay-Setup.exe` from [Releases](https://github.com/cezartdev/runbay/
 
 You need 64-bit Windows 10 2004 or later, with virtualization turned on in the BIOS or UEFI. The programs are not signed, so Windows SmartScreen may warn you: "More info" › "Run anyway". ["Where the downloads come from"](#where-the-downloads-come-from) explains how to check them.
 
-**Updating**: open the new `Runbay-Setup.exe`. It closes the app, but not the containers that are running.
+**Updating**: when there is a new version, a download icon appears in the title bar and in the floating panel. It leads to the new `Runbay-Setup.exe`: open it. It closes the app, but not the containers that are running.
 
 **Uninstalling**: from Windows' "Installed apps". It stops the engine and undoes what Runbay changed in Windows: the PATH, the `docker` context, the WSL tuning and opening on sign-in. It asks whether to delete the engine too, with its containers, images and volumes. If you keep them, you will find them when you install Runbay again.
 
 ## What it does
 
-The sidebar, which can be folded down to icons, leads to three pages and the settings:
+The sidebar, which can be folded down to icons, leads to four pages and the settings:
 
 - **Containers**: grouped by Compose project, which unfolds with a click, with their status, id, image, ports, CPU, memory and last start. At the top, total usage over the last two minutes; hover over a chart to see the value at each moment.
 - **Images**: tag, size, age and which ones are used by a container.
 - **Volumes**: size, age and who uses them. They can be created here too.
+- **Builds**: what has been built with `docker build` or Compose, with its status, steps, how long it took and its logs, also while it is still running. The history is read with the `docker` command and Buildx.
+
+A click on a container opens it, with these tabs and a button that opens a terminal inside it:
+
+- **Logs**, live, with dates, levels, texts and numbers in color. Scrolling up pauses them; "Jump to end" resumes them. Links can be clicked, and one to the container itself, such as `http://localhost:8025`, opens the port published for it.
+- **Inspect**: everything Docker says about it, as `docker inspect` does.
+- **Mounts**: its volumes and folders, with the Windows path of each folder.
+- **Stats**: its CPU and memory over the last two minutes.
+
+A click on the name of a project opens it too: its containers on one side, and the logs of all of them, in order, on the other.
 
 Everything updates by itself. Also:
 
 - Starts, stops and deletes a container or a whole project, following the `depends_on` order. Deleting asks for confirmation and keeps the volumes.
 - The checkboxes in each list select several containers, images or volumes to start, pause, stop or delete them at once. A filter leaves out what it hides, and whatever is in use is kept when deleting.
-- Shows the live logs of the container you choose. Scrolling up pauses them; "Jump to end" resumes them.
+- Copies names, ids, images, tags and paths with the button that appears beside them with the mouse over the row, and whole logs with "Copy all".
 - Opens the port you click in the browser.
 - Searches by name or image, and filters what is running, in use or unused.
 - Deletes images and volumes, with confirmation. If a container uses them, it says which one and leaves them alone.
@@ -67,7 +77,7 @@ This can be turned off in "Settings › Docker", where "Open Docker Desktop" is 
 
 ## Floating panel
 
-The first button in the title bar, next to minimize, turns the main window into a small one with the CPU and memory of each container and a button to start or stop it. Drag it by its head; the pin keeps it on top of other windows. It remembers where you left it, also after closing the app; if that screen is gone, it goes back to the corner. The arrows button returns to the main window, in the same place and at the same size. One is minimized while the other is restored, with Windows' own animation.
+The first button in the title bar, next to minimize, turns the main window into a small one with four tabs that sum up the containers, with their CPU and memory and a button to start or stop each one, the images, the volumes and the builds. Drag it by its head; the pin keeps it on top of other windows. It remembers where you left it, also after closing the app; if that screen is gone, it goes back to the corner. The arrows button returns to the main window, in the same place and at the same size. One is minimized while the other is restored, with Windows' own animation.
 
 ## In the background
 
@@ -81,6 +91,7 @@ When the window or the panel is closed, the app stays open with an icon next to 
 | Appearance | Light, dark or same as Windows, and seven color tones, one of them after the demos of the Blood language. The logo, the taskbar icon and the one next to the clock follow the tone; the icon of the file and its shortcuts stay green |
 | Language | Same as Windows, Spanish or English. English if Windows is not in Spanish |
 | Docker | Choose the engine; start, restart or stop it; stop it when it is not used; tune WSL; bring what Docker Desktop has, or use it without its interface |
+| About | Version, whether to tell you when there is a new one, author, links to the code and to the releases, and the license |
 
 Changes apply at once and are saved in `%APPDATA%\Runbay\settings.json`, along with whether the sidebar is folded, the charts are expanded and the panel is pinned, the panel's position, and the order and widths of the tables. Opening on sign-in is registered in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 
@@ -88,12 +99,12 @@ Changes apply at once and are saved in `%APPDATA%\Runbay\settings.json`, along w
 
 | Key | Action |
 | --- | --- |
-| `Ctrl+1`, `Ctrl+2`, `Ctrl+3` | Containers, images, volumes |
+| `Ctrl+1` to `Ctrl+4` | Containers, images, volumes, builds |
 | `Ctrl+,` | Settings |
 | `Ctrl+F` | Search |
 | `F5` | Refresh |
-| `Esc` | Close the confirmation, clear the selection or close the logs |
-| `PgUp`, `PgDn`, `End` | Move through the logs or, if they are closed, the table (`Home` works there too) |
+| `Esc` | Close the confirmation, go back to the list or clear the selection |
+| `PgUp`, `PgDn`, `Home`, `End` | Move through the table or the logs |
 
 ## Connection
 
@@ -120,14 +131,17 @@ Each file starts with a comment about what it does and why; there are no others.
 | File | Contents |
 | --- | --- |
 | `src/pipe.blood` | HTTP client over the named pipe |
-| `src/model.blood`, `src/inventory.blood` | Containers, usage, logs, images and volumes, read from Docker's replies. No interface |
+| `src/model.blood`, `src/inventory.blood`, `src/inspect.blood` | Containers, usage, logs, images, volumes and mounts, read from Docker's replies. No interface |
+| `src/builds.blood` | What is done with the `docker` command: the build history and the terminal |
 | `src/app.blood` | State of the windows and messages |
 | `src/workers.blood` | Threads that talk to Docker |
 | `src/view.blood` | Main window: title bar, sidebar, status bar and dialogs |
-| `src/containers.blood`, `src/logs.blood`, `src/images_volumes.blood` | Pages for containers (with their logs), images and volumes |
+| `src/containers.blood`, `src/images_volumes.blood`, `src/builds_page.blood` | Pages for containers, images, volumes and builds |
+| `src/detail.blood`, `src/logs.blood`, `src/highlight.blood` | A container or a project once opened, the texts that scroll and their colors |
 | `src/table.blood`, `src/columns.blood` | Tables: scrolling, scrollbars, fixed buttons, and the order and width of the columns |
-| `src/settings.blood`, `src/prefs.blood` | Settings page, and what is saved and the languages |
-| `src/panel.blood`, `src/chart.blood`, `src/halftone.blood`, `src/theme.blood` | Floating panel, charts, the dotted ship shown while Docker starts, colors and shared pieces |
+| `src/settings.blood`, `src/about.blood`, `src/prefs.blood` | Settings page, its "About" topic, and what is saved and the languages |
+| `src/panel.blood`, `src/chart.blood`, `src/halftone.blood`, `src/anchor.blood`, `src/theme.blood` | Floating panel, charts, the dotted ship shown while Docker starts and the anchor of the update notice, colors and shared pieces |
+| `src/updates.blood` | Whether there is a newer version, its icon and its dialog |
 | `src/tray.blood`, `src/menu.blood` | The icon next to the clock and its menu |
 | `src/engine.blood`, `src/requests.blood` | Runbay's engine on the Windows side: its pipe, the data going to Linux, when it stops and when it wakes up; and the requests that have to be changed |
 | `src/installer.blood`, `src/proc.blood` | Installing the engine, starting it, copying from Docker Desktop and tuning WSL; and running programs without a window |
@@ -153,7 +167,7 @@ They do not carry a code signing certificate yet. Releases are published by the 
 
 ## Privacy
 
-Runbay collects nothing and has no accounts, statistics or automatic updates. It connects to the Internet only to install or update its engine and to get the `docker` commands when Docker Desktop is missing, from Alpine Linux, Docker and GitHub. What your containers and the `docker` command download or send is up to them.
+Runbay collects nothing and has no accounts or statistics. Once a day it asks GitHub which version is the latest, to tell you if yours is older; it downloads and installs nothing by itself, and "Settings › About" turns it off. Other than that, it connects to the Internet only to install or update its engine and to get the `docker` commands when Docker Desktop is missing, from Alpine Linux, Docker and GitHub. What your containers and the `docker` command download or send is up to them.
 
 ## License
 

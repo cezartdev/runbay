@@ -7,7 +7,7 @@ const FORM_PAD: f32 = 24.0
 const FORM_MAX: f32 = 760.0
 const FORM_GAP: f32 = 12.0
 
-pub fn SettingsTopic.key(t: SettingsTopic) -> str { match t { .General => "general", .Look => "look", .Language => "language", .Docker => "docker" } }
+pub fn SettingsTopic.key(t: SettingsTopic) -> str { match t { .General => "general", .Look => "look", .Language => "language", .Docker => "docker", .About => "about" } }
 
 fn topic_name(s: State, t: SettingsTopic) -> str {
     match t {
@@ -15,16 +15,17 @@ fn topic_name(s: State, t: SettingsTopic) -> str {
         .Look => s.t("Apariencia", "Appearance")
         .Language => s.t("Idioma", "Language")
         .Docker => "Docker"
+        .About => s.t("Acerca de", "About")
     }
 }
 
-fn topic_icon(t: SettingsTopic) -> str { match t { .General => look.ICON_GENERAL, .Look => look.ICON_COLORS, .Language => look.ICON_LANGUAGE, .Docker => look.ICON_ENGINE } }
+fn topic_icon(t: SettingsTopic) -> str { match t { .General => look.ICON_GENERAL, .Look => look.ICON_COLORS, .Language => look.ICON_LANGUAGE, .Docker => look.ICON_ENGINE, .About => look.ICON_ABOUT } }
 
 fn settings_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
     page_head(mut v, page_name(s, .Settings), "", p) { mut v => v.spacer("none", .Fixed(1.0), .Fixed(1.0)) }
     v.row("body", ui.Box { h: .Fixed(h - PAGE_HEAD_H - GAP), gap: GAP }) { mut v =>
         v.col("topics", ui.Box { w: .Fixed(TOPICS_W), h: .Fill, gap: 4.0 }) { mut v =>
-            for t in [SettingsTopic.General, .Look, .Language, .Docker] {
+            for t in [SettingsTopic.General, .Look, .Language, .Docker, .About] {
                 let on = s.topic == t
                 let fill = if p.light { p.line } else { p.raised }
                 let bg = if on { fill } else { p.bg.with_alpha(0.0) }
@@ -48,6 +49,7 @@ fn settings_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>)
                         .Look => look_form(s, form_w, p, mut v)
                         .Language => language_form(s, form_w, p, mut v)
                         .Docker => docker_form(s, form_w, p, mut v)
+                        .About => about_form(s, form_w, p, mut v)
                     }
                 }
             }

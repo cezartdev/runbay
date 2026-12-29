@@ -10,24 +10,23 @@
 ///   column is painted twice or left empty.
 namespace runbay
 
-fn cpu_series(s: State) -> Vec<f32> { [x.cpu for x in s.history] }
+const MB: u64 = 1024 * 1024
 
-fn mem_series_mb(s: State) -> Vec<f32> { [(x.mem / (1024 * 1024)).to_f32() for x in s.history] }
-
-fn load_card(s: State, mut v: ui.View<Msg>, key: str, label: str, value: str, of: str, line: Vec<f32>, min_peak: f32, ink: ui.Color, wash: ui.Color, w: f32, h: f32, grow: f32, p: look.Palette) {
+fn load_card(s: State, mut v: ui.View<Msg>, key: str, label: str, value: str, of: str, points: Vec<TotalUsage>, min_peak: f32, ink: ui.Color, wash: ui.Color, w: f32, h: f32, grow: f32, p: look.Palette) {
     let st = v.style(ui.Style { clip_children: true, ..look.panel_style(p) })
     let mem = key == "mem"
+    let line = [if mem { (x.mem / MB).to_f32() } else { x.cpu } for x in points]
     let left = std.f32.floor(w * 0.46 * (1.0 - grow) + 2.0 * grow)
     let top = std.f32.floor(14.0 + 46.0 * grow)
     let r = ui.Rect.new(left, top, w - left - 2.0, std.f32.floor(h) - top - 7.0)
-    let seen: Option<u64> = if s.chart_hover is .Some(q) && q.mem == mem { nearest_sample(q.x, r, s.history.len()) } else { .None }
+    let seen: Option<u64> = if s.chart_hover is .Some(q) && q.mem == mem { nearest_sample(q.x, r, points.len()) } else { .None }
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
         let dots = draw_curve(mut v, line, min_peak, ui.Size { w, h }, r, ink, wash, p.light)
         v.describe_image("$label: $value $of")
         let (title, text, tail) = (label.clone(), value.clone(), of.clone())
         if seen is .Some(i) {
-            let one = s.history[i]
-            let dot = dots[HISTORY_LEN - s.history.len() + i]
+            let one = points[i]
+            let dot = dots[HISTORY_LEN - points.len() + i]
             let was = if mem { size_text(one.mem) } else { cpu_text(one.cpu) }
             hover_marker(mut v, dot, ui.Size { w, h }, r, ink, p)
             if grow > 0.5 { hover_bubble(mut v, dot, w, clock_text(one.at), was, ink, p) } else { title = clock_text(one.at); text = was; tail = "" }
