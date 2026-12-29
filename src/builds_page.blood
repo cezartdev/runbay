@@ -1,0 +1,83 @@
+/// The builds page: the history that BuildKit keeps, and one build with its logs.
+namespace runbay
+
+fn builds_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    page_head(mut v, page_name(s, .Builds), if s.builds_feed.ready { s.t("${s.builds.len()} en el historial", "${s.builds.len()} in the history") } else { "" }, p) { _ => }
+    v.row("tools", ui.Box { h: .Fixed(TOOLBAR_H), gap: 8.0, align: .Center }) { mut v =>
+        search(s, s.t("Buscar por nombre o id", "Search by name or id"), p, mut v)
+        look.chip(mut v, "all", s.t("Todas", "All"), s.build_filter is .All, .Hug, p, .ShowBuilds(.All))
+        look.chip(mut v, "running", s.t("En curso", "Active"), s.build_filter is .Running, .Hug, p, .ShowBuilds(.Running))
+        look.chip(mut v, "failed", s.t("Con errores", "Failed"), s.build_filter is .Failed, .Hug, p, .ShowBuilds(.Failed))
+        selection_bar(s, p, mut v)
+    }
+    let shown = s.sorted_builds()
+    let empty = if s.builds_error is .Some(why) { why.text(s.lang) }
+        else if !s.builds_feed.ready { s.t("Leyendo las compilaciones…", "Reading builds…") }
+        else if s.builds.is_empty() { s.t("Todavía no hay compilaciones. Aparecen aquí al usar docker build o docker compose build.", "There are no builds yet. They show up here when you use docker build or docker compose build.") }
+        else { s.t("Ninguna compilación coincide con el filtro.", "No build matches the filter.") }
+    let cols = Page.Builds.columns()
+    let n = RowSummary { shown: shown.len(), all: s.builds.len(), total: shown.len().to_f32() * LIBRARY_ROW, empty }
+    table(s, mut v, w, std.num.max(h - PAGE_HEAD_H - TOOLBAR_H - GAP * 2.0, 120.0), n, ROW_BUTTON, p) { mut v, g, _ =>
+        for b in shown {
+            let ids: Vec<str> = [b.id.clone()]
+            let state = s.checkbox_of(ids)
+            let name = build_name(s, b)
+            let back = library_row_colors(state is .On, p)
+            table_row(mut v, "b_${b.id}", LIBRARY_ROW, back) { mut v =>
+                row_cells(mut v, g, cols, { mut v =>
+                    look.checkbox(mut v, "tick", s.t("Elegir $name", "Select $name"), state, p, .Select { ids: ids.clone(), on: !(state is .On) })
+                    v.row("mark", ui.Box { w: .Fixed(STATUS_DOT_W), align: .Center, justify: .Center }) { mut v => build_mark(mut v, b, p) }
+                }) { mut v, col, cw, _ => match col {
+                    .Status => look.fitted_cell(mut v, "status", build_phase_text(b, s.lang), 12.5, ui.FACE_REGULAR, if b.phase is .Failed { p.bad } else { p.text }, cw)
+                    .Id => copy_cell(s, mut v, "id", short_id(b.id), b.id, b.id, 12.0, ui.FACE_MONO, p.muted, cw, back.hovered, p)
+                    .Steps => look.fitted_cell(mut v, "steps", steps_text(b, s.lang), 12.5, ui.FACE_REGULAR, p.muted, cw)
+                    .Took => look.right_aligned_cell(mut v, "took", took_text(b.took_ms), 12.5, p.text, cw)
+                    .Age => look.fitted_cell(mut v, "age", time_since(b.age, s.lang), 12.5, ui.FACE_REGULAR, p.muted, cw)
+                    _ => if b.name.is_empty() { look.fitted_cell(mut v, "name", name, 13.5, ui.FACE_MEDIUM, p.muted, cw) } else { copy_cell(s, mut v, "name", name, name, b.id, 13.5, ui.FACE_MEDIUM, p.text, cw, back.hovered, p) }
+                } }
+                pinned_actions(mut v, g, back, p) { mut v => delete_button(s, b.id, name, true, .Builds([b.id.clone()]), p, mut v) }
+            }
+            v.on_click(.OpenBuild(b.id.clone()))
+        }
+    }
+}
+
+fn build_name(s: State, b: Build) -> str { if b.name.is_empty() { s.t("Sin nombre", "Untitled") } else { b.name.clone() } }
+
+priv fn build_ink(b: Build, p: look.Palette) -> Option<ui.Color> { match b.phase { .Done => .Some(p.good), .Failed => .Some(p.bad), .Running => .Some(p.warn), .Canceled => .None } }
+
+fn build_mark(mut v: ui.View<Msg>, b: Build, p: look.Palette) { if b.phase is .Running { ui.kit.spinner(mut v, "busy", 10.0, p.accent) } else { status_dot(mut v, build_ink(b, p), p) } }
+
+fn build_phase_text(b: Build, l: Lang) -> str {
+    match b.phase {
+        .Running => l.t("En curso", "Running")
+        .Done => l.t("Terminada", "Completed")
+        .Failed => l.t("Con errores", "Failed")
+        .Canceled => l.t("Cancelada", "Canceled")
+    }
+}
+
+fn steps_text(b: Build, l: Lang) -> str { if b.steps == 0 { "" } else if b.cached == 0 { "${b.steps}" } else { l.t("${b.steps} (${b.cached} en caché)", "${b.steps} (${b.cached} cached)") } }
+
+fn build_detail(s: State, b: Build, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    detail_head(s, mut v, build_ink(b, p), build_name(s, b), b.name, w * 0.5, p) { mut v =>
+        if b.phase is .Running { ui.kit.spinner(mut v, "busy", 12.0, p.accent) }
+        look.plain_text(mut v, "status", build_phase_text(b, s.lang), 13.0, ui.FACE_REGULAR, if b.phase is .Failed { p.bad } else { p.muted })
+        delete_button(s, b.id, build_name(s, b), true, .Builds([b.id.clone()]), p, mut v)
+    }
+    v.row("facts", ui.Box { h: .Fixed(FACTS_H), align: .Center, gap: 18.0, pad: ui.Insets { left: 44.0 } }) { mut v =>
+        fact(s, mut v, "id", b.id, b.id, ui.FACE_MONO, 240.0, p)
+        look.plain_text(mut v, "took", took_text(b.took_ms), 12.5, ui.FACE_REGULAR, p.muted)
+        if b.steps > 0 { look.plain_text(mut v, "steps", s.t("Pasos: ${steps_text(b, s.lang)}", "Steps: ${steps_text(b, s.lang)}"), 12.5, ui.FACE_REGULAR, p.muted) }
+        look.plain_text(mut v, "age", time_since(b.age, s.lang), 12.5, ui.FACE_REGULAR, p.muted)
+    }
+    v.row("tabs", ui.Box { h: .Fixed(TOOLBAR_H), gap: 8.0, align: .Center }) { mut v =>
+        tab_chip(s, mut v, "logs", "Logs", .Logs, p)
+        tab_chip(s, mut v, "inspect", s.t("Inspeccionar", "Inspect"), .Inspect, p)
+        pane_head(s, if s.tab is .Logs { live_note(s, b.phase is .Running) } else { "" }, p, mut v)
+    }
+    let room = std.num.max(h - PAGE_HEAD_H - FACTS_H - TOOLBAR_H - GAP * 3.0, 160.0)
+    let logs = s.tab is .Logs
+    let empty = if !logs || !s.logs_ready { reading_text(s) } else { s.t("No quedan logs de esta compilación.", "There are no logs left of this build.") }
+    detail_card(mut v, w, room, p) { mut v => if logs { text_pane(s, s.logs, true, empty, w - 2.0, room - 2.0, p, mut v) } else { text_pane(s, s.inspected, false, empty, w - 2.0, room - 2.0, p, mut v) } }
+}

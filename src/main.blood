@@ -42,6 +42,7 @@ pub fn main() -> u8 {
         let outcomes = std.sync.Channel.unbounded<Outcome>()
         let asks = std.sync.Channel.unbounded<tray.TrayRequest>()
         let chores = std.sync.Channel.unbounded<installer.Job>()
+        let commands = std.sync.Channel.unbounded<CliJob>()
         let _ = chores.send(.Survey)
         let folders = installer.folders()
         let ui_closer = desktop.new_closer()
@@ -54,7 +55,8 @@ pub fn main() -> u8 {
             let icon = fork { tray.run(corner, asks, desk.hwnd) }
             let closer = fork { desktop.run(ui_closer) }
             let hand = fork { installer.setup_worker(desk, folders, chores, outcomes) }
-            code = window(desk, corner, ui_closer, queries, actions, outcomes, asks, chores)
+            let cli = fork { cli_worker(desk, folders, commands, outcomes) }
+            code = window(desk, corner, ui_closer, queries, actions, outcomes, asks, chores, commands)
             tray.remove_icon(corner)
             actions.close()
             actor_a.join_ok()
@@ -67,12 +69,15 @@ pub fn main() -> u8 {
             closer.join_ok()
             chores.close()
             hand.join_ok()
+            commands.close()
+            cli.join_ok()
         }
         std.sync.Channel.release(move queries)
         std.sync.Channel.release(move actions)
         std.sync.Channel.release(move outcomes)
         std.sync.Channel.release(move asks)
         std.sync.Channel.release(move chores)
+        std.sync.Channel.release(move commands)
     }
     code
 }
@@ -146,7 +151,7 @@ const FRAME_MS: i64 = 16
 const SWAP_WARMUP_FRAMES: u64 = 3
 
 priv fn window(
-    desk: DockerSession, corner: tray.TrayIcon, ui_closer: desktop.UiCloser, queries: std.sync.Channel<Query>, actions: std.sync.Channel<Action>, outcomes: std.sync.Channel<Outcome>, asks: std.sync.Channel<tray.TrayRequest>, chores: std.sync.Channel<installer.Job>
+    desk: DockerSession, corner: tray.TrayIcon, ui_closer: desktop.UiCloser, queries: std.sync.Channel<Query>, actions: std.sync.Channel<Action>, outcomes: std.sync.Channel<Outcome>, asks: std.sync.Channel<tray.TrayRequest>, chores: std.sync.Channel<installer.Job>, commands: std.sync.Channel<CliJob>
 ) -> u8 needs { ui.WindowHost, sys.Win32, tray.Shell, morph.Dwm, desktop.Kernel, std.sys.Clock, std.sys.Env, std.sys.Fs } {
     let s = State { prefs: load_prefs(), system_light: sys.is_light_theme(), system_lang: if sys.is_windows_in_spanish() { .Es } else { .En }, autostart: sys.autostart(), docker_host_forced: desk.docker_host_forced }
     s.apply_prefs()
@@ -158,6 +163,7 @@ priv fn window(
     let mini_at = sys.ScreenPoint { x: 0, y: 0 }
     let moved = false
     let title_bar_w: f32 = 0.0
+    let title_buttons: f32 = 0.0
     let main_placement: Option<Vec<u32>> = .None
     let logo_side: u64 = 0
     let logo_tone: Option<look.Tone> = .None
@@ -205,7 +211,7 @@ priv fn window(
             shell.on_close(.CloseMenu)
         }
         shell.every("clock", std.time.seconds(1), .Tick)
-        if s.shows_waiting() && is_any_window_visible(handles) && sys.wants_animation() { shell.every("frame", std.time.millis(FRAME_MS), .NextFrame) }
+        if s.shows_dots() && is_any_window_visible(handles) && sys.wants_animation() { shell.every("frame", std.time.millis(FRAME_MS), .NextFrame) }
     }, { id, s, mut v =>
         opened = true
         match id {
@@ -215,9 +221,10 @@ priv fn window(
                     if hwnd != 0 { if s.swapping_windows { sys.make_transparent(hwnd) }; sys.set_up_main(hwnd); handles.main.store(hwnd, .Relaxed); title_bar_w = 0.0; main_just_opened = true }
                 }
                 let main = handles.main.load(.Relaxed)
-                if main != 0 && title_bar_w != v.vp().w {
+                if main != 0 && (title_bar_w != v.vp().w || title_buttons != title_buttons_w(s)) {
                     title_bar_w = v.vp().w
-                    sys.title_bar(main, title_bar_w, TITLE_BAR_H, TITLE_BUTTON_W)
+                    title_buttons = title_buttons_w(s)
+                    sys.title_bar(main, title_bar_w, TITLE_BAR_H, title_buttons)
                 }
                 draw_main(s, mut v)
             }
@@ -309,12 +316,21 @@ priv fn window(
         wear_logo(mut main_badge, handles.main.load(.Relaxed), tone)
         wear_logo(mut mini_badge, handles.mini.load(.Relaxed), tone)
         if side != logo_side || logo_tone != .Some(tone) {
-            let before = if side == logo_side { s.logo ?? ui.ImageId.none() } else { ui.ImageId.none() }
+            let same = side == logo_side
+            let before = (if same { s.logo ?? ui.ImageId.none() } else { ui.ImageId.none() }, if same { s.about_logo ?? ui.ImageId.none() } else { ui.ImageId.none() })
             logo_side = side
             logo_tone = .Some(tone)
             s.logo = .None
+            s.about_logo = .None
+            let far = if shown == 0 { 0 } else { sys.points_to_pixels(shown, ABOUT_LOGO) }
             let pixels: Vec<u8> = if side == 0 { [] } else { logo_pixels(side, tone) }
-            if !pixels.is_empty() { let _ = runner.with_window(Win.Main) { mut w => s.logo = .Some(w.replace_image(before, pixels, side, side)) } }
+            let larger: Vec<u8> = if far == 0 { [] } else { logo_pixels(far, tone) }
+            if !pixels.is_empty() && !larger.is_empty() {
+                let _ = runner.with_window(Win.Main) { mut w =>
+                    s.logo = .Some(w.replace_image(before.0, pixels, side, side))
+                    s.about_logo = .Some(w.replace_image(before.1, larger, far, far))
+                }
+            }
             runner.invalidate_all()
         }
         let mini = handles.mini.load(.Relaxed)
@@ -355,6 +371,7 @@ priv fn window(
             match move e {
                 .Ask(q) => { let _ = queries.send(move q) }
                 .Run(a) => { let _ = actions.send(move a) }
+                .Cli(job) => { let _ = commands.send(move job) }
                 .Open(url) => {
                     if url == DOCKER_DESKTOP_URL { ui_closer.allow_ui() }
                     sys.open_url(url)

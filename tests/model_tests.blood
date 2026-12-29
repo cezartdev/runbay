@@ -89,3 +89,12 @@ test "when a container was started, if it ever was" {
     assert read_started(std.bytes.of_str(r#"{"Id":"a","State":{"Status":"running","StartedAt":"2026-12-27T18:30:00.123456789Z"}}"#))? == .Some(1798396200)
     assert read_started(std.bytes.of_str(r#"{"State":{"StartedAt":"0001-01-01T00:00:00Z"}}"#))? is .None
 }
+
+test "logs of several containers are put in order of time" {
+    let a: Vec<str> = ["2026-12-28T21:18:25.210658661Z a1", "  more of a1", "2026-12-28T21:18:27.000000000Z a2"]
+    let b: Vec<str> = ["2026-12-28T21:18:25.210658662Z b1", "2026-12-28T21:18:26.000000000Z "]
+    let (lines, who) = merge_logs([a.clone(), b.clone(), []], 100)
+    assert lines == ["a1", "  more of a1", "b1", "", "a2"]
+    assert who == [0, 0, 1, 1, 0]
+    assert merge_logs([a, b], 2).0 == ["", "a2"]
+}

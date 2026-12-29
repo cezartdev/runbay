@@ -115,6 +115,19 @@ priv fn parse_hex(s: [u8]) -> u64 {
     n
 }
 
+const DRIVE_ROOTS: [str; 3] = ["/mnt/", "/run/desktop/mnt/host/", "/host_mnt/"]
+
+pub fn windows_path(path: str) -> str {
+    for root in DRIVE_ROOTS {
+        if !path.starts_with(root) { continue }
+        let rest = path[root.len()..].clone()
+        if rest.is_empty() || rest.byte(0) < 'a' || rest.byte(0) > 'z' || rest.len() > 1 && rest.byte(1) != '/' { continue }
+        let below = if rest.len() > 1 { rest[1..].clone().replace("/", "\\") } else { "\\" }
+        return "${rest[0..1].upper()}:$below"
+    }
+    path.clone()
+}
+
 pub fn linux_path(path: str) -> str {
     if !is_drive_path(path) { return path.clone() }
     let rest = path[2..].clone().replace("\\", "/")

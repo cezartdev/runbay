@@ -18,3 +18,19 @@ test "the last rows are seen, and it can be scrolled up" {
     assert texts(lines, 2, 2, 2) == ["a", "bb"]
     assert texts(lines, 2, 9, 2).is_empty()
 }
+
+test "links are found without the marks around them" {
+    let line = "ñ see (http://localhost:8025/), or \"https://a.io/x?y=1\". http:// no"
+    assert [line[r.from..r.to].clone() for r in links_in(line)] == ["http://localhost:8025/", "https://a.io/x?y=1"]
+    assert links_in("nothing here").is_empty()
+}
+
+test "a link to the container itself opens the port published for it" {
+    let ports: Vec<Port> = [Port { host: 8026, container_port: 8025 }, Port { host: 9000, container_port: 80 }]
+    assert reachable_link("http://localhost:8025/x", ports) == "http://localhost:8026/x"
+    assert reachable_link("http://0.0.0.0:3000", ports) == "http://localhost:3000"
+    assert reachable_link("http://[::]:8025", ports) == "http://localhost:8026"
+    assert reachable_link("http://127.0.0.1/", ports) == "http://localhost:9000/"
+    assert reachable_link("https://example.com:8025/", ports) == "https://example.com:8025/"
+    assert reachable_link("http://localhost.evil.com:8025/", ports) == "http://localhost.evil.com:8025/"
+}

@@ -48,11 +48,11 @@ const RIPPLE_DOTS: u64 = 28
 const RIPPLE_NS: u64 = 1_800_000_000
 const VOYAGE_NS: u64 = 6_000_000_000
 
-priv const TOWARD_LIGHT: (f32, f32, f32) = (-0.48, -0.62, 0.62)
+const TOWARD_LIGHT: (f32, f32, f32) = (-0.48, -0.62, 0.62)
 
-priv fn turn_at(now_ns: u64, period_ns: u64) -> f32 { (now_ns % period_ns).to_f32() / period_ns.to_f32() }
+fn turn_at(now_ns: u64, period_ns: u64) -> f32 { (now_ns % period_ns).to_f32() / period_ns.to_f32() }
 
-priv fn shine(toward: f32, nz: f32) -> f32 {
+fn shine(toward: f32, nz: f32) -> f32 {
     let back = std.num.max(2.0 * toward * nz - TOWARD_LIGHT.2, 0.0)
     let sharp = back * back * back * back
     sharp * sharp
@@ -64,21 +64,21 @@ priv fn lit(nx: f32, ny: f32, nz: f32) -> f32 {
 }
 
 @derive(Copy)
-priv struct V { x: f32, y: f32, z: f32 }
+struct V { x: f32, y: f32, z: f32 }
 
-priv fn dot(a: V, b: V) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
-priv fn plus(a: V, b: V, times: f32) -> V { V { x: a.x + b.x * times, y: a.y + b.y * times, z: a.z + b.z * times } }
-priv fn unit(a: V) -> V { let long = std.f32.sqrt(dot(a, a)); V { x: a.x / long, y: a.y / long, z: a.z / long } }
+fn dot(a: V, b: V) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+fn plus(a: V, b: V, times: f32) -> V { V { x: a.x + b.x * times, y: a.y + b.y * times, z: a.z + b.z * times } }
+fn unit(a: V) -> V { let long = std.f32.sqrt(dot(a, a)); V { x: a.x / long, y: a.y / long, z: a.z / long } }
 
 @derive(Copy)
-priv struct Pose { x: V, y: V, z: V }
+struct Pose { x: V, y: V, z: V }
 
-priv fn turn(q: Pose, a: V) -> V { V { x: dot(q.x, a), y: dot(q.y, a), z: dot(q.z, a) } }
-priv fn turn_back(q: Pose, a: V) -> V { plus(plus(plus(V { x: 0.0, y: 0.0, z: 0.0 }, q.x, a.x), q.y, a.y), q.z, a.z) }
-priv fn after(a: Pose, b: Pose) -> Pose { Pose { x: turn_back(b, a.x), y: turn_back(b, a.y), z: turn_back(b, a.z) } }
+fn turn(q: Pose, a: V) -> V { V { x: dot(q.x, a), y: dot(q.y, a), z: dot(q.z, a) } }
+fn turn_back(q: Pose, a: V) -> V { plus(plus(plus(V { x: 0.0, y: 0.0, z: 0.0 }, q.x, a.x), q.y, a.y), q.z, a.z) }
+fn after(a: Pose, b: Pose) -> Pose { Pose { x: turn_back(b, a.x), y: turn_back(b, a.y), z: turn_back(b, a.z) } }
 
-priv fn leaning(angle: f32) -> Pose { let (s, c) = angle.sin_cos(); Pose { x: V { x: 1.0, y: 0.0, z: 0.0 }, y: V { x: 0.0, y: c, z: s }, z: V { x: 0.0, y: 0.0 - s, z: c } } }
-priv fn yawing(angle: f32) -> Pose { let (s, c) = angle.sin_cos(); Pose { x: V { x: c, y: 0.0, z: s }, y: V { x: 0.0, y: 1.0, z: 0.0 }, z: V { x: 0.0 - s, y: 0.0, z: c } } }
+fn leaning(angle: f32) -> Pose { let (s, c) = angle.sin_cos(); Pose { x: V { x: 1.0, y: 0.0, z: 0.0 }, y: V { x: 0.0, y: c, z: s }, z: V { x: 0.0, y: 0.0 - s, z: c } } }
+fn yawing(angle: f32) -> Pose { let (s, c) = angle.sin_cos(); Pose { x: V { x: c, y: 0.0, z: s }, y: V { x: 0.0, y: 1.0, z: 0.0 }, z: V { x: 0.0 - s, y: 0.0, z: c } } }
 priv fn pitching(angle: f32) -> Pose { let (s, c) = angle.sin_cos(); Pose { x: V { x: c, y: 0.0 - s, z: 0.0 }, y: V { x: s, y: c, z: 0.0 }, z: V { x: 0.0, y: 0.0, z: 1.0 } } }
 
 priv struct Solid { middle: V, half: V, faces: Vec<(V, f32)>, is_hull: bool }
@@ -189,12 +189,16 @@ pub fn ship_cells(part: f32, cells: u64, on_paper: bool) -> Vec<f32> {
             for b in solids { if hit(b, from, along) is .Some(h) && h.depth > near { near = h.depth; light[k] = light_on(b, h, pose); is_ship[k] = true } }
         }
     }
+    clear_around(mut light, is_ship, cells)
+    light
+}
+
+fn clear_around(mut light: Vec<f32>, shape: Vec<bool>, cells: u64) {
     for row in 1..cells - 1 { for col in 1..cells - 1 {
         let k = row * cells + col
         let side = if row % 2 == 1 { k } else { k - 1 }
-        if !is_ship[k] && [k - 1, k + 1, side - cells, side - cells + 1, side + cells, side + cells + 1].any({ i => is_ship[i] }) { light[k] = UNLIT }
+        if !shape[k] && [k - 1, k + 1, side - cells, side - cells + 1, side + cells, side + cells + 1].any({ i => shape[i] }) { light[k] = UNLIT }
     } }
-    light
 }
 
 priv fn ball_cells(cells: u64) -> Vec<f32> {
@@ -233,9 +237,14 @@ priv fn put_dot(mut c: ui.canvas.Ctx, x: f32, y: f32, across: f32, ink: ui.Color
 }
 
 pub fn ship<Msg>(mut v: ui.View<Msg>, key: str, side: f32, p: runbay.look.Palette) {
+    let cells = cells_for(side)
+    picture(mut v, key, side, ship_cells(turn_at(v.now_ns, VOYAGE_NS), cells, p.light), cells, p)
+}
+
+fn cells_for(side: f32) -> u64 { if side < SMALL_SHIP { SHIP_CELLS * 7 / 10 } else { SHIP_CELLS } }
+
+fn picture<Msg>(mut v: ui.View<Msg>, key: str, side: f32, light: Vec<f32>, cells: u64, p: runbay.look.Palette) {
     let now = v.now_ns
-    let cells = if side < SMALL_SHIP { SHIP_CELLS * 7 / 10 } else { SHIP_CELLS }
-    let light = ship_cells(turn_at(now, VOYAGE_NS), cells, p.light)
     let pitch = side * SHIP_PART / cells.to_f32()
     let edge = side * (1.0 - SHIP_PART) / 2.0
     let box = ui.Size { w: side, h: side }

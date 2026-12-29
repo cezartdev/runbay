@@ -2,6 +2,9 @@
 ///
 /// Every saved field is optional: a file from another version, or edited by hand, must not lose the rest.
 /// What is not understood keeps its default.
+///
+/// `deleted_builds` is not a choice: BuildKit forgets for good only the builds that nobody has opened since it
+/// started, and the others come back the next time. Runbay remembers them to delete them again.
 namespace runbay
 
 @derive(Copy, Eq, Show)
@@ -32,9 +35,11 @@ pub struct Prefs {
     pub background: bool = true
     pub side_open: bool = true
     pub charts: bool = false
+    pub check_updates: bool = true
     pub pinned: bool = true
     pub panel_at: Option<sys.ScreenPoint> = .None
-    pub grids: Vec<TableLayout> = [TableLayout {}, TableLayout { sort_by: .Age, down: true }, TableLayout {}]
+    pub deleted_builds: Vec<str> = []
+    pub grids: Vec<TableLayout> = [TableLayout {}, TableLayout { sort_by: .Age, down: true }, TableLayout {}, TableLayout { sort_by: .Age, down: true }]
 }
 
 @derive(std.Json)
@@ -62,26 +67,36 @@ priv struct RawPrefs {
     background: Option<bool>
     side_open: Option<bool>
     charts: Option<bool>
+    check_updates: Option<bool>
     pinned: Option<bool>
     panel_x: Option<i32>
     panel_y: Option<i32>
     tables: Option<Vec<RawGrid>>
+    deleted_builds: Option<Vec<str>>
+}
+
+const DELETED_BUILDS_KEPT: u64 = 200
+
+pub fn Prefs.remember_deleted_build(mut p: Prefs, id: str) {
+    p.deleted_builds.retain { x => x != id }
+    if p.deleted_builds.len() >= DELETED_BUILDS_KEPT { p.deleted_builds = [p.deleted_builds[i].clone() for i in 1..p.deleted_builds.len()] }
+    p.deleted_builds.push(id.clone())
 }
 
 pub fn Prefs.to_json(p: Prefs) -> str {
     let scheme = match p.scheme { .System => "system", .Light => "light", .Dark => "dark" }
     let language = match p.speech { .System => "system", .Es => "es", .En => "en" }
     let tables: Vec<RawGrid> = []
-    for page in [Page.Containers, .Images, .Volumes] {
+    for page in LIST_PAGES {
         let g = p.grids[page_index(page)].clone()
         tables.push(RawGrid { page: page.key(), sort: .Some(g.sort_by.key()), down: .Some(g.down), widths: .Some([RawWide { column: x.col.key(), width: x.w.to_f64() } for x in g.widths]) })
     }
     std.json.encode(RawPrefs {
         scheme: .Some(scheme.clone()), tone: .Some(p.tone.key()), language: .Some(language.clone())
         open_panel: .Some(p.open_panel), start_docker: .Some(p.start_docker), without_desktop: .Some(p.hide_desktop_ui), engine: .Some(if p.engine is .Runbay { "runbay" } else { "desktop" }), rest: .Some(p.stop_when_idle), stop_on_quit: .Some(p.stop_on_quit), background: .Some(p.background)
-        side_open: .Some(p.side_open), charts: .Some(p.charts), pinned: .Some(p.pinned)
+        side_open: .Some(p.side_open), charts: .Some(p.charts), check_updates: .Some(p.check_updates), pinned: .Some(p.pinned)
         panel_x: if p.panel_at is .Some(at) { .Some(at.x) } else { .None }, panel_y: if p.panel_at is .Some(at) { .Some(at.y) } else { .None }
-        tables: .Some(tables)
+        tables: .Some(tables), deleted_builds: .Some(p.deleted_builds.clone())
     })
 }
 
@@ -95,7 +110,7 @@ pub fn read_prefs(text: str) -> Prefs {
     let tone = base.tone
     for t in look.tones() { if t.key() == wanted { tone = t } }
     for t in raw.tables.clone() ?? [] {
-        for page in [Page.Containers, .Images, .Volumes] {
+        for page in LIST_PAGES {
             if page.key() != t.page { continue }
             let i = page_index(page)
             for col in page.columns() {
@@ -109,9 +124,9 @@ pub fn read_prefs(text: str) -> Prefs {
         speech: if language == "es" { .Es } else if language == "en" { .En } else { .System }
         tone
         open_panel: raw.open_panel ?? base.open_panel, start_docker: raw.start_docker ?? base.start_docker, hide_desktop_ui: raw.without_desktop ?? base.hide_desktop_ui, engine: if (raw.engine.clone() ?? "") == "runbay" { .Runbay } else { .Desktop }, stop_when_idle: raw.rest ?? base.stop_when_idle, stop_on_quit: raw.stop_on_quit ?? base.stop_on_quit, background: raw.background ?? base.background
-        side_open: raw.side_open ?? base.side_open, charts: raw.charts ?? base.charts, pinned: raw.pinned ?? base.pinned
+        side_open: raw.side_open ?? base.side_open, charts: raw.charts ?? base.charts, check_updates: raw.check_updates ?? base.check_updates, pinned: raw.pinned ?? base.pinned
         panel_at: if raw.panel_x is .Some(x) && raw.panel_y is .Some(y) { .Some(sys.ScreenPoint { x, y }) } else { .None }
-        grids
+        deleted_builds: raw.deleted_builds.clone() ?? [], grids
     }
 }
 

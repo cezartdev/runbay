@@ -1,0 +1,112 @@
+/// Finds out whether there is a newer version of Runbay.
+///
+/// GitHub redirects `releases/latest` to the page of the last release, whose address ends in its version. Asking
+/// only for that address needs no account and has no hourly limit, as its API does. Drafts do not count.
+///
+/// An icon in the title bar, or in the header of the floating panel, tells that there is one, and opens a dialog.
+/// Runbay downloads and installs nothing: the dialog leaves the installer to the browser.
+///
+/// An answer that does not come leaves alone what was already known.
+namespace runbay
+
+@derive(Eq, Show)
+pub enum Update { Unknown, Asking, Current, Available(str), Failed }
+
+pub const FIRST_UPDATE_CHECK_S: u64 = 15
+pub const NEXT_UPDATE_CHECK_S: u64 = 24 * 60 * 60
+pub const FAILED_UPDATE_CHECK_S: u64 = 60 * 60
+pub const LATEST_URL: str = "https://github.com/cezartdev/runbay/releases/latest"
+const RELEASES_URL: str = "https://github.com/cezartdev/runbay/releases"
+pub const UPDATE_REQUEST: str = "-s -o NUL -w %{redirect_url} --proto =https --connect-timeout 5 --max-time 10"
+const TAG_PATH: str = "/releases/tag/v"
+
+pub fn version_in(address: str) -> Option<str> {
+    let at = (address.find(TAG_PATH) ?? return .None) + TAG_PATH.len()
+    let version = address[at..].trim().clone()
+    if numbers_of(version) is .None { .None } else { .Some(version) }
+}
+
+priv fn numbers_of(version: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for part in version.split(".") { out.push(std.num.parse_u64(part) ?? return .None) }
+    if out.len() == 3 { .Some(out) } else { .None }
+}
+
+pub fn is_newer(version: str, than: str) -> bool {
+    let (Option.Some(a), Option.Some(b)) = (numbers_of(version), numbers_of(than)) else { return false }
+    for i in 0..3u64 { if a[i] != b[i] { return a[i] > b[i] } }
+    false
+}
+
+pub fn State.newer_version(s: State) -> Option<str> { if s.update is .Available(version) { .Some(version.clone()) } else { .None } }
+
+pub fn State.shows_update(s: State) -> bool { s.update_open && s.newer_version() is .Some(_) }
+
+pub fn installer_url(version: str) -> str { "$RELEASES_URL/download/v$version/Runbay-Setup.exe" }
+
+pub fn update_text(s: State) -> str {
+    match s.update {
+        .Unknown => ""
+        .Asking => s.t("Buscando…", "Checking…")
+        .Current => s.t("Tienes la última versión.", "You have the latest version.")
+        .Available(version) => s.t("La $version ya está disponible.", "Version $version is available.")
+        .Failed => s.t("No se pudo consultar GitHub.", "GitHub could not be reached.")
+    }
+}
+
+const UPDATE_ANCHOR: f32 = 176.0
+const UPDATE_W: f32 = 380.0
+const UPDATE_RING: f32 = 18.0
+
+fn update_name(s: State, version: str) -> str { s.t("Runbay $version disponible", "Runbay $version available") }
+
+fn update_mark(mut v: ui.View<Msg>, key: str, w: f32, h: f32, p: look.Palette) {
+    v.canvas_static(key, ui.Size { w, h }) { mut c =>
+        let (x, y) = (w / 2.0, h / 2.0)
+        let st = ui.canvas.StrokeStyle { width: 1.5, ink: p.accent, caps: ui.CAP_ROUND }
+        let far = UPDATE_RING / 2.0 - 0.75
+        let last = ui.canvas.Pt.new(x + far, y)
+        for i in 1..RING_SIDES + 1 {
+            let (up, along) = (i.to_f32() / RING_SIDES.to_f32() * 6.2831855).sin_cos()
+            let next = ui.canvas.Pt.new(x + along * far, y + up * far)
+            c.line(last, next, st)
+            last = next
+        }
+        c.line(ui.canvas.Pt.new(x, y - 4.2), ui.canvas.Pt.new(x, y + 4.2), st)
+        for side in [-3.4f32, 3.4] { c.line(ui.canvas.Pt.new(x + side, y + 0.8), ui.canvas.Pt.new(x, y + 4.2), st) }
+    }
+    v.decorative()
+}
+
+const RING_SIDES: u64 = 32
+
+fn update_tip(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let .Some(version) = s.newer_version() else { return }
+    if !v.is_hovered(ui.key("root").child("shell").child("title").child("update").child("action")) { return }
+    v.row("update_tip", ui.Box { justify: .End, pad: ui.Insets { top: TITLE_BAR_H + 2.0, right: sys.CAPTION_BUTTONS + TITLE_BUTTON_W }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        ui.kit.tooltip_with(mut v, "tip", true, update_name(s, version), p.theme(), ui.kit.TooltipConfig { side: .Bottom })
+    }
+}
+
+fn update_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    if !s.update_open { return }
+    let .Some(version) = s.newer_version() else { return }
+    ui.kit.dialog(mut v, "update", true, "", p.theme(), .Cancel) { mut v =>
+        v.col("news", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            halftone.anchor(mut v, "anchor", UPDATE_ANCHOR, p)
+            v.spacer("under", .Fixed(1.0), .Fixed(4.0))
+            look.plain_text(mut v, "title", update_name(s, version), 20.0, ui.FACE_SEMIBOLD, p.text)
+            v.describe_heading()
+            look.plain_text(mut v, "current", s.t("Tienes la $VERSION", "You have $VERSION"), 13.0, ui.FACE_REGULAR, p.muted)
+            v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
+            look.centered_text(mut v, "text", s.t("Abre el instalador cuando se descargue. No detiene tus contenedores y conserva tus datos.", "Open the installer once it is downloaded. It does not stop your containers and keeps your data."), 13.0, ui.FACE_REGULAR, p.text, UPDATE_W - 24.0)
+            v.spacer("end", .Fixed(1.0), .Fixed(6.0))
+        }
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            look.button(mut v, "notes", s.t("Ver novedades", "What's new"), .Ghost, p, .OpenUrl("$RELEASES_URL/tag/v$version"))
+            v.space()
+            look.button(mut v, "later", s.t("Ahora no", "Not now"), .Plain, p, .Cancel)
+            look.button(mut v, "download", s.t("Descargar", "Download"), .Primary, p, .DownloadUpdate)
+        }
+    }
+}

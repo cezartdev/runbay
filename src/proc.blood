@@ -49,6 +49,17 @@ pub fn spawn(line: str, input: str, output: str) -> u64 needs { Proc, runbay.sys
     made[0]
 }
 
+const NEW_CONSOLE: u32 = 0x10
+
+pub fn open_console(line: str) -> bool needs { Proc, runbay.sys.Win32 } {
+    let startup_info: Vec<u64> = [104, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    let made: Vec<u64> = [0, 0, 0]
+    let text = runbay.sys.utf16z(line)
+    if Proc.create(0, mut text, 0, 0, 0, NEW_CONSOLE, 0, 0, startup_info, mut made) == 0 { return false }
+    for handle in [made[0], made[1]] { let _ = runbay.sys.Win32.close_handle(handle) }
+    true
+}
+
 pub fn wait(process: u64, ms: u32) -> bool needs { Proc } { Proc.wait(process, ms) == 0 }
 
 pub fn take_exit_code(process: u64) -> u32 needs { Proc, runbay.sys.Win32 } {

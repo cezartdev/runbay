@@ -47,21 +47,24 @@ pub fn draw_main(s: State, mut v: ui.View<Msg>) {
         }
         if vp.w >= MIN_W_WITH_SIDEBAR { sidebar_toggle(s, side_w, p, mut v) }
         if !wide { nav_tip(s, p, mut v) }
-        if s.pending_delete is .None && s.pending_power is .None && !s.confirming_engine_removal && s.new_volume_name is .None {
+        if s.pending_delete is .None && s.pending_power is .None && !s.confirming_engine_removal && s.new_volume_name is .None && !s.shows_update() {
             v.key(.Char { ch: 'f' }, ui.Mods { cmd: true }, .FocusSearch)
             v.key(.F { n: 5 }, ui.Mods {}, .Refresh)
             v.key(.Char { ch: '1' }, ui.Mods { cmd: true }, .ShowPage(.Containers))
             v.key(.Char { ch: '2' }, ui.Mods { cmd: true }, .ShowPage(.Images))
             v.key(.Char { ch: '3' }, ui.Mods { cmd: true }, .ShowPage(.Volumes))
+            v.key(.Char { ch: '4' }, ui.Mods { cmd: true }, .ShowPage(.Builds))
             v.key(.Char { ch: ',' }, ui.Mods { cmd: true }, .ShowPage(.Settings))
-            if !s.visible_selection().is_empty() {
-                v.key(.Escape, ui.Mods {}, .ClearSelection)
-            } else if s.page is .Containers && !s.logs_container.is_empty() { v.key(.Escape, ui.Mods {}, .CloseLogs) }
+            if !s.open_key().is_empty() {
+                v.key(.Escape, ui.Mods {}, .Back)
+            } else if !s.visible_selection().is_empty() { v.key(.Escape, ui.Mods {}, .ClearSelection) }
         }
+        update_tip(s, p, mut v)
         delete_dialog(s, p, mut v)
         power_dialog(s, p, mut v)
         remove_engine_dialog(s, p, mut v)
         new_volume_dialog(s, p, mut v)
+        update_dialog(s, p, mut v)
     }
 }
 
@@ -70,26 +73,38 @@ fn title_bar(s: State, p: look.Palette, mut v: ui.View<Msg>) {
         v.col("logo", ui.Box { w: .Hug, pad: ui.Insets { left: (SIDEBAR_THIN_W - LOGO_SIZE) / 2.0, top: 8.0 } }) { mut v => if s.logo is .Some(id) { v.image("ship", ui.Size { w: LOGO_SIZE, h: LOGO_SIZE }, id); v.decorative() } else { v.spacer("ship", .Fixed(LOGO_SIZE), .Fixed(LOGO_SIZE)) } }
         v.col("name", ui.Box { w: .Hug, h: .Fill, justify: .Center, pad: ui.Insets { left: 11.0 } }) { mut v => look.plain_text(mut v, "text", sys.TITLE, 12.5, ui.FACE_MEDIUM, p.text) }
         v.space()
-        v.stack("mini", ui.Box { w: .Fixed(TITLE_BUTTON_W), h: .Fixed(TITLE_BUTTON_H) }) { mut v =>
-            let st = ui.Style {
-                font: ui.Font.sized(0.0, 0), bg: .Some(p.side), hover_bg: .Some(ui.Color.over_srgb(p.side, p.text, 0.10)), pressed_bg: .Some(ui.Color.over_srgb(p.side, p.text, 0.16))
-                corners: .Sharp, pad: ui.Insets.zero()
-            }
-            v.button_box("action", panel_name(s), .Fill, .Fill, v.style(st), .SwapWindow)
+        if s.newer_version() is .Some(version) { title_button(mut v, "update", update_name(s, version), p, .ShowUpdate) { mut v => update_mark(mut v, "mark", TITLE_BUTTON_W, TITLE_BUTTON_H, p) } }
+        title_button(mut v, "mini", panel_name(s), p, .SwapWindow) { mut v =>
             v.col("icon", ui.Box { pad: ui.Insets { left: (TITLE_BUTTON_W - look.ICON_SIZE) / 2.0, top: (TITLE_BUTTON_H - look.ICON_SIZE) / 2.0 } }) { mut v => look.glyph(mut v, "glyph", look.ICON_EXPAND, look.ICON_SIZE, p.text, look.THIN_ICONS) }
             v.decorative()
         }
     }
 }
 
+fn title_button(mut v: ui.View<Msg>, key: str, label: str, p: look.Palette, move msg: Msg, icon: (mut ui.View<Msg>) -> ()) {
+    v.stack(key, ui.Box { w: .Fixed(TITLE_BUTTON_W), h: .Fixed(TITLE_BUTTON_H) }) { mut v =>
+        let st = ui.Style {
+            font: ui.Font.sized(0.0, 0), bg: .Some(p.side), hover_bg: .Some(ui.Color.over_srgb(p.side, p.text, 0.10)), pressed_bg: .Some(ui.Color.over_srgb(p.side, p.text, 0.16))
+            corners: .Sharp, pad: ui.Insets.zero()
+        }
+        v.button_box("action", label, .Fill, .Fill, v.style(st), move msg)
+        icon(mut v)
+    }
+}
+
+pub fn title_buttons_w(s: State) -> f32 { if s.newer_version() is .Some(_) { TITLE_BUTTON_W * 2.0 } else { TITLE_BUTTON_W } }
+
 pub const LOGO_SIZE: f32 = 20.0
 
 fn page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
     v.col(s.page.key(), ui.Box { h: .Fill, gap: GAP }) { mut v =>
         match s.page {
-            .Containers => containers_page(s, w, h, p, mut v)
+            .Containers => if s.find(s.container) is .Some(i) { container_detail(s, s.containers[i].clone(), w, h, p, mut v) }
+                else if !s.stack.is_empty() { stack_detail(s, w, h, p, mut v) }
+                else { containers_page(s, w, h, p, mut v) }
             .Images => images_page(s, w, h, p, mut v)
             .Volumes => volumes_page(s, w, h, p, mut v)
+            .Builds => if s.opened_build() is .Some(b) { build_detail(s, b, w, h, p, mut v) } else { builds_page(s, w, h, p, mut v) }
             .Settings => settings_page(s, w, h, p, mut v)
         }
     }
@@ -116,14 +131,15 @@ fn page_name(s: State, page: Page) -> str {
         .Containers => s.t("Contenedores", "Containers")
         .Images => s.t("Imágenes", "Images")
         .Volumes => s.t("Volúmenes", "Volumes")
+        .Builds => s.t("Compilaciones", "Builds")
         .Settings => s.t("Configuración", "Settings")
     }
 }
 
-fn page_index(page: Page) -> u64 { match page { .Containers => 0, .Images => 1, .Volumes => 2, .Settings => 3 } }
+fn page_index(page: Page) -> u64 { match page { .Containers => 0, .Images => 1, .Volumes => 2, .Builds => 3, .Settings => 4 } }
 
 fn page_icon(page: Page) -> str {
-    match page { .Containers => "", .Images => look.ICON_IMAGES, .Volumes => look.ICON_VOLUMES, .Settings => look.ICON_SETTINGS }
+    match page { .Containers => "", .Images => look.ICON_IMAGES, .Volumes => look.ICON_VOLUMES, .Builds => look.ICON_BUILDS, .Settings => look.ICON_SETTINGS }
 }
 
 fn panel_name(s: State) -> str { s.t("Panel flotante", "Floating panel") }
@@ -132,8 +148,8 @@ fn sidebar(s: State, w: f32, open: f32, p: look.Palette, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(p.side), clip_children: true })
     v.col("side", ui.Box { w: .Fixed(w), h: .Fill, pad: ui.Insets { left: NAV_PAD, top: NAV_TOP, right: NAV_PAD, bottom: NAV_PAD }, style: st }) { mut v =>
         let on = p.nav
-        v.stack("pages", ui.Box { h: .Fixed(NAV_STEP * 3.0) }) { mut v =>
-            let y = v.spring("pick", std.num.min(page_index(s.page), 2).to_f32() * NAV_STEP, motion.SNAP)
+        v.stack("pages", ui.Box { h: .Fixed(NAV_STEP * LIST_PAGES.len().to_f32()) }) { mut v =>
+            let y = v.spring("pick", std.num.min(page_index(s.page), LIST_PAGES.len() - 1).to_f32() * NAV_STEP, motion.SNAP)
             v.col("pick", ui.Box { h: .Fill }) { mut v =>
                 v.spacer("above", .Fill, .Fixed(y))
                 let ink = if s.page is .Settings { on.with_alpha(0.0) } else { on }
@@ -141,7 +157,7 @@ fn sidebar(s: State, w: f32, open: f32, p: look.Palette, mut v: ui.View<Msg>) {
                 v.decorative()
             }
             v.col("items", ui.Box { h: .Fill, gap: NAV_GAP }) { mut v =>
-                for page in [Page.Containers, .Images, .Volumes] {
+                for page in LIST_PAGES {
                     nav_item(mut v, page.key(), page_icon(page), page_name(s, page), s.page == page, open, p, .ShowPage(page))
                 }
             }
@@ -207,7 +223,7 @@ fn nav_tip(s: State, p: look.Palette, mut v: ui.View<Msg>) {
     let side = ui.key("root").child("shell").child("main").child("side")
     let name = ""
     let y: f32 = 0.0
-    for page in [Page.Containers, .Images, .Volumes] {
+    for page in LIST_PAGES {
         if v.is_hovered(side.child("pages").child("items").child(page.key())) { name = page_name(s, page); y = TITLE_BAR_H + NAV_TOP + page_index(page).to_f32() * NAV_STEP }
     }
     let low = v.vp().h - STATUS_BAR_H - NAV_PAD - NAV_ROW
@@ -344,6 +360,10 @@ fn delete_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
             let ids = s.unused(all, false)
             title = if ids.len() == 1 { s.t("¿Borrar ${ids[0]}?", "Delete ${ids[0]}?") } else { s.t("¿Borrar ${ids.len()} volúmenes?", "Delete ${ids.len()} volumes?") }
             text = if ids.len() == 1 { "$lost$tail" } else { "${summarize_names(ids, s.lang)}. $lost$tail" }
+        }
+        .Builds(ids) => {
+            title = if ids.len() == 1 { s.t("¿Borrar esta compilación del historial?", "Delete this build from the history?") } else { s.t("¿Borrar ${ids.len()} compilaciones del historial?", "Delete ${ids.len()} builds from the history?") }
+            text = s.t("Se pierden sus logs. Las imágenes que creó se conservan.", "Its logs are lost. The images it created are kept.")
         }
     }
     ui.kit.dialog(mut v, "ask", true, title, p.theme(), .Cancel) { mut v =>

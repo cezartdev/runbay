@@ -1,0 +1,179 @@
+/// What is open instead of the list: one container with its tabs, or a whole project with its containers and
+/// their logs together.
+namespace runbay
+
+const FACTS_H: f32 = 24.0
+const TITLE_SIZE: f32 = 20.0
+const STACK_LIST_MIN: f32 = 300.0
+const STACK_LIST_MAX: f32 = 400.0
+const STACK_ROW: f32 = 88.0
+const MOUNT_ROW: f32 = 62.0
+const STATS_H: f32 = 240.0
+
+fn detail_head(s: State, mut v: ui.View<Msg>, dot: Option<ui.Color>, title: str, copied: str, room: f32, p: look.Palette, tail: (mut ui.View<Msg>) -> ()) {
+    v.row("header", ui.Box { h: .Fixed(PAGE_HEAD_H), align: .Center, gap: 10.0 }) { mut v =>
+        look.icon_button(mut v, "back", s.t("Volver", "Back"), look.ICON_BACK, 34.0, p.text, p, .Back)
+        status_dot(mut v, dot, p)
+        look.fitted_text(mut v, "title", title, TITLE_SIZE, ui.FACE_SEMIBOLD, p.text, room)
+        v.describe_heading()
+        if !copied.is_empty() { copy_button(s, mut v, copied, "title", .None, p) }
+        v.space()
+        tail(mut v)
+    }
+}
+
+fn fact(s: State, mut v: ui.View<Msg>, key: str, shown: str, text: str, face: u8, room: f32, p: look.Palette) {
+    if text.is_empty() { return }
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(FACTS_H), align: .Center, gap: look.COPY_GAP }) { mut v =>
+        look.fitted_text(mut v, "text", shown, 12.5, face, p.muted, room)
+        copy_button(s, mut v, text, key, .None, p)
+    }
+}
+
+fn detail_card(mut v: ui.View<Msg>, w: f32, h: f32, p: look.Palette, body: (mut ui.View<Msg>) -> ()) {
+    v.col("card", ui.Box { w: .Fixed(w), h: .Fixed(h), style: v.style(ui.Style { clip_children: true, ..look.panel_style(p) }) }) { mut v => body(mut v) }
+}
+
+fn tab_chip(s: State, mut v: ui.View<Msg>, key: str, label: str, tab: Tab, p: look.Palette) { look.chip(mut v, key, label, s.tab == tab, .Hug, p, .ShowTab(tab)) }
+
+fn reading_text(s: State) -> str { s.t("Leyendo…", "Reading…") }
+
+fn phase_ink(c: Container, p: look.Palette) -> Option<ui.Color> {
+    if c.needs_attention() { .Some(p.bad) } else if c.phase is .Paused { .Some(p.warn) } else if c.is_active() { .Some(p.good) } else { .None }
+}
+
+fn container_detail(s: State, c: Container, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    detail_head(s, mut v, phase_ink(c, p), c.name, c.name, w * 0.42, p) { mut v =>
+        let doing = s.busy_with(c.id)
+        if doing.is_some() { ui.kit.spinner(mut v, "busy", 12.0, p.accent) }
+        look.plain_text(mut v, "status", if doing is .Some(verb) { doing_text(verb, s.lang) } else { status_text(c, s.lang) }, 13.0, ui.FACE_REGULAR, p.muted)
+        v.spacer("gap", .Fixed(4.0), .Fixed(1.0))
+        if c.phase is .Running { look.button(mut v, "terminal", s.t("Terminal", "Terminal"), .Plain, p, .OpenTerminal(c.id.clone())) }
+        v.row("actions", ui.Box { w: .Fixed(ACTIONS_W) }) { mut v => row_actions(s, c, p, mut v) }
+    }
+    v.row("facts", ui.Box { h: .Fixed(FACTS_H), align: .Center, gap: 18.0, pad: ui.Insets { left: 44.0 } }) { mut v =>
+        if !c.project.is_empty() { look.link(mut v, "project", look.ellipsize(mut v, c.project, 12.5, ui.FACE_REGULAR, w * 0.2), 12.5, ui.FACE_REGULAR, p.accent, p, .OpenStack(c.project.clone())) }
+        fact(s, mut v, "id", short_id(c.id), c.id, ui.FACE_MONO, 110.0, p)
+        fact(s, mut v, "image", c.image, c.image, ui.FACE_REGULAR, w * 0.3, p)
+        port_facts(s, c, 4, p, mut v)
+    }
+    v.row("tabs", ui.Box { h: .Fixed(TOOLBAR_H), gap: 8.0, align: .Center }) { mut v =>
+        tab_chip(s, mut v, "logs", "Logs", .Logs, p)
+        tab_chip(s, mut v, "inspect", s.t("Inspeccionar", "Inspect"), .Inspect, p)
+        tab_chip(s, mut v, "mounts", s.t("Montajes", "Mounts"), .Mounts, p)
+        tab_chip(s, mut v, "stats", s.t("Consumo", "Stats"), .Stats, p)
+        if s.tab is .Logs | .Inspect { pane_head(s, if s.tab is .Logs { live_note(s, c.is_active()) } else { "" }, p, mut v) }
+    }
+    let room = std.num.max(h - PAGE_HEAD_H - FACTS_H - TOOLBAR_H - GAP * 3.0, 160.0)
+    match s.tab {
+        .Logs => detail_card(mut v, w, room, p) { mut v => text_pane(s, s.logs, true, if s.logs_ready { s.t("Este contenedor no ha escrito nada.", "This container has not written anything.") } else { reading_text(s) }, w - 2.0, room - 2.0, p, mut v) }
+        .Inspect => detail_card(mut v, w, room, p) { mut v => text_pane(s, s.inspected, false, reading_text(s), w - 2.0, room - 2.0, p, mut v) }
+        .Mounts => detail_card(mut v, w, room, p) { mut v => mount_rows(s, w, p, mut v) }
+        .Stats => if c.is_active() { usage_cards(s, usage_now(s, c.id), s.trace_of(c.id), w, std.num.min(room, STATS_H), 1.0, p, mut v) }
+            else { detail_card(mut v, w, room, p) { mut v => centered_note(mut v, s.t("Está detenido: no consume nada.", "It is stopped: it uses nothing."), w, p) } }
+    }
+}
+
+fn centered_note(mut v: ui.View<Msg>, text: str, w: f32, p: look.Palette) {
+    v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => look.centered_text(mut v, "text", text, 13.0, ui.FACE_REGULAR, p.muted, w - 40.0) }
+}
+
+priv fn usage_now(s: State, id: str) -> TotalUsage {
+    if s.usage_of(id) is .Some(u) { TotalUsage { cpu: u.cpu, mem: u.mem, at: s.clock } } else { TotalUsage { cpu: 0.0, mem: 0, at: s.clock } }
+}
+
+fn port_facts(s: State, c: Container, most: u64, p: look.Palette, mut v: ui.View<Msg>) {
+    if c.ports.is_empty() { return }
+    v.row("ports", ui.Box { w: .Hug, h: .Fixed(FACTS_H), align: .Center, gap: 8.0 }) { mut v =>
+        for i in 0..std.num.min(c.ports.len(), most) {
+            let port = c.ports[i]
+            let text = "${port.host}:${port.container_port}"
+            if c.is_active() {
+                look.link(mut v, "p${port.host}", text, 12.5, ui.FACE_REGULAR, p.accent, p, .OpenPort(port.host))
+                v.describe_click_label(s.t("Abrir localhost:${port.host}", "Open localhost:${port.host}"))
+            } else { look.plain_text(mut v, "p${port.host}", text, 12.5, ui.FACE_REGULAR, p.muted) }
+        }
+        if c.ports.len() > most { look.plain_text(mut v, "more", "+${c.ports.len() - most}", 12.0, ui.FACE_REGULAR, p.muted) }
+    }
+}
+
+priv fn mount_rows(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    if s.mounts.is_empty() {
+        centered_note(mut v, if s.inspect_ready { s.t("Este contenedor no tiene volúmenes ni carpetas montadas.", "This container has no volumes or mounted folders.") } else { reading_text(s) }, w, p)
+        return
+    }
+    v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+        for i in 0..s.mounts.len() {
+            let m = s.mounts[i].clone()
+            if i > 0 { look.hairline(mut v, "line$i", p) }
+            v.row("m$i", ui.Box { h: .Fixed(MOUNT_ROW), align: .Center, gap: 14.0, pad: ui.Insets.xy(16.0, 0.0) }) { mut v =>
+                v.col("text", ui.Box { w: .Fixed(w - 260.0), h: .Hug }) { mut v =>
+                    mount_line(s, mut v, "target", m.target, "$i", p.text, w - 290.0, p)
+                    mount_line(s, mut v, "source", m.source, "$i", p.muted, w - 290.0, p)
+                }
+                v.space()
+                look.plain_text(mut v, "kind", if m.kind == "volume" { s.t("Volumen", "Volume") } else if m.kind == "bind" { s.t("Carpeta de Windows", "Bind mount") } else { m.kind }, 12.5, ui.FACE_REGULAR, p.muted)
+                if !m.writable { look.plain_text(mut v, "mode", s.t("Solo lectura", "Read only"), 12.5, ui.FACE_REGULAR, p.warn) }
+            }
+        }
+    }
+}
+
+priv fn mount_line(s: State, mut v: ui.View<Msg>, key: str, text: str, spot: str, ink: ui.Color, room: f32, p: look.Palette) {
+    if text.is_empty() { return }
+    v.row(key, ui.Box { h: .Fixed(FACTS_H), align: .Center, gap: look.COPY_GAP }) { mut v =>
+        look.fitted_text(mut v, "text", text, 12.5, ui.FACE_MONO, ink, room)
+        copy_button(s, mut v, text, "$key$spot", .None, p)
+    }
+}
+
+fn stack_detail(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let members = s.project_members(s.stack)
+    let up: u64 = 0
+    let folder = ""
+    let busy = false
+    for i in members {
+        if s.containers[i].is_active() { up += 1 }
+        if folder.is_empty() { folder = s.containers[i].folder.clone() }
+        if s.busy_with(s.containers[i].id) is .Some(_) { busy = true }
+    }
+    detail_head(s, mut v, if up == 0 { .None } else if up == members.len() { .Some(p.good) } else { .Some(p.warn) }, s.stack, s.stack, w * 0.5, p) { mut v =>
+        look.plain_text(mut v, "status", s.t("$up de ${members.len()} en ejecución", "$up of ${members.len()} running"), 13.0, ui.FACE_REGULAR, p.muted)
+        if busy { ui.kit.spinner(mut v, "busy", 12.0, p.accent) } else { v.row("actions", ui.Box { w: .Fixed(ACTIONS_W) }) { mut v => stack_actions(s, s.stack, p, mut v) } }
+    }
+    v.row("facts", ui.Box { h: .Fixed(FACTS_H), align: .Center, gap: 14.0, pad: ui.Insets { left: 44.0 } }) { mut v =>
+        fact(s, mut v, "folder", folder, folder, ui.FACE_REGULAR, w * 0.5, p)
+        pane_head(s, live_note(s, up > 0), p, mut v)
+    }
+    let room = std.num.max(h - PAGE_HEAD_H - FACTS_H - GAP * 2.0, 160.0)
+    let side = std.f32.floor(std.num.max(std.num.min(w * 0.34, STACK_LIST_MAX), STACK_LIST_MIN))
+    v.row("both", ui.Box { h: .Fixed(room), gap: GAP }) { mut v =>
+        v.col("side", ui.Box { w: .Fixed(side), h: .Fill, style: v.style(ui.Style { clip_children: true, ..look.panel_style(p) }) }) { mut v =>
+            v.scroll("rows", ui.Box { h: .Fill }) { mut v =>
+                for i in members {
+                    member_row(s, s.containers[i].clone(), side, p, mut v)
+                    look.hairline(mut v, "line_${s.containers[i].id}", p)
+                }
+            }
+        }
+        let rest = w - side - GAP
+        detail_card(mut v, rest, room, p) { mut v => text_pane(s, s.logs, true, if s.logs_ready { s.t("Estos contenedores no han escrito nada.", "These containers have not written anything.") } else { reading_text(s) }, rest - 2.0, room - 2.0, p, mut v) }
+    }
+}
+
+priv fn member_row(s: State, c: Container, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let back = library_row_colors(false, p)
+    table_row(mut v, "c_${c.id}", STACK_ROW, back) { mut v =>
+        v.row("cells", ui.Box { h: .Fill, align: .Center, gap: 10.0, pad: ui.Insets { left: 14.0, right: 6.0 } }) { mut v =>
+            if s.busy_with(c.id) is .Some(_) { ui.kit.spinner(mut v, "busy", 10.0, p.accent) } else { status_dot(mut v, phase_ink(c, p), p) }
+            let room = w - ACTIONS_W - 50.0
+            v.col("text", ui.Box { w: .Fixed(room), h: .Hug }) { mut v =>
+                copy_cell(s, mut v, "name", c.service, c.name, c.id, 13.5, ui.FACE_MEDIUM, p.text, room, back.hovered, p)
+                copy_cell(s, mut v, "image", c.image, c.image, c.id, 12.0, ui.FACE_REGULAR, p.muted, room, back.hovered, p)
+                port_facts(s, c, 2, p, mut v)
+            }
+            v.row("actions", ui.Box { w: .Fixed(ACTIONS_W) }) { mut v => row_actions(s, c, p, mut v) }
+        }
+    }
+    v.on_click(.OpenContainer(c.id.clone()))
+}

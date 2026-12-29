@@ -1,0 +1,83 @@
+/// What Docker says about one container: the whole answer as text, and its mounts.
+///
+/// - The answer is laid out again without decoding it, so long numbers and the order of the fields stay as
+///   Docker wrote them.
+/// - Docker sees a Windows folder as `/mnt/c/...`, and `Mount.source` turns it back into `C:\...`.
+namespace runbay
+
+@derive(Eq, Show)
+pub struct Mount {
+    pub kind: str
+    pub source: str
+    pub target: str
+    pub writable: bool
+}
+
+@derive(std.Json)
+priv struct RawBind {
+    @std.Json(rename: "Type") kind: str
+    @std.Json(rename: "Name") name: Option<str>
+    @std.Json(rename: "Source") source: Option<str>
+    @std.Json(rename: "Destination") target: str
+    @std.Json(rename: "RW") writable: Option<bool>
+}
+
+@derive(std.Json)
+priv struct RawBinds { @std.Json(rename: "Mounts") mounts: Option<Vec<RawBind>> }
+
+pub fn read_mounts(body: [u8]) -> Vec<Mount> fails { std.json.Bad } {
+    let raw = std.json.decode_bytes<RawBinds>(body)?
+    let out: Vec<Mount> = []
+    for m in raw.mounts.clone() ?? [] {
+        let from = m.source.clone() ?? ""
+        let source = if m.kind == "volume" { m.name.clone() ?? from } else { requests.windows_path(from) }
+        out.push(Mount { kind: m.kind.clone(), source, target: m.target.clone(), writable: m.writable ?? true })
+    }
+    out.sort_by { (a: Mount, b: Mount) -> Ordering => a.target.cmp(b.target) }
+    out
+}
+
+const JSON_INDENT: str = "  "
+
+pub fn json_lines(body: [u8]) -> Vec<str> {
+    let lines: Vec<str> = []
+    let line = std.bytes.Bytes.new()
+    let depth: u64 = 0
+    let (in_text, escaped) = (false, false)
+    let i: u64 = 0
+    while i < body.len() {
+        let b = body[i]
+        i += 1
+        if in_text {
+            line.push_byte(b)
+            if escaped { escaped = false } else if b == '\\' { escaped = true } else if b == '"' { in_text = false }
+            continue
+        }
+        if b == ' ' || b == '\n' || b == '\r' || b == '\t' { continue }
+        if b == '}' || b == ']' {
+            end_line(mut lines, mut line)
+            if depth > 0 { depth -= 1 }
+            indent(mut line, depth)
+        }
+        line.push_byte(b)
+        if b == '"' { in_text = true }
+        if b == ':' { line.push_byte(' ') }
+        if b == ',' { end_line(mut lines, mut line); indent(mut line, depth) }
+        if b == '{' || b == '[' {
+            while i < body.len() && (body[i] == ' ' || body[i] == '\n' || body[i] == '\r' || body[i] == '\t') { i += 1 }
+            if i < body.len() && (body[i] == '}' || body[i] == ']') { line.push_byte(body[i]); i += 1; continue }
+            end_line(mut lines, mut line)
+            depth += 1
+            indent(mut line, depth)
+        }
+    }
+    if line.len() > 0 { end_line(mut lines, mut line) }
+    lines
+}
+
+priv fn end_line(mut lines: Vec<str>, mut line: std.bytes.Bytes) {
+    lines.push(std.text.from_utf8_lossy(line))
+    line = std.bytes.Bytes.new()
+}
+
+priv fn indent(mut line: std.bytes.Bytes, depth: u64) { for _ in 0..depth { line.push_str(JSON_INDENT) } }

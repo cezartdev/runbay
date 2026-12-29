@@ -1,0 +1,140 @@
+/// The anchor of the update notice, drawn with the same dots as the ship.
+///
+/// It is also a download icon: the ring, the crossbar and the shank end in an arrow that drops into the arms,
+/// which are the tray. They float on a round sea with ripples that grow from the middle.
+///
+/// - Its shape is a function that says how far a point is from it. Each cell walks along its line of sight by
+///   that distance until it touches the anchor, and only through the slab where the anchor can be.
+/// - The side is mirrored, so that only half of it has to be described.
+namespace runbay.halftone
+
+const ANCHOR_NS: u64 = 6_000_000_000
+const DROPS: f32 = 2.0
+const LIFT: f32 = 3.2
+const BOB: f32 = 0.5
+const ANCHOR_LEAN: f32 = 0.36
+const ANCHOR_YAW: f32 = 0.30
+const ANCHOR_SWING: f32 = 0.42
+
+const SLAB: f32 = 3.2
+const TOUCH: f32 = 0.1
+const LONGEST_WALK: u64 = 24
+
+const RING_AT: f32 = -12.3
+const RING: f32 = 2.9
+const RING_THICK: f32 = 1.2
+const SHANK_THICK: f32 = 1.45
+const BAR_AT: f32 = -6.4
+const BAR_HALF: f32 = 5.6
+const BAR_KNOB: f32 = 1.8
+const ARROW_TOP: f32 = 1.0
+const ARROW_TIP: f32 = 7.6
+const ARROW_THICK: f32 = 1.5
+const ARMS: f32 = 14.0
+const ARMS_AT: f32 = -3.8
+const ARMS_REACH: f32 = 1.08
+const ARMS_THICK: f32 = 1.9
+
+const POND_LEVEL: f32 = 12.6
+const POND_RADIUS: f32 = 16.5
+const RIPPLE_BEND: f32 = 1.05
+const RIPPLE_FADES: f32 = 16.0
+const RIPPLES: f32 = 4.0
+
+priv fn length(a: V) -> f32 { std.f32.sqrt(dot(a, a)) }
+
+priv fn from_rod(at: V, a: V, b: V, thick: f32, tip: f32) -> f32 {
+    let along = plus(b, a, -1.0)
+    let from_a = plus(at, a, -1.0)
+    let part = std.num.max(std.num.min(dot(from_a, along) / dot(along, along), 1.0), 0.0)
+    length(plus(from_a, along, 0.0 - part)) - thick - (tip - thick) * part
+}
+
+priv fn from_anchor(at: V, lift: f32) -> f32 {
+    let side = V { x: at.x.abs(), ..at }
+    let high = V { y: at.y + lift, ..side }
+    let round = length(V { x: at.x, y: high.y - RING_AT, z: 0.0 }) - RING
+    let near = std.f32.sqrt(round * round + at.z * at.z) - RING_THICK
+    near = std.num.min(near, from_rod(high, V { x: 0.0, y: RING_AT + RING, z: 0.0 }, V { x: 0.0, y: ARROW_TOP, z: 0.0 }, SHANK_THICK, SHANK_THICK))
+    near = std.num.min(near, from_rod(high, V { x: 0.0, y: BAR_AT, z: 0.0 }, V { x: BAR_HALF, y: BAR_AT, z: 0.0 }, 1.0, 1.0))
+    near = std.num.min(near, length(V { x: high.x - BAR_HALF - 0.6, y: high.y - BAR_AT, z: high.z }) - BAR_KNOB)
+    let slope = 0.74 * high.x + 0.67 * (high.y - ARROW_TIP)
+    near = std.num.min(near, std.num.max(std.num.max(slope, ARROW_TOP - high.y), high.z.abs() - ARROW_THICK))
+    let turned = std.num.max(std.num.min(side.x.atan2(side.y - ARMS_AT), ARMS_REACH), 0.0)
+    let (s, c) = turned.sin_cos()
+    near = std.num.min(near, length(plus(side, V { x: ARMS * s, y: ARMS_AT + ARMS * c, z: 0.0 }, -1.0)) - ARMS_THICK + 0.6 * turned / ARMS_REACH)
+    let (end_s, end_c) = ARMS_REACH.sin_cos()
+    let end = V { x: ARMS * end_s, y: ARMS_AT + ARMS * end_c, z: 0.0 }
+    std.num.min(near, from_rod(side, V { x: end.x - 0.3, y: end.y + 0.6, z: 0.0 }, V { x: end.x + 1.9, y: end.y - 5.4, z: 0.0 }, 2.8, 0.3))
+}
+
+priv fn anchor_side(at: V, lift: f32) -> V {
+    let e: f32 = 0.05
+    unit(V {
+        x: from_anchor(V { x: at.x + e, ..at }, lift) - from_anchor(V { x: at.x - e, ..at }, lift)
+        y: from_anchor(V { y: at.y + e, ..at }, lift) - from_anchor(V { y: at.y - e, ..at }, lift)
+        z: from_anchor(V { z: at.z + e, ..at }, lift) - from_anchor(V { z: at.z - e, ..at }, lift)
+    })
+}
+
+priv fn walk_to_anchor(from: V, along: V, lift: f32) -> Option<f32> {
+    let gone = (SLAB - from.z) / along.z
+    let last = (0.0 - SLAB - from.z) / along.z
+    for _ in 0..LONGEST_WALK {
+        let left = from_anchor(plus(from, along, gone), lift)
+        if left < TOUCH { return .Some(gone) }
+        gone += left
+        if gone > last { return .None }
+    }
+    .None
+}
+
+priv fn light_on_pond(view: Pose, at: V, phase: f32) -> f32 {
+    let far = std.num.max(length(V { y: 0.0, ..at }), 0.01)
+    let fading = (0.0 - far / RIPPLE_FADES).exp()
+    let (s, c) = (RIPPLE_BEND * far - phase).sin_cos()
+    let slope = fading * c / far
+    let n = turn(view, unit(V { x: 0.0 - slope * at.x, y: -1.0, z: 0.0 - slope * at.z }))
+    let crest = std.num.max(s, 0.0) * fading
+    std.num.min(0.05 + 0.80 * crest * crest + 0.10 * std.num.max(dot(n, V { x: TOWARD_LIGHT.0, y: TOWARD_LIGHT.1, z: TOWARD_LIGHT.2 }), 0.0), 0.62)
+}
+
+pub fn anchor_cells(part: f32, cells: u64, on_paper: bool) -> Vec<f32> {
+    let light = Vec.filled<f32>(cells * cells, UNLIT)
+    let is_anchor = Vec.filled<bool>(cells * cells, false)
+    let raised = 0.5 + 0.5 * (DROPS * part * TURN).cos()
+    let lift = LIFT * raised * std.f32.sqrt(raised)
+    let view = leaning(ANCHOR_LEAN)
+    let pose = after(view, yawing(ANCHOR_YAW + ANCHOR_SWING * (part * TURN).sin()))
+    let floating = turn(view, V { x: 0.0, y: BOB * (DROPS * part * TURN).sin(), z: 0.0 })
+    let along = turn_back(pose, V { x: 0.0, y: 0.0, z: -1.0 })
+    let step = SHIP_CELLS.to_f32() / cells.to_f32()
+    let middle = (cells.to_f32() - 1.0) / 2.0
+    for row in 0..cells {
+        let shift: f32 = if row % 2 == 1 { 0.5 } else { 0.0 }
+        let y = (row.to_f32() - middle) * step
+        for col in 0..cells {
+            let (x, k) = ((col.to_f32() + shift - middle) * step, row * cells + col)
+            let near = (y * view.y.y - POND_LEVEL) / view.y.z
+            let water = turn_back(view, V { x, y, z: near })
+            if water.x * water.x + water.z * water.z < POND_RADIUS * POND_RADIUS {
+                let wave = light_on_pond(view, water, RIPPLES * part * TURN)
+                light[k] = if on_paper { 0.95 - 1.1 * wave } else { wave }
+            } else { near = -1000.0 }
+            let from = turn_back(pose, plus(V { x, y, z: 0.0 }, floating, -1.0))
+            let .Some(gone) = walk_to_anchor(from, along, lift) else { continue }
+            if 0.0 - gone < near { continue }
+            let n = turn(pose, anchor_side(plus(from, along, gone), lift))
+            let toward = std.num.max(n.x * TOWARD_LIGHT.0 + n.y * TOWARD_LIGHT.1 + n.z * TOWARD_LIGHT.2, 0.0)
+            light[k] = std.num.min(0.18 + 0.72 * toward * std.f32.sqrt(toward) + 0.45 * shine(toward, n.z), 1.0)
+            is_anchor[k] = true
+        }
+    }
+    clear_around(mut light, is_anchor, cells)
+    light
+}
+
+pub fn anchor<Msg>(mut v: ui.View<Msg>, key: str, side: f32, p: runbay.look.Palette) {
+    let cells = cells_for(side)
+    picture(mut v, key, side, anchor_cells(turn_at(v.now_ns, ANCHOR_NS), cells, p.light), cells, p)
+}

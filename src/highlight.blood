@@ -1,0 +1,198 @@
+/// Colors for the logs and for what `inspect` answers, so that errors, dates and values stand out.
+///
+/// - Each byte of a line gets an ink and each ink is drawn as a line of its own, with spaces where the others go.
+///   The font gives every character the same width, so they fit together without measuring any piece.
+/// - That does not hold from U+3000 up, where characters take two cells: those lines are drawn in one ink.
+/// - The level of a log line is the first word that looks like one. In lowercase it only counts next to a mark, as
+///   in `level=error` or `[warn]`, because "no error" in the middle of a sentence means nothing.
+namespace runbay
+
+@derive(Copy, Eq, Show)
+pub enum Ink { Plain, Faint, Accent, Second, Good, Warn, Bad, Link }
+
+const DRAWN_INKS: [Ink; 7] = [.Plain, .Faint, .Accent, .Second, .Good, .Warn, .Bad]
+const FIRST_WIDE_BYTE: u8 = 0xe3
+
+pub fn ink_color(ink: Ink, p: look.Palette) -> ui.Color {
+    match ink { .Plain => p.text, .Faint => p.muted, .Accent | .Link => p.accent, .Second => p.second, .Good => p.good, .Warn => p.warn, .Bad => p.bad }
+}
+
+pub struct Layer { pub ink: Ink, pub text: str }
+
+pub fn layers_of(line: str, inks: Vec<Ink>, from: u64, to: u64) -> Vec<Layer> {
+    let out: Vec<Layer> = []
+    let wide = false
+    for i in from..to { if line.byte(i) >= FIRST_WIDE_BYTE { wide = true } }
+    for ink in DRAWN_INKS {
+        if wide && !(ink is .Plain) { continue }
+        let text = std.bytes.Bytes.new()
+        let end: u64 = 0
+        for i in from..to {
+            let b = line.byte(i)
+            if inks[i] == ink || (wide && !(inks[i] is .Link)) {
+                text.push_byte(b)
+                if b != ' ' { end = text.len() }
+            } else if is_char_start(b) { text.push_byte(' ') }
+        }
+        if end > 0 { out.push(Layer { ink, text: std.text.from_utf8_lossy(text)[0..end].clone() }) }
+    }
+    out
+}
+
+priv fn paint_range(mut inks: Vec<Ink>, from: u64, to: u64, ink: Ink) { for i in from..to { inks[i] = ink } }
+
+pub fn inks_of(line: str, is_json: bool) -> Vec<Ink> {
+    let inks = if is_json || line.starts_with("{") { json_inks(line) } else { log_inks(line) }
+    if !is_json { paint_level(line, mut inks) }
+    for link in links_in(line) { paint_range(mut inks, link.from, link.to, .Link) }
+    inks
+}
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+
+priv fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+priv fn byte_at(line: str, i: u64) -> u8 { if i < line.len() { line.byte(i) } else { ' ' } }
+
+priv fn byte_before(line: str, i: u64) -> u8 { if i > 0 { line.byte(i - 1) } else { ' ' } }
+
+priv fn quote_end(line: str, from: u64) -> Option<u64> {
+    let i = from + 1
+    while i < line.len() {
+        if line.byte(i) == '\\' { i += 2; continue }
+        if line.byte(i) == '"' { return .Some(i + 1) }
+        i += 1
+    }
+    .None
+}
+
+priv fn json_inks(line: str) -> Vec<Ink> {
+    let inks = Vec.filled<Ink>(line.len(), .Plain)
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        let end = i + 1
+        if b == '"' {
+            end = quote_end(line, i) ?? line.len()
+            let after = end
+            while byte_at(line, after) == ' ' && after < line.len() { after += 1 }
+            paint_range(mut inks, i, end, if byte_at(line, after) == ':' { .Second } else { .Accent })
+        } else if is_digit(b) || is_letter(b) {
+            while end < line.len() && (is_digit(line.byte(end)) || is_letter(line.byte(end)) || line.byte(end) == '.' || line.byte(end) == '-' || line.byte(end) == '+') { end += 1 }
+            let word = line[i..end].clone()
+            let ink: Ink = if is_digit(b) || word == "true" || word == "false" { .Warn } else if word == "null" { .Faint } else { .Plain }
+            paint_range(mut inks, if is_digit(b) && byte_before(line, i) == '-' { i - 1 } else { i }, end, ink)
+        } else if b < 0x80 { inks[i] = .Faint }
+        i = end
+    }
+    inks
+}
+
+priv fn log_inks(line: str) -> Vec<Ink> {
+    let inks = Vec.filled<Ink>(line.len(), .Plain)
+    let start = time_end(line)
+    paint_range(mut inks, 0, start, .Faint)
+    while start < line.len() && line.byte(start) == ' ' { start += 1 }
+    if byte_at(line, start) == '[' {
+        let end = start + 1
+        while is_digit(byte_at(line, end)) { end += 1 }
+        if end > start + 1 && byte_at(line, end) == ']' { paint_range(mut inks, start, end + 1, .Faint); start = end + 1 }
+    }
+    if byte_at(line, 0) == '#' && is_digit(byte_at(line, 1)) { start = paint_build_step(line, mut inks) }
+    let i = start
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '"' && quote_end(line, i) is .Some(end) { paint_range(mut inks, i, end, .Accent); i = end; continue }
+        if !is_digit(b) && !is_letter(b) { i += 1; continue }
+        let end = i
+        while end < line.len() && is_word_byte(line.byte(end)) { end += 1 }
+        while end > i && (line.byte(end - 1) == '.' || line.byte(end - 1) == ',') { end -= 1 }
+        if inks[i] is .Plain && is_digit(b) && is_amount(line[i..end]) && byte_before(line, i) < 0x80 { paint_range(mut inks, i, end, .Second) }
+        i = std.num.max(end, i + 1)
+    }
+    inks
+}
+
+priv fn is_word_byte(b: u8) -> bool { is_digit(b) || is_letter(b) || b == '.' || b == ',' || b == '_' || b == '-' || b == '%' }
+
+const LONGEST_UNIT: u64 = 3
+
+priv fn is_amount(word: str) -> bool {
+    let i: u64 = 0
+    while i < word.len() && (is_digit(word.byte(i)) || word.byte(i) == '.' || word.byte(i) == ',') { i += 1 }
+    if word.len() - i > LONGEST_UNIT { return false }
+    for k in i..word.len() { if !is_letter(word.byte(k)) && word.byte(k) != '%' { return false } }
+    true
+}
+
+priv fn paint_build_step(line: str, mut inks: Vec<Ink>) -> u64 {
+    let i = line.find(" ") ?? line.len()
+    paint_range(mut inks, 0, i, .Faint)
+    if i >= line.len() { return i }
+    let rest = line[i + 1..].clone()
+    for (word, ink) in [("DONE", Ink.Good), ("CACHED", .Faint), ("CANCELED", .Warn)] {
+        if rest.starts_with(word) { paint_range(mut inks, i + 1, i + 1 + word.len(), ink) }
+    }
+    let end = rest.find("]") ?? 0
+    if !rest.starts_with("[") || end == 0 { return i + 1 }
+    paint_range(mut inks, i + 1, i + 2 + end, .Second)
+    i + 2 + end
+}
+
+priv fn time_end(line: str) -> u64 {
+    let boxed = line.starts_with("[")
+    let i: u64 = if boxed { 1 } else { 0 }
+    let end: u64 = 0
+    while i < line.len() {
+        let marks: u64 = 0
+        let j = i
+        while j < line.len() && is_time_byte(line.byte(j)) {
+            if line.byte(j) == ':' || line.byte(j) == '-' || line.byte(j) == '/' { marks += 1 }
+            j += 1
+        }
+        let after = byte_at(line, j)
+        if j == i || !(after == ' ' || after == ']' || after == '|') { return end }
+        let word = line[i..j].clone()
+        let is_zone = end > 0 && (word == "UTC" || word == "GMT" || word == "Z" || ((word.starts_with("+") || word.starts_with("-")) && word.len() >= 5))
+        if !is_zone && !(is_digit(line.byte(i)) && marks >= 2) { return end }
+        end = j
+        if after != ' ' { return if boxed && after == ']' { j + 1 } else { end } }
+        i = j + 1
+    }
+    end
+}
+
+priv fn is_time_byte(b: u8) -> bool { is_digit(b) || b == ':' || b == '-' || b == '/' || b == '.' || b == ',' || b == '+' || b == 'T' || b == 'Z' || b == 'U' || b == 'C' || b == 'G' || b == 'M' }
+
+const LEVELS: [(str, Ink); 24] = [
+    ("error", .Bad), ("err", .Bad), ("fatal", .Bad), ("panic", .Bad), ("critical", .Bad), ("crit", .Bad), ("severe", .Bad), ("emerg", .Bad), ("alert", .Bad)
+    ("warn", .Warn), ("warning", .Warn), ("wrn", .Warn)
+    ("info", .Good), ("inf", .Good), ("notice", .Good), ("log", .Good)
+    ("debug", .Faint), ("dbg", .Faint), ("trace", .Faint), ("verbose", .Faint), ("detail", .Faint), ("hint", .Faint), ("statement", .Faint), ("context", .Faint)
+]
+
+priv fn paint_level(line: str, mut inks: Vec<Ink>) {
+    let i: u64 = 0
+    while i < line.len() {
+        if !is_letter(line.byte(i)) { i += 1; continue }
+        let end = i
+        let capitals = true
+        while end < line.len() && (is_letter(line.byte(end)) || is_digit(line.byte(end)) || line.byte(end) == '_') {
+            if !(line.byte(end) >= 'A' && line.byte(end) <= 'Z') { capitals = false }
+            end += 1
+        }
+        let (before, after) = (byte_before(line, i), byte_at(line, end))
+        let quoted = before == '"' && after == '"'
+        let marked = quoted || after == ':' || (before == '[' && after == ']') || (before == '<' && after == '>') || before == '='
+        let inside_text = inks[i] is .Accent | .Second
+        if (marked || capitals) && (!inside_text || (quoted && inks[i] is .Accent)) {
+            let word = line[i..end].lower()
+            for (name, ink) in LEVELS {
+                if word != name || (!marked && ink is .Faint) || (!marked && name == "log") { continue }
+                paint_range(mut inks, i, end, ink)
+                return
+            }
+        }
+        i = end
+    }
+}

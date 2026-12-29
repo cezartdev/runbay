@@ -1,0 +1,36 @@
+/// Tests for `src/builds.blood` and `src/inspect.blood`.
+namespace runbay
+
+test "the build history is read, and lines that are not a build are skipped" {
+    let text = "WARNING: something\n{\"cached_steps\":3,\"completed_at\":\"2026-12-28T21:33:25.537Z\",\"created_at\":\"2026-12-28T21:33:23.117Z\",\"name\":\"build\",\"ref\":\"default/default/0l85zs\",\"status\":\"Completed\",\"total_steps\":11}\n{\"created_at\":\"2026-12-28T21:33:23.117Z\",\"ref\":\"a/b/x1\",\"status\":\"Running\"}\n{\"ref\":\"a/b/x & calc\"}\n{\"ref\":\"a/b/x2\",\"status\":\"Error\",\"completed_at\":\"2026-12-28T21:33:23.117Z\"}\n"
+    let now = (try std.time.parse_rfc3339("2026-12-28T21:34:23.117Z")).ok() ?? { assert false; return }
+    let all = read_builds(text, now.ns)
+    assert all.len() == 3
+    assert all[0].id == "0l85zs" && all[0].name == "build" && all[0].phase == .Done
+    assert (all[0].steps, all[0].cached, all[0].took_ms, all[0].age) == (11, 3, 2420, 60)
+    assert (all[1].phase, all[1].took_ms) == (.Running, 60000)
+    assert all[2].phase == .Failed
+}
+
+test "how long a build took is short to read" {
+    assert took_text(2420) == "2.4 s"
+    assert took_text(65_000) == "1 min 5 s"
+    assert took_text(7_320_000) == "2 h 2 min"
+}
+
+test "the last line of a failure is the reason" {
+    assert last_line("a\n ERROR: no \n\n") == "ERROR: no"
+    assert last_line("").is_empty()
+}
+
+test "JSON is laid out without changing what it says" {
+    let body = "{\"a\":1.50,\"b\":[],\"c\":{\"d\":[9007199254740993,\"x,{\\\"y\"]},\"e\":{ }}"
+    assert json_lines(std.bytes.of_str(body)) == ["{", "  \"a\": 1.50,", "  \"b\": [],", "  \"c\": {", "    \"d\": [", "      9007199254740993,", "      \"x,{\\\"y\"", "    ]", "  },", "  \"e\": {}", "}"]
+    assert json_lines([]).is_empty()
+}
+
+test "mounts show volumes by name and Windows folders as Windows writes them" {
+    let body = "{\"Mounts\":[{\"Type\":\"volume\",\"Name\":\"data\",\"Source\":\"/var/lib/docker/volumes/data/_data\",\"Destination\":\"/data\",\"RW\":true},{\"Type\":\"bind\",\"Source\":\"/mnt/c/a b/x\",\"Destination\":\"/app\",\"RW\":false}]}"
+    let all = (try read_mounts(std.bytes.of_str(body))).ok() ?? []
+    assert all == [Mount { kind: "bind", source: "C:\\a b\\x", target: "/app", writable: false }, Mount { kind: "volume", source: "data", target: "/data", writable: true }]
+}

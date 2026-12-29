@@ -5,12 +5,12 @@
 namespace runbay
 
 @derive(Copy, Eq, Show)
-pub enum Column { Name, Status, Id, Image, Ports, Cpu, Mem, Started, Tag, Users, Age, Size }
+pub enum Column { Name, Status, Id, Image, Ports, Cpu, Mem, Started, Tag, Users, Steps, Took, Age, Size }
 
 pub fn Column.key(c: Column) -> str {
     match c {
         .Name => "name", .Status => "status", .Id => "id", .Image => "image", .Ports => "ports", .Cpu => "cpu", .Mem => "mem", .Started => "started"
-        .Tag => "tag", .Users => "users", .Age => "age", .Size => "size"
+        .Tag => "tag", .Users => "users", .Steps => "steps", .Took => "took", .Age => "age", .Size => "size"
     }
 }
 
@@ -19,6 +19,7 @@ pub fn Page.columns(page: Page) -> Vec<Column> {
         .Containers => [.Name, .Status, .Id, .Image, .Ports, .Cpu, .Mem, .Started]
         .Images => [.Name, .Tag, .Id, .Age, .Size]
         .Volumes => [.Name, .Users, .Age, .Size]
+        .Builds => [.Name, .Status, .Id, .Steps, .Took, .Age]
         .Settings => []
     }
 }
@@ -26,13 +27,13 @@ pub fn Page.columns(page: Page) -> Vec<Column> {
 priv fn Column.natural_width(c: Column) -> f32 {
     match c {
         .Name => 130.0, .Status => 152.0, .Id => 88.0, .Image => 142.0, .Ports => 76.0, .Cpu => 66.0, .Mem => 70.0, .Started => 92.0
-        .Tag => 130.0, .Users => 200.0, .Age => 108.0, .Size => 84.0
+        .Tag => 130.0, .Users => 200.0, .Steps => 104.0, .Took => 72.0, .Age => 108.0, .Size => 84.0
     }
 }
 
-fn Column.is_right_aligned(c: Column) -> bool { c is .Cpu | .Mem | .Size }
+fn Column.is_right_aligned(c: Column) -> bool { c is .Cpu | .Mem | .Size | .Took }
 
-fn Column.starts_descending(c: Column) -> bool { c is .Cpu | .Mem | .Size | .Started | .Age }
+fn Column.starts_descending(c: Column) -> bool { c is .Took | .Cpu | .Mem | .Size | .Started | .Age }
 
 fn column_title(s: State, c: Column) -> str {
     match c {
@@ -46,7 +47,9 @@ fn column_title(s: State, c: Column) -> str {
         .Started => s.t("Último inicio", "Last started")
         .Tag => s.t("Etiqueta", "Tag")
         .Users => s.t("Lo usa", "Used by")
-        .Age => if s.page is .Images { s.t("Creada", "Created") } else { s.t("Creado", "Created") }
+        .Steps => s.t("Pasos", "Steps")
+        .Took => s.t("Duración", "Duration")
+        .Age => if s.page is .Images | .Builds { s.t("Creada", "Created") } else { s.t("Creado", "Created") }
         .Size => s.t("Tamaño", "Size")
     }
 }
@@ -180,6 +183,23 @@ pub fn State.sorted_volumes(s: State) -> Vec<Volume> {
             .Age => recency(x.age)
             .Size => if x.size is .Some(n) { .Number(n.to_f64()) } else { .Missing }
             _ => .Text(x.name.lower())
+        })
+    }
+    [shown[k].clone() for k in sorted(ranks, grid.down)]
+}
+
+pub fn State.sorted_builds(s: State) -> Vec<Build> {
+    let grid = s.prefs.grids[page_index(.Builds)].clone()
+    let shown = [b.clone() for b in s.builds if s.shows_build(b)]
+    let ranks: Vec<SortValue> = []
+    for b in shown {
+        ranks.push(match grid.sort_by {
+            .Status => .Number(match b.phase { .Running => 0.0, .Failed => 1.0, .Canceled => 2.0, .Done => 3.0 })
+            .Id => .Text(b.id.clone())
+            .Steps => .Number(b.steps.to_f64())
+            .Took => .Number(b.took_ms.to_f64())
+            .Age => recency(.Some(b.age))
+            _ => if b.name.is_empty() { .Missing } else { .Text(b.name.lower()) }
         })
     }
     [shown[k].clone() for k in sorted(ranks, grid.down)]
