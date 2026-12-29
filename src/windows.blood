@@ -5,9 +5,6 @@
 /// - Windows does not let the app's loop run while it resizes a window, and the background would show instead
 ///   of the interface. So the main window's edges are moved by the app: `main_proc` notes the edge and
 ///   `follow_edge_drag` moves it, right after Windows composes a frame.
-/// - Windows only animates windows with a caption, a system menu and a minimize box, so `swap_windows` adds
-///   them for the animation and removes only what it added. The old window ends up hidden but not minimized,
-///   so that it can be drawn and resized if it comes back.
 /// - The hidden icons flyout stays open while a menu is open, but Windows has to be told that there is one.
 /// - `ShellExecute` returns more than 32 when it could start the program.
 namespace runbay.sys
@@ -33,11 +30,8 @@ const LANG_SPANISH: u16 = 0x0a
 const SW_HIDE: i32 = 0
 const SW_SHOWNORMAL: i32 = 1
 const SW_SHOWNOACTIVATE: i32 = 4
-const SW_SHOWMINNOACTIVE: i32 = 7
 const SW_SHOWNA: i32 = 8
 const SW_RESTORE: i32 = 9
-const GWL_STYLE: i32 = -16
-const WS_FRAMED: u64 = 0xCA0000
 const WM_NCCALCSIZE: u32 = 0x83
 const WM_NCPAINT: u32 = 0x85
 const WM_NCACTIVATE: u32 = 0x86
@@ -48,7 +42,6 @@ const WS_EX_TOOLWINDOW: u64 = 0x80
 const WS_EX_APPWINDOW: u64 = 0x40000
 const WS_EX_LAYERED: u64 = 0x80000
 const LWA_ALPHA: u32 = 2
-const SWP_FRAME_ONLY: u32 = 0x37
 const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042
 const SWP_NOSIZE_NOACTIVATE: u32 = 0x11
 const HWND_TOPMOST: u64 = 0xFFFFFFFFFFFFFFFF
@@ -251,34 +244,15 @@ pub fn make_transparent(hwnd: u64) needs { Win32 } {
     set_alpha(hwnd, 0.0)
 }
 
+pub fn make_opaque(hwnd: u64) needs { Win32 } {
+    set_alpha(hwnd, 1.0)
+    set_layered(hwnd, false)
+}
+
 pub fn wants_animation() -> bool needs { Win32 } {
     let wants: Vec<i32> = [1, 0, 0, 0]
     let _ = Win32.system_rect(SPI_GETCLIENTAREAANIMATION, 0, mut wants, 0)
     wants[0] != 0
-}
-
-const SWAP_ANIMATION_MS: u32 = 260
-
-pub fn swap_windows(old: u64, new: u64) needs { Win32 } {
-    let styles = (Win32.window_long(old, GWL_STYLE), Win32.window_long(new, GWL_STYLE))
-    set_frame_style(old, styles.0 | WS_FRAMED)
-    set_frame_style(new, styles.1 | WS_FRAMED)
-    let _ = Win32.set_attribute(new, DWMWA_TRANSITIONS_OFF, [1], 4)
-    let _ = Win32.show_window(new, SW_SHOWMINNOACTIVE)
-    let _ = Win32.set_attribute(new, DWMWA_TRANSITIONS_OFF, [0], 4)
-    set_alpha(new, 1.0)
-    set_layered(new, false)
-    let _ = Win32.show_window(new, SW_RESTORE)
-    let _ = Win32.set_foreground(new)
-    let _ = Win32.show_window(old, SW_SHOWMINNOACTIVE)
-    if wants_animation() { Win32.pause(SWAP_ANIMATION_MS) }
-    remove_added_frame(new, styles.1)
-    let _ = Win32.show_window(old, SW_HIDE)
-    show_transparent(old)
-    let _ = Win32.show_window(old, SW_HIDE)
-    set_alpha(old, 1.0)
-    set_layered(old, false)
-    remove_added_frame(old, styles.0)
 }
 
 pub fn show_transparent(hwnd: u64) needs { Win32 } {
@@ -286,16 +260,6 @@ pub fn show_transparent(hwnd: u64) needs { Win32 } {
     let _ = Win32.set_attribute(hwnd, DWMWA_TRANSITIONS_OFF, [1], 4)
     let _ = Win32.show_window(hwnd, SW_SHOWNOACTIVATE)
     let _ = Win32.set_attribute(hwnd, DWMWA_TRANSITIONS_OFF, [0], 4)
-}
-
-priv fn remove_added_frame(hwnd: u64, before: u64) needs { Win32 } {
-    set_frame_style(hwnd, Win32.window_long(hwnd, GWL_STYLE) & ((WS_FRAMED & (before ^ 0xFFFFFFFFFFFFFFFF)) ^ 0xFFFFFFFFFFFFFFFF))
-}
-
-priv fn set_frame_style(hwnd: u64, style: u64) needs { Win32 } {
-    if Win32.window_long(hwnd, GWL_STYLE) == style { return }
-    let _ = Win32.set_window_long(hwnd, GWL_STYLE, style)
-    let _ = Win32.set_window_pos(hwnd, 0, 0, 0, 0, 0, SWP_FRAME_ONLY)
 }
 
 @c_fn("runbay_panel_proc")

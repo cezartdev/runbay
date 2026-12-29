@@ -1,62 +1,200 @@
-/// Shapes drawn with dots, like the ones in Blood's own demos: a ring that turns while Docker starts, and a
-/// ball that stands for the Blood tone.
+/// Shapes drawn with dots, like the ones in Blood's own demos: the ship of the logo, which sails while Docker
+/// starts, and a ball that stands for the Blood tone.
 ///
-/// - The ring is a torus sampled point by point and kept by depth, one sample per cell. Odd rows are shifted by
-///   half a cell, as in a halftone print.
-/// - In the light theme it is ink on paper: the more light, the smaller the dot.
-/// - A canvas holds 256 strokes, so each half of the ring has its own.
-/// - It moves with the time of the frame. `main` asks for frames only while the ring is on screen.
+/// - The ship is a hull and six boxes in three dimensions, seen from above and from one side, and measured in
+///   cells of the 40 by 40 grid. Each cell looks straight ahead and takes the light of the nearest face,
+///   rounded off so that each box has a shine.
+/// - The sea is a disc with waves that run from stern to bow. The ship rises and pitches with the one that is
+///   passing under it. A cell finds the water by halving the distance in which it can be.
+/// - The sea leaves an empty line around the ship, so that they do not merge.
+/// - Odd rows are shifted by half a cell, as in a halftone print.
+/// - In the light theme it is ink on paper: the more light, the smaller the dot. Except in the sea, where the
+///   crests are what has to stand out.
+/// - A canvas holds 256 strokes, so the ship is drawn in bands. A small ship has fewer and larger dots.
+/// - It moves with the time of the frame. `main` asks for frames only while the ship is on screen.
 namespace runbay.halftone
 
-const CELLS: u64 = 32
-const MIDDLE: f32 = 15.5
+pub const SHIP_CELLS: u64 = 40
 const TURN: f32 = 6.2831855
-const AROUND: u64 = 96
-const ACROSS: u64 = 40
-const RING_RADIUS: f32 = 8.6
-const TUBE_RADIUS: f32 = 4.0
+const SHIP_PART: f32 = 0.86
+const SHIP_BANDS: u64 = 8
 const UNLIT: f32 = -1.0
+
+const VIEW_YAW: f32 = -0.72
+const VIEW_LEAN: f32 = 0.56
+const SWAY: f32 = 0.10
+
+const SEA_RADIUS: f32 = 18.4
+const SEA_LEVEL: f32 = 8.2
+const WAVE: f32 = 2.5
+const WAVE_BEND: f32 = 0.21
+const CHOP: f32 = 0.35
+const WAVES_A_VOYAGE: f32 = 2.0
+const SEA_REACH: f32 = 7.5
+const SEA_STEPS: u64 = 9
+
+const PITCH_PART: f32 = 0.52
+const BOW_DOWN: f32 = 0.07
+const ROLL: f32 = 0.20
+const HEAVE_PART: f32 = 0.9
+
+const BOX_HALF: f32 = 2.5
+const BOX_DEPTH: f32 = 2.6
+const BOX_STEP: f32 = 6.6
+const TOP_BOX: f32 = -11.1
+const CARGO_AFT: f32 = 1.6
+
 const RIPPLE_DOTS: u64 = 28
 const RIPPLE_NS: u64 = 1_800_000_000
-const TUMBLE_NS: u64 = 6_000_000_000
+const VOYAGE_NS: u64 = 6_000_000_000
 
 priv const TOWARD_LIGHT: (f32, f32, f32) = (-0.48, -0.62, 0.62)
 
 priv fn turn_at(now_ns: u64, period_ns: u64) -> f32 { (now_ns % period_ns).to_f32() / period_ns.to_f32() }
 
+priv fn shine(toward: f32, nz: f32) -> f32 {
+    let back = std.num.max(2.0 * toward * nz - TOWARD_LIGHT.2, 0.0)
+    let sharp = back * back * back * back
+    sharp * sharp
+}
+
 priv fn lit(nx: f32, ny: f32, nz: f32) -> f32 {
     let toward = nx * TOWARD_LIGHT.0 + ny * TOWARD_LIGHT.1 + nz * TOWARD_LIGHT.2
-    let shine = std.num.max(2.0 * toward * nz - TOWARD_LIGHT.2, 0.0)
-    let sharp = shine * shine * shine * shine
-    std.num.min(0.16 + 0.54 * std.num.max(toward, 0.0) + 0.5 * sharp * sharp, 1.0)
+    std.num.min(0.16 + 0.54 * std.num.max(toward, 0.0) + 0.5 * shine(toward, nz), 1.0)
 }
 
-pub fn ring_cells(part: f32) -> Vec<f32> {
-    let light = Vec.filled<f32>(CELLS * CELLS, UNLIT)
-    let depth = Vec.filled<f32>(CELLS * CELLS, -1000.0)
-    let (sin_a, cos_a) = (0.55 + 0.45 * (part * TURN).sin()).sin_cos()
-    let (sin_b, cos_b) = (part * TURN).sin_cos()
-    for i in 0..AROUND {
-        let (sin_u, cos_u) = (i.to_f32() / AROUND.to_f32() * TURN).sin_cos()
-        for j in 0..ACROSS {
-            let (sin_w, cos_w) = (j.to_f32() / ACROSS.to_f32() * TURN).sin_cos()
-            let far = RING_RADIUS + TUBE_RADIUS * cos_w
-            let (x, y, z) = turned((far * cos_u, far * sin_u, TUBE_RADIUS * sin_w), sin_a, cos_a, sin_b, cos_b)
-            let row = std.f32.floor(MIDDLE + y + 0.5)
-            let shift: f32 = if row.to_u64() % 2 == 1 { 0.5 } else { 0.0 }
-            let cell = row.to_u64() * CELLS + std.f32.floor(MIDDLE + x - shift + 0.5).to_u64()
-            if z <= depth[cell] { continue }
-            depth[cell] = z
-            let (nx, ny, nz) = turned((cos_w * cos_u, cos_w * sin_u, sin_w), sin_a, cos_a, sin_b, cos_b)
-            light[cell] = lit(nx, ny, nz)
+@derive(Copy)
+priv struct V { x: f32, y: f32, z: f32 }
+
+priv fn dot(a: V, b: V) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+priv fn plus(a: V, b: V, times: f32) -> V { V { x: a.x + b.x * times, y: a.y + b.y * times, z: a.z + b.z * times } }
+priv fn unit(a: V) -> V { let long = std.f32.sqrt(dot(a, a)); V { x: a.x / long, y: a.y / long, z: a.z / long } }
+
+@derive(Copy)
+priv struct Pose { x: V, y: V, z: V }
+
+priv fn turn(q: Pose, a: V) -> V { V { x: dot(q.x, a), y: dot(q.y, a), z: dot(q.z, a) } }
+priv fn turn_back(q: Pose, a: V) -> V { plus(plus(plus(V { x: 0.0, y: 0.0, z: 0.0 }, q.x, a.x), q.y, a.y), q.z, a.z) }
+priv fn after(a: Pose, b: Pose) -> Pose { Pose { x: turn_back(b, a.x), y: turn_back(b, a.y), z: turn_back(b, a.z) } }
+
+priv fn leaning(angle: f32) -> Pose { let (s, c) = angle.sin_cos(); Pose { x: V { x: 1.0, y: 0.0, z: 0.0 }, y: V { x: 0.0, y: c, z: s }, z: V { x: 0.0, y: 0.0 - s, z: c } } }
+priv fn yawing(angle: f32) -> Pose { let (s, c) = angle.sin_cos(); Pose { x: V { x: c, y: 0.0, z: s }, y: V { x: 0.0, y: 1.0, z: 0.0 }, z: V { x: 0.0 - s, y: 0.0, z: c } } }
+priv fn pitching(angle: f32) -> Pose { let (s, c) = angle.sin_cos(); Pose { x: V { x: c, y: 0.0 - s, z: 0.0 }, y: V { x: s, y: c, z: 0.0 }, z: V { x: 0.0, y: 0.0, z: 1.0 } } }
+
+priv struct Solid { middle: V, half: V, faces: Vec<(V, f32)>, is_hull: bool }
+
+priv fn flat_faces(half: V) -> Vec<(V, f32)> {
+    [
+        (V { x: 0.0, y: -1.0, z: 0.0 }, half.y), (V { x: 0.0, y: 1.0, z: 0.0 }, half.y)
+        (V { x: 0.0, y: 0.0, z: -1.0 }, half.z), (V { x: 0.0, y: 0.0, z: 1.0 }, half.z)
+    ]
+}
+
+priv fn cargo_ship() -> Vec<Solid> {
+    let hull = V { x: 14.6, y: 3.9, z: 4.6 }
+    let sides = flat_faces(hull)
+    sides.push((V { x: -1.0, y: 0.35, z: 0.0 }, hull.x - 0.35 * hull.y))
+    for side in [-0.78f32, 0.78] { sides.push((V { x: 0.62, y: 0.40, z: side }, 0.62 * hull.x - 0.40 * hull.y)) }
+    let all: Vec<Solid> = [Solid { middle: V { x: 0.0, y: 9.2, z: 0.0 }, half: hull, faces: sides, is_hull: true }]
+    let half = V { x: BOX_HALF, y: BOX_HALF, z: BOX_DEPTH }
+    for row in 0..3u64 { for i in 0..row + 1 {
+        let faces = flat_faces(half)
+        for end in [-1.0f32, 1.0] { faces.push((V { x: end, y: 0.0, z: 0.0 }, half.x)) }
+        all.push(Solid { middle: V { x: (i.to_f32() - row.to_f32() / 2.0) * BOX_STEP - CARGO_AFT, y: TOP_BOX + row.to_f32() * BOX_STEP, z: 0.0 }, half, faces, is_hull: false })
+    } }
+    all
+}
+
+priv struct Hit { depth: f32, normal: V, at: V }
+
+priv fn hit(b: Solid, from: V, along: V) -> Option<Hit> {
+    let p = plus(from, b.middle, -1.0)
+    let (enter, leave): (f32, f32) = (-1000.0, 1000.0)
+    let normal = along
+    for face in b.faces {
+        let left = face.1 - dot(face.0, p)
+        let toward = dot(face.0, along)
+        if toward.abs() < 0.00001 { if left < 0.0 { return .None }; continue }
+        let t = left / toward
+        if toward < 0.0 { enter = std.num.max(enter, t) } else if t < leave { leave = t; normal = face.0 }
+    }
+    if enter >= leave { return .None }
+    let at = plus(p, along, leave)
+    .Some(Hit { depth: leave, normal, at: V { x: at.x / b.half.x, y: at.y / b.half.y, z: at.z / b.half.z } })
+}
+
+priv fn light_on(b: Solid, h: Hit, pose: Pose) -> f32 {
+    let soft = if b.is_hull { V { x: 0.05, y: 0.15, z: 0.05 } } else { V { x: 0.22, y: 0.22, z: 0.22 } }
+    let n = turn(pose, unit(plus(unit(h.normal), V { x: h.at.x * soft.x, y: h.at.y * soft.y, z: h.at.z * soft.z }, 1.0)))
+    let toward = std.num.max(n.x * TOWARD_LIGHT.0 + n.y * TOWARD_LIGHT.1 + n.z * TOWARD_LIGHT.2, 0.0)
+    std.num.min(0.10 + 0.80 * toward * std.f32.sqrt(toward) + 0.45 * shine(toward, n.z), 1.0)
+}
+
+priv struct Sea { along: f32, across: f32, phase: f32 }
+
+priv fn swell(q: Sea, at: V) -> f32 {
+    let (s, c) = (at.x * q.along + at.z * q.across, at.x * q.across - at.z * q.along)
+    WAVE * (WAVE_BEND * s - q.phase).sin() + CHOP * (0.75 * s + 0.5 * c - 2.0 * q.phase).sin()
+}
+
+priv fn sea_at(q: Sea, view: Pose, x: f32, y: f32) -> Option<V> {
+    let still = (y * view.y.y - SEA_LEVEL) / view.y.z
+    let half_way = turn_back(view, V { x, y, z: still })
+    if half_way.x.abs() > SEA_RADIUS || half_way.z.abs() > SEA_RADIUS + SEA_REACH { return .None }
+    let (far, near) = (still - SEA_REACH, still + SEA_REACH)
+    let at = half_way
+    for _ in 0..SEA_STEPS {
+        let t = (far + near) / 2.0
+        at = turn_back(view, V { x, y, z: t })
+        if at.y - SEA_LEVEL > swell(q, at) { far = t } else { near = t }
+    }
+    if at.x * at.x + at.z * at.z > SEA_RADIUS * SEA_RADIUS { .None } else { .Some(at) }
+}
+
+priv fn light_on_sea(q: Sea, view: Pose, at: V) -> f32 {
+    let slope: (f32, f32) = (swell(q, V { x: at.x + 0.4, ..at }) - swell(q, V { x: at.x - 0.4, ..at }), swell(q, V { z: at.z + 0.4, ..at }) - swell(q, V { z: at.z - 0.4, ..at }))
+    let n = turn(view, unit(V { x: slope.0, y: -0.8, z: slope.1 }))
+    let toward = std.num.max(n.x * TOWARD_LIGHT.0 + n.y * TOWARD_LIGHT.1 + n.z * TOWARD_LIGHT.2, 0.0)
+    let crest = std.num.max(swell(q, at) / WAVE, 0.0)
+    let foam = crest * crest * crest
+    std.num.min(0.30 * toward * toward * toward * toward + 0.42 * foam * foam, 0.6)
+}
+
+pub fn ship_cells(part: f32, cells: u64, on_paper: bool) -> Vec<f32> {
+    let light = Vec.filled<f32>(cells * cells, UNLIT)
+    let is_ship = Vec.filled<bool>(cells * cells, false)
+    let solids = cargo_ship()
+    let phase = WAVES_A_VOYAGE * part * TURN
+    let sea = Sea { along: VIEW_YAW.cos(), across: 0.0 - VIEW_YAW.sin(), phase }
+    let climb = PITCH_PART * (WAVE * WAVE_BEND * phase.cos()).atan() - BOW_DOWN
+    let view = leaning(VIEW_LEAN)
+    let pose = after(after(after(view, yawing(VIEW_YAW + SWAY * (part * TURN).sin())), pitching(climb)), leaning(ROLL * (phase + 0.8).sin()))
+    let keel = V { x: 0.0, y: SEA_LEVEL, z: 0.0 }
+    let lifted = turn(view, V { x: 0.0, y: SEA_LEVEL - HEAVE_PART * WAVE * phase.sin(), z: 0.0 })
+    let along = turn_back(pose, V { x: 0.0, y: 0.0, z: 1.0 })
+    let step = SHIP_CELLS.to_f32() / cells.to_f32()
+    let middle = (cells.to_f32() - 1.0) / 2.0
+    for row in 0..cells {
+        let shift: f32 = if row % 2 == 1 { 0.5 } else { 0.0 }
+        let y = (row.to_f32() - middle) * step
+        for col in 0..cells {
+            let (x, k) = ((col.to_f32() + shift - middle) * step, row * cells + col)
+            let near: f32 = -1000.0
+            if sea_at(sea, view, x, y) is .Some(at) {
+                near = turn(view, at).z
+                let wave = light_on_sea(sea, view, at)
+                light[k] = if on_paper { 0.95 - 1.1 * wave } else { wave }
+            }
+            let from = plus(turn_back(pose, plus(V { x, y, z: 0.0 }, lifted, -1.0)), keel, 1.0)
+            for b in solids { if hit(b, from, along) is .Some(h) && h.depth > near { near = h.depth; light[k] = light_on(b, h, pose); is_ship[k] = true } }
         }
     }
+    for row in 1..cells - 1 { for col in 1..cells - 1 {
+        let k = row * cells + col
+        let side = if row % 2 == 1 { k } else { k - 1 }
+        if !is_ship[k] && [k - 1, k + 1, side - cells, side - cells + 1, side + cells, side + cells + 1].any({ i => is_ship[i] }) { light[k] = UNLIT }
+    } }
     light
-}
-
-priv fn turned(a: (f32, f32, f32), sin_a: f32, cos_a: f32, sin_b: f32, cos_b: f32) -> (f32, f32, f32) {
-    let (y, z) = (a.1 * cos_a - a.2 * sin_a, a.1 * sin_a + a.2 * cos_a)
-    (a.0 * cos_b + z * sin_b, y, z * cos_b - a.0 * sin_b)
 }
 
 priv fn ball_cells(cells: u64) -> Vec<f32> {
@@ -73,13 +211,13 @@ priv fn ball_cells(cells: u64) -> Vec<f32> {
     light
 }
 
-priv fn print(mut c: ui.canvas.Ctx, light: Vec<f32>, cells: u64, rows: (u64, u64), pitch: f32, p: runbay.look.Palette) {
+priv fn print(mut c: ui.canvas.Ctx, light: Vec<f32>, cells: u64, rows: (u64, u64), pitch: f32, edge: f32, p: runbay.look.Palette) {
     for row in rows.0..rows.1 {
         let shift: f32 = if row % 2 == 1 { 0.5 } else { 0.0 }
         for col in 0..cells {
             let l = light[row * cells + col]
             if l < 0.0 { continue }
-            put_dot(mut c, (col.to_f32() + shift + 0.5) * pitch, (row.to_f32() + 0.5) * pitch, pitch * (if p.light { 1.02 - 0.72 * l } else { 0.42 + 0.66 * l }), dot_ink(l, p))
+            put_dot(mut c, edge + (col.to_f32() + shift + 0.5) * pitch, edge + (row.to_f32() + 0.5) * pitch, pitch * (if p.light { 1.02 - 0.72 * l } else { 0.42 + 0.66 * l }), dot_ink(l, p))
         }
     }
 }
@@ -94,27 +232,32 @@ priv fn put_dot(mut c: ui.canvas.Ctx, x: f32, y: f32, across: f32, ink: ui.Color
     c.line(ui.canvas.Pt.new(x - 0.01, y), ui.canvas.Pt.new(x + 0.01, y), ui.canvas.StrokeStyle { width: across, ink, caps: ui.CAP_ROUND })
 }
 
-pub fn ring<Msg>(mut v: ui.View<Msg>, key: str, side: f32, p: runbay.look.Palette) {
+pub fn ship<Msg>(mut v: ui.View<Msg>, key: str, side: f32, p: runbay.look.Palette) {
     let now = v.now_ns
-    let light = ring_cells(turn_at(now, TUMBLE_NS))
-    let pitch = side / CELLS.to_f32()
+    let cells = if side < SMALL_SHIP { SHIP_CELLS * 7 / 10 } else { SHIP_CELLS }
+    let light = ship_cells(turn_at(now, VOYAGE_NS), cells, p.light)
+    let pitch = side * SHIP_PART / cells.to_f32()
+    let edge = side * (1.0 - SHIP_PART) / 2.0
     let box = ui.Size { w: side, h: side }
     v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
         v.canvas("ripple", box) { mut c, _ =>
             let part = turn_at(now, RIPPLE_NS)
-            let far = (12.6 + 2.8 * part) * pitch
+            let far = side * (0.425 + 0.06 * part)
             for i in 0..RIPPLE_DOTS {
                 let (up, along) = (i.to_f32() / RIPPLE_DOTS.to_f32() * TURN).sin_cos()
-                put_dot(mut c, side / 2.0 + along * far, side / 2.0 + up * far, pitch * 0.55, p.accent.with_alpha(0.6 * (1.0 - part)))
+                put_dot(mut c, side / 2.0 + along * far, side / 2.0 + up * far, pitch * 0.7, p.accent.with_alpha(0.6 * (1.0 - part)))
             }
         }
-        v.canvas("top", box) { mut c, _ => print(mut c, light, CELLS, (0, CELLS / 2), pitch, p) }
-        v.canvas("bottom", box) { mut c, _ => print(mut c, light, CELLS, (CELLS / 2, CELLS), pitch, p) }
+        for band in 0..SHIP_BANDS {
+            v.canvas("band$band", box) { mut c, _ => print(mut c, light, cells, (band * cells / SHIP_BANDS, (band + 1) * cells / SHIP_BANDS), pitch, edge, p) }
+        }
     }
     v.decorative()
 }
 
+const SMALL_SHIP: f32 = 100.0
+
 pub fn ball<Msg>(mut v: ui.View<Msg>, key: str, side: f32, p: runbay.look.Palette) {
-    v.canvas_static(key, ui.Size { w: side, h: side }) { mut c => print(mut c, ball_cells(16), 16, (0, 16), side / 16.0, p) }
+    v.canvas_static(key, ui.Size { w: side, h: side }) { mut c => print(mut c, ball_cells(16), 16, (0, 16), side / 16.0, 0.0, p) }
     v.decorative()
 }

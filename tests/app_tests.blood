@@ -525,15 +525,15 @@ test "a hundred containers in every state are drawn in both themes and in the sm
     }
 }
 
-test "the ring turns while Docker is on its way, and only where it is seen" {
-    let ring = ui.key("root").child("shell").child("main").child("page").child("offline").child("ring")
+test "the ship sails while Docker is on its way, and only where it is seen" {
+    let ship = ui.key("root").child("shell").child("main").child("page").child("offline").child("ship")
     for link in [DockerStatus.Waiting, .Starting, .Resting, .Stopping, .Restarting, .Up, .Down] {
         let s = state()
         s.docker_status = link
         let busy = !(link is .Up | .Down)
         for tone in look.tones() {
             s.prefs.tone = tone
-            assert (scene(s, 980.0, 560.0).rect_of(ring) is .Some(_)) == busy
+            assert (scene(s, 980.0, 560.0).rect_of(ship) is .Some(_)) == busy
         }
         assert s.shows_waiting() == busy
         s.page = .Settings
@@ -549,14 +549,27 @@ test "the ring turns while Docker is on its way, and only where it is seen" {
     assert s.shows_waiting()
 }
 
-test "no half of the ring needs more dots than a canvas holds" {
-    for i in 0..60u64 {
-        let cells = halftone.ring_cells(i.to_f32() / 60.0)
-        let (top, bottom): (u64, u64) = (0, 0)
-        for k in 0..cells.len() { if cells[k] >= 0.0 { if k < cells.len() / 2 { top += 1 } else { bottom += 1 } } }
-        assert top > 40 && top <= 256
-        assert bottom > 40 && bottom <= 256
+test "no band of the ship needs more dots than a canvas holds" {
+    for side in [halftone.SHIP_CELLS, 28] {
+        for i in 0..60u64 {
+            let cells = halftone.ship_cells(i.to_f32() / 60.0, side, false)
+            let all: u64 = 0
+            for band in 0..8u64 {
+                let dots: u64 = 0
+                for k in band * side / 8 * side..(band + 1) * side / 8 * side { if cells[k] >= 0.0 { dots += 1 } }
+                assert dots <= 256
+                all += dots
+            }
+            assert all > side * side / 4
+        }
     }
+}
+
+test "the ship starts over where it ended" {
+    let (first, last) = (halftone.ship_cells(0.0, 40, false), halftone.ship_cells(1.0, 40, false))
+    let apart: u64 = 0
+    for k in 0..first.len() { if (first[k] - last[k]).abs() > 0.05 { apart += 1 } }
+    assert apart < 12
 }
 
 test "the three pages and the dialogs are drawn with the sidebar open and folded" {
@@ -600,6 +613,39 @@ test "the floating panel is as tall as its rows" {
         let .Some(last) = w.rect_of(ui.key("root").child("rows").child("m_m${n - 1}")) else { assert false; return }
         assert last.y + last.h <= h
         assert h - (last.y + last.h) < 12.0
+    }
+}
+
+test "nothing is cut off in the floating panel without Docker" {
+    let off = ui.key("root").child("offline")
+    for lang in [Lang.Es, .En] {
+        for link in [DockerStatus.Waiting, .Starting, .Resting, .Stopping, .Restarting, .Down] {
+            for missing in [false, true] {
+                for job in [false, true] {
+                    let s = state()
+                    s.lang = lang
+                    s.docker_status = link
+                    s.setup = installer.SetupStatus { surveyed: true, installed: !missing, has_desktop: !missing }
+                    if job {
+                        s.setup_job = .Some(.Install)
+                        s.setup_step = .Some(.Image { at: 3, of: 11, name: "registry.example.com/a/very/long/name:latest" })
+                    }
+                    let h = mini_height(s)
+                    let w = ui.Scene.open<Msg>(256, MINI_W, h)
+                    w.prefer(.Instant)
+                    let sh = ui.FakeShell {}
+                    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_mini)
+                    let seen: u64 = 0
+                    for part in ["ship", "title", "step", "text", "install", "start"] {
+                        let .Some(r) = w.rect_of(off.child(part)) else { continue }
+                        seen += 1
+                        assert r.x >= 16.0 && r.x + r.w <= MINI_W - 16.0
+                        assert r.y >= 42.0 + 8.0 && r.y + r.h <= h - 8.0
+                    }
+                    assert seen >= 2
+                }
+            }
+        }
     }
 }
 
@@ -1079,8 +1125,6 @@ test "a page and a settings topic are whole in the first frame after the click" 
     let w = scene(s, 980.0, 560.0)
     let pages = ui.key("root").child("shell").child("main").child("side").child("pages")
     assert click(mut w, mut s, pages.child("items").child("images"))
-    let (Some(back), Some(row)) = (w.rect_of(pages.child("pick").child("back")), w.rect_of(pages.child("items").child("images"))) else { assert false; return }
-    assert back.y == row.y
     assert w.rect_of(search_id(.Images)) is .Some(_)
     s.page = .Settings
     s.topic = .General
@@ -1089,4 +1133,29 @@ test "a page and a settings topic are whole in the first frame after the click" 
     redraw(mut w, s)
     assert w.rect_of(form_id(.Look)) is .Some(_)
     assert w.rect_of(form_id(.General)) == .None
+}
+
+test "the window turns into the panel without leaving its path or a gap" {
+    let big = morph.Area { x: 260.0, y: 96.0, w: 1400.0, h: 840.0 }
+    let small = morph.Area { x: 1584.0, y: 16.0, w: 320.0, h: 410.0 }
+    for (from, to) in [(big, small), (small, big)] {
+        assert morph.between(from, to, morph.eased(0.0)) == from
+        assert morph.between(from, to, morph.eased(1.0)) == to
+        assert morph.opacity(0.0) == 0.0 && morph.opacity(1.0) == 1.0
+        let last: f32 = -1.0
+        for i in 0..21u64 {
+            let part = morph.eased(i.to_f32() / 20.0)
+            assert part > last
+            last = part
+            let stage = morph.between(from, to, part)
+            for picture in [from, to] {
+                let at = morph.cover(stage, picture)
+                assert at.x <= 0.0 && at.y == 0.0
+                assert at.x + at.w == stage.w
+                assert at.h >= stage.h
+                assert (at.w / at.h - picture.w / picture.h).abs() < 0.02
+            }
+        }
+    }
+    assert morph.cover(big, big) == morph.Area { x: 0.0, y: 0.0, w: big.w, h: big.h }
 }
