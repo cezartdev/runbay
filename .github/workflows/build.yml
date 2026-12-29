@@ -82,7 +82,7 @@ jobs:
       - name: Build the installer
         run: '& "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer\runbay.iss'
 
-      - name: Install, open, quit and uninstall
+      - name: Install, open, update, quit and uninstall
         timeout-minutes: 5
         run: |
           function Invoke-Program([string]$Path, [string[]]$Arguments) {
@@ -94,6 +94,12 @@ jobs:
           $window = Start-Process "$app\Runbay.exe" -PassThru
           Start-Sleep 10
           if ($window.HasExited) { throw "Runbay closed by itself with $($window.ExitCode)" }
+          Start-Process "build\Runbay-Setup.exe" -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/MERGETASKS=!wsl", "/UPDATE=1"
+          if (-not $window.WaitForExit(60000)) { throw "Updating did not close Runbay" }
+          for ($i = 0; $i -lt 60 -and -not ($window = Get-Process Runbay -ErrorAction SilentlyContinue | Select-Object -First 1); $i++) { Start-Sleep 1 }
+          if (-not $window) { throw "Updating did not open Runbay again" }
+          Start-Sleep 10
+          if ($window.HasExited) { throw "Runbay closed by itself after updating" }
           Invoke-Program "$app\Runbay.exe" "--quit"
           if (-not $window.WaitForExit(5000)) { throw "Runbay did not quit" }
           Invoke-Program "$app\unins000.exe" "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART"

@@ -50,6 +50,7 @@ pub enum Outcome {
     PipeAnswered
     Down
     SetupStatus(installer.SetupStatus)
+    DesktopCompared(installer.DesktopReport)
     Step(installer.Step)
     Done { job: installer.Job, setup_error: Option<installer.SetupError> }
 }

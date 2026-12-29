@@ -4,7 +4,7 @@
 /// program cannot read either once it is installed. The tests compare them.
 namespace runbay
 
-pub const VERSION: str = "0.4.0"
+pub const VERSION: str = "0.5.0"
 pub const AUTHOR: str = "Cesar Salazar"
 pub const COPYRIGHT: str = "Copyright (c) 2026 Cesar Salazar"
 pub const LICENSE_TEXT: str = "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."
@@ -36,7 +36,7 @@ fn about_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
     section_heading(mut v, "updates", s.t("Actualizaciones", "Updates"), p)
     switch_row(
         mut v, "check_updates", s.t("Avisar cuando haya una versión nueva", "Tell me when there is a new version")
-        s.t("Pregunta a GitHub cuál es la última, una vez al día. No instala nada.", "Asks GitHub which one is the latest, once a day. It installs nothing."), s.prefs.check_updates, w, p, .CheckUpdates(!s.prefs.check_updates)
+        s.t("Pregunta a GitHub cuál es la última, una vez al día. No instala nada sin preguntarte.", "Asks GitHub which one is the latest, once a day. It installs nothing without asking."), s.prefs.check_updates, w, p, .CheckUpdates(!s.prefs.check_updates)
     )
     v.row("update", ui.Box { h: .Fixed(TOOLBAR_H), gap: 12.0, align: .Center }) { mut v =>
         if s.newer_version() is .Some(version) { look.button(mut v, "download", s.t("Actualizar a la $version", "Update to $version"), .Primary, p, .ShowUpdate) } else { look.button(mut v, "find", s.t("Buscar ahora", "Check now"), .Plain, p, .FindUpdate) }

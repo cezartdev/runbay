@@ -1,0 +1,84 @@
+/// Downloads a new version of Runbay and puts it in the place of this one, when the user asks for it.
+///
+/// - GitHub says the size and the SHA-256 of each file of a release, and the download is checked against them.
+/// - Where Runbay was installed, its installer runs without questions: it closes the app, but not the engine,
+///   and opens the new one because of `/UPDATE=1`.
+/// - `Runbay.exe` alone is replaced where it is. Windows lets a running program be renamed, but not deleted, so
+///   the old one is left aside, and the new one, opened with `--after-update`, closes it and deletes it.
+/// - Either way the new version ends this process. If that does not happen, the update failed.
+namespace runbay.installer
+
+pub const AFTER_UPDATE: str = "--after-update"
+const RELEASES_API: str = "https://api.github.com/repos/cezartdev/runbay/releases/tags"
+const RELEASE_FILES: str = "https://github.com/cezartdev/runbay/releases/download"
+const SETUP_NAME: str = "Runbay-Setup.exe"
+const PROGRAM_NAME: str = "Runbay.exe"
+const TIME_TO_BE_REPLACED_MS: u32 = 180000
+
+@derive(std.Json)
+priv struct RawAsset { name: str, size: u64, digest: Option<str> }
+
+@derive(std.Json)
+priv struct RawRelease { assets: Vec<RawAsset> }
+
+fn published(body: str, version: str, name: str) -> Option<Download> {
+    let raw = try { std.json.decode_bytes<RawRelease>(std.bytes.of_str(body))? } catch { std.json.Bad { .. } => return .None }
+    for file in raw.assets {
+        let digest = file.digest.clone() ?? ""
+        if file.name != name || file.size == 0 || !digest.starts_with("sha256:") || digest.len() != 71 { continue }
+        return .Some(Download { url: "$RELEASE_FILES/v$version/$name", sum: digest[7..].lower().clone(), size: file.size })
+    }
+    .None
+}
+
+fn folder_of(path: str) -> str {
+    let parts = path.split("\\")
+    std.text.join([parts[i].clone() for i in 0..std.num.max(parts.len(), 1) - 1], "\\")
+}
+
+fn old_program(own: str) -> str { "$own.old" }
+
+fn setup_path(folders: Folders) -> str { "${folders.data}\\$SETUP_NAME" }
+
+fn update_runbay(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, to: (u64, u64, u64)) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    let version = "${to.0}.${to.1}.${to.2}"
+    let own = runbay.sys.exe_path()
+    let is_installed = file_exists("${folder_of(own)}\\unins000.exe")
+    let what = "Runbay $version"
+    report_step(session, outcomes, .Fetching { what: what.clone(), part: 0 })
+    let answer = "${folders.data}\\release.json"
+    let asked = runbay.proc.run("\"${folders.system}\\curl.exe\" -fsSL --proto =https --connect-timeout 10 --max-time 30 $RELEASES_API/v$version", "", answer, MINUTE_MS)
+    let body = read_text(answer)
+    delete_file(answer)
+    if !(asked is .Some(0)) { fail SetupFailed { why: .NoDownload(what) } }
+    let .Some(file) = published(body, version, if is_installed { SETUP_NAME } else { PROGRAM_NAME }) else { fail SetupFailed { why: .NoDownload(what) } }
+    let new = if is_installed { setup_path(folders) } else { "$own.new" }
+    delete_file(new)
+    download(session, outcomes, folders, what, file, new)?
+    report_step(session, outcomes, .Renewing)
+    let line = "\"$new\" /SILENT /SUPPRESSMSGBOXES /NORESTART /MERGETASKS=!wsl /UPDATE=1"
+    if !is_installed {
+        let old = old_program(own)
+        delete_file(old)
+        if !rename_file(own, old) { delete_file(new); fail SetupFailed { why: .NoUpdate } }
+        if !rename_file(new, own) { let _ = rename_file(old, own); fail SetupFailed { why: .NoUpdate } }
+        line = "\"$own\" $AFTER_UPDATE"
+    }
+    let process = runbay.proc.spawn(line, "", "")
+    if process != 0 {
+        let _ = runbay.proc.wait(process, TIME_TO_BE_REPLACED_MS)
+        let _ = runbay.sys.Win32.close_handle(process)
+    }
+    if !is_installed && rename_file(own, new) { let _ = rename_file(old_program(own), own); delete_file(new) }
+    fail SetupFailed { why: .NoUpdate }
+}
+
+pub fn finish_update() needs { runbay.desktop.Kernel, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    let _ = runbay.tray.quit_running_instance()
+    let old = old_program(runbay.sys.exe_path())
+    for _ in 0..FILE_RETRIES {
+        delete_file(old)
+        if !file_exists(old) { return }
+        runbay.sys.Win32.pause(100)
+    }
+}

@@ -16,6 +16,7 @@
 /// - `cli.txt` lists the Docker plugins that Runbay installed, so that uninstalling does not delete others.
 /// - Docker Desktop is left as it was after an import. Its `desktop stop` command sometimes never returns, so
 ///   it is enough that its pipes are gone.
+/// - Updating Runbay and uninstalling Docker Desktop are in `upgrade.blood` and `farewell.blood`.
 ///
 /// Tuning writes to `.wslconfig`, which applies to every distro: a memory limit, no Linux windows and a small
 /// `swiotlb`, a 64 MB buffer for old devices that nothing uses here. Runbay's lines follow `TUNING_MARK`; the
@@ -24,7 +25,7 @@
 /// down, unless another distro is running.
 namespace runbay.installer
 
-priv struct Download { url: str, sum: str, size: u64 }
+struct Download { url: str, sum: str, size: u64 }
 
 priv fn alpine() -> Download { Download { url: "https://dl-cdn.alpinelinux.org/alpine/v3.25/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz", sum: "b1382140c8e6c1b83d2aa7a1e2f1ea96d049110e9e75f79ea64af63ec0fa5a53", size: 3722961 } }
 
@@ -53,6 +54,9 @@ pub enum Job {
     Tune(Option<u64>)
     SelectDesktopCli
     Remove
+    CompareDesktop
+    RemoveDesktop
+    Update { to: (u64, u64, u64) }
 }
 
 @derive(Eq, Show)
@@ -70,6 +74,10 @@ pub enum Step {
     Volume { at: u64, of: u64, name: str }
     Container { at: u64, of: u64, name: str }
     Removing
+    Comparing { at: u64, of: u64, name: str }
+    Uninstalling
+    Cleaning
+    Renewing
 }
 
 @derive(Eq, Show)
@@ -88,6 +96,9 @@ pub enum SetupError {
     CopiedAllBut(str)
     TuningNotSaved
     NoRemove
+    NoComparison
+    DesktopStays
+    NoUpdate
 }
 
 @derive(Copy, Eq, Show)
@@ -98,6 +109,8 @@ pub struct SetupStatus {
     pub is_tuned: bool = false
     pub limit_gb: u64 = 0
     pub max_limit_gb: u64 = 0
+    pub desktop_bytes: u64 = 0
+    pub has_linux_docker: bool = false
 }
 
 pub fn Step.text(s: Step, l: runbay.Lang) -> str {
@@ -115,6 +128,10 @@ pub fn Step.text(s: Step, l: runbay.Lang) -> str {
         .Volume { at, of, name } => l.t("Copiando volumen $at de $of · $name", "Copying volume $at of $of · $name")
         .Container { at, of, name } => l.t("Creando contenedor $at de $of · $name", "Creating container $at of $of · $name")
         .Removing => l.t("Quitando el motor", "Removing the engine")
+        .Comparing { at, of, name } => l.t("Comparando volumen $at de $of · $name", "Comparing volume $at of $of · $name")
+        .Uninstalling => l.t("Desinstalando Docker Desktop. Cierra su ventana cuando termine", "Uninstalling Docker Desktop. Close its window when it finishes")
+        .Cleaning => l.t("Borrando el disco de Docker Desktop", "Deleting Docker Desktop's disk")
+        .Renewing => l.t("Instalando la versión nueva. Runbay se volverá a abrir", "Installing the new version. Runbay will open again")
     }
 }
 
@@ -124,6 +141,7 @@ pub fn Step.part(s: Step) -> Option<f32> {
         .Image { at, of, .. } => .Some((at - 1).to_f32() / of.to_f32())
         .Volume { at, of, .. } => .Some((at - 1).to_f32() / of.to_f32())
         .Container { at, of, .. } => .Some((at - 1).to_f32() / of.to_f32())
+        .Comparing { at, of, .. } => .Some((at - 1).to_f32() / of.to_f32())
         _ => .None
     }
 }
@@ -144,16 +162,19 @@ pub fn SetupError.text(s: SetupError, l: runbay.Lang) -> str {
         .CopiedAllBut(what) => l.t("Se trajo todo menos: $what", "Everything was brought except: $what")
         .TuningNotSaved => l.t("No se pudo cambiar el archivo .wslconfig.", "The .wslconfig file could not be changed.")
         .NoRemove => l.t("WSL no dejó quitar el motor.", "WSL did not allow removing the engine.")
+        .NoComparison => l.t("No se pudo leer lo que tiene Docker Desktop.", "What Docker Desktop has could not be read.")
+        .DesktopStays => l.t("Docker Desktop no se desinstaló. Sigue como estaba.", "Docker Desktop was not uninstalled. It is still there.")
+        .NoUpdate => l.t("No se pudo instalar la versión nueva.", "The new version could not be installed.")
     }
 }
 
-pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.sync.Channel<Job>, outcomes: std.sync.Channel<runbay.Outcome>) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.sync.Channel<Job>, outcomes: std.sync.Channel<runbay.Outcome>) needs { runbay.desktop.Kernel, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
     while true {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
         let setup_error: Option<SetupError> = .None
         try {
             match job {
-                .Survey => replace_missing_desktop(session, outcomes, folders)?
+                .Survey => { delete_file(setup_path(folders)); replace_missing_desktop(session, outcomes, folders)? }
                 .Install => install_engine(session, outcomes, folders)?
                 .Import { every_image } => import_desktop(session, outcomes, folders, every_image)?
                 .Start => start_engine(session, outcomes, folders)?
@@ -169,6 +190,9 @@ pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.s
                 .Tune(gb) => write_tuning(folders, gb)?
                 .SelectDesktopCli => select_docker_context(folders, .Desktop)
                 .Remove => remove_engine(session, outcomes, folders)?
+                .CompareDesktop => compare_desktop(session, outcomes, folders)?
+                .RemoveDesktop => remove_desktop(session, outcomes, folders)?
+                .Update { to } => update_runbay(session, outcomes, folders, to)?
             }
         } catch { SetupFailed { why } => setup_error = .Some(why) }
         runbay.report(session, outcomes, .SetupStatus(survey_machine(folders)))
@@ -176,14 +200,16 @@ pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.s
     }
 }
 
-priv struct SetupFailed { why: SetupError }
+struct SetupFailed { why: SetupError }
 
-priv fn report_step(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, move step: Step) needs { runbay.sys.Win32 } { runbay.report(session, outcomes, .Step(move step)) }
+fn report_step(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, move step: Step) needs { runbay.sys.Win32 } { runbay.report(session, outcomes, .Step(move step)) }
 
 pub struct Folders {
     data: str
     system: str
     desktop: str
+    desktop_disks: str
+    desktop_settings: str
     docker: str
     home: str
 }
@@ -194,17 +220,21 @@ pub fn folders() -> Folders needs { std.sys.Env, std.sys.Fs } {
     Folders {
         data: runbay.data_dir(), system: "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32"
         desktop: "${std.sys.Env.var("ProgramFiles") ?? "C:\\Program Files"}\\Docker\\Docker"
+        desktop_disks: "${std.sys.Env.var("LOCALAPPDATA") ?? "$home\\AppData\\Local"}\\Docker\\wsl"
+        desktop_settings: "${std.sys.Env.var("APPDATA") ?? "$home\\AppData\\Roaming"}\\Docker\\settings-store.json"
         docker: if docker.is_empty() { "$home\\.docker" } else { docker }, home
     }
 }
 
 priv fn installed_version_path(folders: Folders) -> str { "${folders.data}\\engine.txt" }
 
-priv fn file_exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
+fn file_exists(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false } }
 
 priv fn engine_exe(folders: Folders) -> str { "${folders.data}\\runbay-engine.exe" }
 
-priv fn read_text(path: str) -> str needs { std.sys.Fs } { runbay.proc.read_output(path) }
+fn file_size(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 } }
+
+fn read_text(path: str) -> str needs { std.sys.Fs } { runbay.proc.read_output(path) }
 
 priv fn desktop_exe(folders: Folders) -> str { "${folders.desktop}\\Docker Desktop.exe" }
 
@@ -212,10 +242,10 @@ pub fn has_desktop(folders: Folders) -> bool needs { std.sys.Fs } { file_exists(
 
 priv fn survey_machine(folders: Folders) -> SetupStatus needs { runbay.proc.Proc, std.sys.Fs } {
     let (config, bytes) = (read_text(wsl_config(folders)), runbay.proc.total_memory())
-    SetupStatus { surveyed: true, installed: !read_text(installed_version_path(folders)).is_empty(), has_desktop: has_desktop(folders), is_tuned: is_tuned(config), limit_gb: tuned_limit(config) ?? default_limit(bytes), max_limit_gb: std.num.max(whole_gb(bytes) / 2, 1) }
+    SetupStatus { surveyed: true, installed: !read_text(installed_version_path(folders)).is_empty(), has_desktop: has_desktop(folders), is_tuned: is_tuned(config), limit_gb: tuned_limit(config) ?? default_limit(bytes), max_limit_gb: std.num.max(whole_gb(bytes) / 2, 1), desktop_bytes: desktop_bytes(folders), has_linux_docker: has_linux_docker(folders) }
 }
 
-priv fn distros(folders: Folders, running: bool) -> Option<Vec<str>> needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+fn distros(folders: Folders, running: bool) -> Option<Vec<str>> needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
     let output = "${folders.data}\\distros.txt"
     let line = if running { "wsl.exe --list --running --quiet" } else { "wsl.exe --list --quiet" }
     if !(runbay.proc.run(line, "", output, MINUTE_MS) is .Some(0)) { return .None }
@@ -259,7 +289,7 @@ fn last_line(text: str) -> str {
     last
 }
 
-priv fn download(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, what: str, p: Download, to: str) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+fn download(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, what: str, p: Download, to: str) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
     if file_exists(to) { return }
     let part = "$to.part"
     report_step(session, outcomes, .Fetching { what: what.clone(), part: 0 })
@@ -267,7 +297,7 @@ priv fn download(session: runbay.DockerSession, outcomes: std.sync.Channel<runba
     if process == 0 { fail SetupFailed { why: .NoDownload(what.clone()) } }
     let told: u64 = 0
     while !runbay.proc.wait(process, 300) {
-        let have = try { std.sys.Fs.stat(part)?.len } catch { std.sys.IoError { .. } => 0 }
+        let have = file_size(part)
         let now = std.num.min(have * 100 / p.size, 100)
         if now != told { told = now; report_step(session, outcomes, .Fetching { what: what.clone(), part: now }) }
     }
@@ -278,12 +308,12 @@ priv fn download(session: runbay.DockerSession, outcomes: std.sync.Channel<runba
     if !good || !rename_file(part, to) { delete_file(part); fail SetupFailed { why: .NoDownload(what.clone()) } }
 }
 
-priv fn rename_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+fn rename_file(from: str, to: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.rename(from, to)? } catch { std.sys.IoError { .. } => return false }
     true
 }
 
-priv fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
+fn write_text(path: str, text: str) -> bool needs { std.sys.Fs } {
     try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => return false }
     true
 }
@@ -326,7 +356,7 @@ pub fn docker_exe(folders: Folders) -> Option<str> needs { runbay.proc.Proc, run
     if runbay.proc.run("where.exe docker.exe", "", "", MINUTE_MS) is .Some(0) { .Some("docker.exe") } else { .None }
 }
 
-priv fn install_cli(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+fn install_cli(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
     if has_desktop(folders) { return }
     let (bin, plugins) = (bin_dir(folders), "${folders.docker}\\cli-plugins")
     try { std.sys.Fs.make_dir_all(bin)?; std.sys.Fs.make_dir_all(plugins)? } catch { std.sys.IoError { .. } => fail SetupFailed { why: .NoDownload("docker") } }
@@ -370,7 +400,7 @@ fn without_desktop_credentials(config: str) -> Option<str> {
     .None
 }
 
-priv fn select_docker_context(folders: Folders, to: runbay.Source) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+fn select_docker_context(folders: Folders, to: runbay.Source) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
     let .Some(exe) = docker_exe(folders) else { return }
     if to is .Runbay {
         let _ = runbay.proc.run("\"$exe\" context create ${runbay.engine.DISTRO} --description Runbay --docker host=npipe:////./pipe/runbay_engine", "", "", MINUTE_MS)
@@ -407,7 +437,7 @@ priv fn delete_engine_exe(folders: Folders) needs { runbay.sys.Win32, std.sys.Fs
 
 priv fn listening() -> bool needs { runbay.sys.Win32 } { runbay.pipe.is_served([runbay.engine.PIPE]) }
 
-priv fn start_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+fn start_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
     let version = read_text(installed_version_path(folders))
     if version.is_empty() { fail SetupFailed { why: .NotInstalled } }
     if !listening() {
@@ -473,19 +503,26 @@ priv fn forget_docker_context(folders: Folders) needs { runbay.proc.Proc, runbay
 
 priv fn import_desktop(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, every_image: bool) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
     start_engine(session, outcomes, folders)?
-    let was = runbay.pipe.is_served(runbay.pipe.desktop_pipes())
-    if !was {
-        report_step(session, outcomes, .Desktop)
-        if !has_desktop(folders) || !runbay.sys.launch_program(desktop_exe(folders)) { fail SetupFailed { why: .NoDesktop } }
-    }
+    let was = open_desktop(session, outcomes, folders)?
     let end: Option<SetupError> = .None
     try { run_import(session, outcomes, folders, every_image)? } catch { SetupFailed { why } => end = .Some(why) }
-    if !was { report_step(session, outcomes, .Closing); close_desktop(folders) }
-    select_docker_context(folders, .Runbay)
+    leave_desktop(session, outcomes, folders, was)
     if end is .Some(why) { fail SetupFailed { why: why.clone() } }
 }
 
-priv fn close_desktop(folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32 } {
+fn open_desktop(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) -> bool needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    if runbay.pipe.is_served(runbay.pipe.desktop_pipes()) { return true }
+    report_step(session, outcomes, .Desktop)
+    if !has_desktop(folders) || !runbay.sys.launch_program(desktop_exe(folders)) { fail SetupFailed { why: .NoDesktop } }
+    false
+}
+
+fn leave_desktop(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, was_open: bool) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    if !was_open { report_step(session, outcomes, .Closing); close_desktop(folders) }
+    select_docker_context(folders, .Runbay)
+}
+
+fn close_desktop(folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32 } {
     let process = runbay.proc.spawn("\"${folders.desktop}\\resources\\cli-plugins\\docker-desktop.exe\" desktop stop", "", "")
     if process == 0 { return }
     for _ in 0..120u64 { if runbay.proc.wait(process, 500) || !runbay.pipe.is_served(runbay.pipe.desktop_pipes()) { break } }

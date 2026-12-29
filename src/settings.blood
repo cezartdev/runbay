@@ -104,8 +104,8 @@ fn docker_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
         choice_row(mut v, "own", s.t("El de Runbay", "Runbay's"), about, own, w, p, if own && s.lacks_engine() { .Setup(.Install) } else { .UseEngine(.Runbay) })
         if s.setup.has_desktop || !own { choice_row(mut v, "desktop", "Docker Desktop", s.t("Con Kubernetes y extensiones. Tiene sus propios contenedores e imágenes.", "With Kubernetes and extensions. It has its own containers and images."), !own, w, p, .UseEngine(.Desktop)) }
     }
-    let copying = s.setup_job is .Some(job) && job is .Import { .. } && own && s.setup.installed && s.setup.has_desktop
-    if s.setup_job.is_some() { if !copying { setup_progress(s, w, p, mut v) } } else if s.setup_error is .Some(why) && (why is .NoWsl | .OldWsl) {
+    let copying = s.setup_job is .Some(job) && job is .Import { .. } | .CompareDesktop | .RemoveDesktop && own && s.setup.installed && s.setup.has_desktop
+    if s.engine_is_busy() { if !copying { setup_progress(s, w, p, mut v) } } else if s.setup_error is .Some(why) && (why is .NoWsl | .OldWsl) {
         v.row("wsl", ui.Box { h: .Fixed(TOOLBAR_H), align: .Center }) { mut v => look.button(mut v, "button", if why is .NoWsl { s.t("Instalar WSL", "Install WSL") } else { s.t("Actualizar WSL", "Update WSL") }, .Primary, p, .InstallWsl) }
     } else if !s.setup_message.is_empty() && !(own && s.setup.installed) { help_note(mut v, "news", s.setup_message, w, p) }
     section_gap(mut v, "after_engine")
@@ -157,6 +157,15 @@ fn docker_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
                     look.button(mut v, "all", s.t("Traer también todas las imágenes", "Bring every image too"), .Plain, p, .Setup(.Import { every_image: true }))
                 }
             }
+            if s.setup_job.is_none() {
+                let size = disk_text(s.setup.desktop_bytes)
+                help_note(mut v, "leave_text", s.t("Su disco ocupa $size. Para recuperarlo, Runbay mira primero si falta algo por traer y después abre el desinstalador.", "Its disk takes up $size. To get it back, Runbay first looks for anything not brought yet and then opens the uninstaller."), w, p)
+                v.row("leave_row", ui.Box { h: .Fixed(TOOLBAR_H), align: .Center }) { mut v => look.button(mut v, "button", s.t("Desinstalar Docker Desktop…", "Uninstall Docker Desktop…"), .Danger, p, .Setup(.CompareDesktop)) }
+            }
+            section_gap(mut v, "after_bring")
+        } else if s.setup_job.is_none() && !s.setup_message.is_empty() {
+            section_heading(mut v, "bring", "Docker Desktop", p)
+            help_note(mut v, "news", s.setup_message, w, p)
             section_gap(mut v, "after_bring")
         }
         if s.setup_job.is_some() { return }

@@ -44,3 +44,23 @@ test "without Docker Desktop, passwords move to Windows" {
     assert without_desktop_credentials("{\"credsStore\":\"wincred\"}") is .None
     assert without_desktop_credentials("") is .None
 }
+
+test "what Docker Desktop still has is told apart by kind" {
+    let r = read_report("+ container shop-db-1\n@ volume 1 2 shop_data\n+ volume old_data\n+ changed shop_data\n+ inside shop-db-1\n+ image redis:8\n+ image\n+ other x\n")
+    assert r.containers == ["shop-db-1"] && r.volumes == ["old_data"] && r.changed == ["shop_data"] && r.inside == ["shop-db-1"] && r.images == ["redis:8"]
+    assert !r.has_everything() && r.can_bring()
+    let images = read_report("@ volume 1 1 a\n+ image redis:8\n")
+    assert images.has_everything() && !images.can_bring()
+    assert !read_report("+ changed a").has_everything() && !read_report("+ changed a").can_bring()
+    assert lends_docker("{\"IntegratedWslDistros\":[\"Ubuntu\"]}") && !lends_docker("{\"AutoStart\":false}") && !lends_docker("")
+}
+
+test "a file of a release is only taken with its size and its SHA-256" {
+    let sum = "4bfbdf521c338da05b4ce3a91cbabf6a5f5600ae70dcb35ff196ac3e8ee64651"
+    let body = "{\"tag_name\":\"v9.1.0\",\"assets\":[{\"name\":\"Runbay-Setup.exe\",\"size\":12,\"digest\":\"sha256:$sum\",\"browser_download_url\":\"https://example.com/x\"},{\"name\":\"Runbay.exe\",\"size\":7,\"digest\":null}]}"
+    let .Some(file) = published(body, "9.1.0", SETUP_NAME) else { assert false; return }
+    assert file.url == "https://github.com/cezartdev/runbay/releases/download/v9.1.0/Runbay-Setup.exe" && file.sum == sum && file.size == 12
+    assert published(body, "9.1.0", PROGRAM_NAME) is .None && published(body, "9.1.0", "other.exe") is .None
+    assert published("", "9.1.0", SETUP_NAME) is .None && published("{\"message\":\"Not Found\"}", "9.1.0", SETUP_NAME) is .None
+    assert folder_of("C:\\a b\\Runbay.exe") == "C:\\a b"
+}

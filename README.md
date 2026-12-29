@@ -10,7 +10,7 @@ Download `Runbay-Setup.exe` from [Releases](https://github.com/cezartdev/runbay/
 
 You need 64-bit Windows 10 2004 or later, with virtualization turned on in the BIOS or UEFI. The programs are not signed, so Windows SmartScreen may warn you: "More info" › "Run anyway". ["Where the downloads come from"](#where-the-downloads-come-from) explains how to check them.
 
-**Updating**: when there is a new version, a download icon appears in the title bar and in the floating panel. It leads to the new `Runbay-Setup.exe`: open it. It closes the app, but not the containers that are running.
+**Updating**: when there is a new version, a download icon appears in the title bar and in the floating panel. Its dialog shows what is new and, with "Update", downloads the new version, checks it against the SHA-256 that GitHub publishes, installs it and opens it. The containers that are running keep running. `Runbay.exe` alone updates itself too, where it is. Versions before 0.5.0 lead to the new `Runbay-Setup.exe` instead: open it.
 
 **Uninstalling**: from Windows' "Installed apps". It stops the engine and undoes what Runbay changed in Windows: the PATH, the `docker` context, the WSL tuning and opening on sign-in. It asks whether to delete the engine too, with its containers, images and volumes. If you keep them, you will find them when you install Runbay again.
 
@@ -59,6 +59,8 @@ Everything updates by itself. Also:
 
 **Without Docker Desktop on the machine**, Runbay also installs `docker`, Compose, Buildx and the program that keeps registry passwords, adds them to PATH and serves the `docker_engine` pipe as well, which is the one many tools look for. If Docker Desktop is uninstalled later, open Runbay once and it does all this, without stopping anything; terminals that were open must be opened again. Uninstalling Docker Desktop deletes its own containers, images and volumes, so bring them first.
 
+**Uninstalling Docker Desktop** can be done from "Settings › Docker", which says how much its disk takes up. Runbay starts it for a moment, compares its containers, volumes and images with its own and lists what is only there or has changed since it was brought. Nothing is deleted until you confirm; then Docker Desktop's own uninstaller opens, which asks for an administrator, and Runbay deletes the disk if it was left behind and installs the `docker` commands. The `docker` command that Docker Desktop lends to other WSL distros, such as Ubuntu, stops working in them.
+
 The engine is a separate process (`runbay-engine.exe`) and it stops when you quit Runbay or press "Stop Docker", after asking if there are running containers. If no other WSL distro is open, WSL is shut down too, so the memory is free at once. Closing the window is not quitting: the app stays next to the clock. To go on using `docker` in the terminal after quitting, turn off "Stop Docker when quitting Runbay" in "Settings › General". The engine runs from its own copy of the program, so `Runbay.exe` can be deleted, moved or replaced as soon as you quit. A new version of the engine is used from the next time Docker starts. What works as in Docker Desktop: Windows paths in volumes, `host.docker.internal`, published ports, `docker build` and Compose. What does not:
 
 - There is no Kubernetes and there are no extensions.
@@ -90,7 +92,7 @@ When the window or the panel is closed, the app stays open with an icon next to 
 | General | Open Runbay on sign-in, start Docker when it opens, keep running in the background when closed, begin with the main window or the panel |
 | Appearance | Light, dark or same as Windows, and seven color tones, one of them after the demos of the Blood language. The logo, the taskbar icon and the one next to the clock follow the tone; the icon of the file and its shortcuts stay green |
 | Language | Same as Windows, Spanish or English. English if Windows is not in Spanish |
-| Docker | Choose the engine; start, restart or stop it; stop it when it is not used; tune WSL; bring what Docker Desktop has, or use it without its interface |
+| Docker | Choose the engine; start, restart or stop it; stop it when it is not used; tune WSL; bring what Docker Desktop has, uninstall it, or use it without its interface |
 | About | Version, whether to tell you when there is a new one, author, links to the code and to the releases, and the license |
 
 Changes apply at once and are saved in `%APPDATA%\Runbay\settings.json`, along with whether the sidebar is folded, the charts are expanded and the panel is pinned, the panel's position, and the order and widths of the tables. Opening on sign-in is registered in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
@@ -141,15 +143,16 @@ Each file starts with a comment about what it does and why; there are no others.
 | `src/table.blood`, `src/columns.blood` | Tables: scrolling, scrollbars, fixed buttons, and the order and width of the columns |
 | `src/settings.blood`, `src/about.blood`, `src/prefs.blood` | Settings page, its "About" topic, and what is saved and the languages |
 | `src/panel.blood`, `src/chart.blood`, `src/halftone.blood`, `src/anchor.blood`, `src/theme.blood` | Floating panel, charts, the dotted ship shown while Docker starts and the anchor of the update notice, colors and shared pieces |
-| `src/updates.blood` | Whether there is a newer version, its icon and its dialog |
+| `src/updates.blood`, `src/upgrade.blood` | Whether there is a newer version, its icon and its dialog; and downloading it and putting it in place |
 | `src/tray.blood`, `src/menu.blood` | The icon next to the clock and its menu |
 | `src/engine.blood`, `src/requests.blood` | Runbay's engine on the Windows side: its pipe, the data going to Linux, when it stops and when it wakes up; and the requests that have to be changed |
 | `src/installer.blood`, `src/proc.blood` | Installing the engine, starting it, copying from Docker Desktop and tuning WSL; and running programs without a window |
+| `src/farewell.blood` | Compares Docker Desktop with Runbay's engine and uninstalls it |
 | `src/desktop.blood` | Closes Docker Desktop's interface without stopping the engine |
 | `src/morph.blood` | The main window and the panel turning into each other |
 | `src/windows.blood`, `src/main.blood` | Calls to Windows, and startup |
 | `src/payload.blood` | What is installed in Linux. Generated by `engine/pack.py` |
-| `engine/` | What goes inside Linux: startup, shutdown, import and the relay in C. After changing it, run `python engine/pack.py`, with `--relay` if `relay.c` has changed: it is compiled in a container |
+| `engine/` | What goes inside Linux: startup, shutdown, import, comparison and the relay in C. After changing it, run `python engine/pack.py`, with `--relay` if `relay.c` has changed: it is compiled in a container |
 | `installer/runbay.iss` | The installer, for Inno Setup. What has to be undone when uninstalling is in `src/installer.blood` |
 | `tests/` | Tests, one file per module. Those in `app_tests.blood` draw the views without opening a window |
 | `.github/workflows/build.yml` | Tests and builds everything on GitHub, and prepares the releases |
@@ -167,7 +170,7 @@ They do not carry a code signing certificate yet. Releases are published by the 
 
 ## Privacy
 
-Runbay collects nothing and has no accounts or statistics. Once a day it asks GitHub which version is the latest, to tell you if yours is older; it downloads and installs nothing by itself, and "Settings › About" turns it off. Other than that, it connects to the Internet only to install or update its engine and to get the `docker` commands when Docker Desktop is missing, from Alpine Linux, Docker and GitHub. What your containers and the `docker` command download or send is up to them.
+Runbay collects nothing and has no accounts or statistics. Once a day it asks GitHub which version is the latest, to tell you if yours is older; "Settings › About" turns it off. The new version is only downloaded, from GitHub too, when you press "Update". Other than that, it connects to the Internet only to install or update its engine and to get the `docker` commands when Docker Desktop is missing, from Alpine Linux, Docker and GitHub. What your containers and the `docker` command download or send is up to them.
 
 ## License
 

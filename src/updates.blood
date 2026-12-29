@@ -4,7 +4,8 @@
 /// only for that address needs no account and has no hourly limit, as its API does. Drafts do not count.
 ///
 /// An icon in the title bar, or in the header of the floating panel, tells that there is one, and opens a dialog.
-/// Runbay downloads and installs nothing: the dialog leaves the installer to the browser.
+/// Nothing is downloaded until the user presses the button of that dialog (`upgrade.blood`). If it fails, the
+/// browser can download the installer.
 ///
 /// An answer that does not come leaves alone what was already known.
 namespace runbay
@@ -26,7 +27,7 @@ pub fn version_in(address: str) -> Option<str> {
     if numbers_of(version) is .None { .None } else { .Some(version) }
 }
 
-priv fn numbers_of(version: str) -> Option<Vec<u64>> {
+pub fn numbers_of(version: str) -> Option<Vec<u64>> {
     let out: Vec<u64> = []
     for part in version.split(".") { out.push(std.num.parse_u64(part) ?? return .None) }
     if out.len() == 3 { .Some(out) } else { .None }
@@ -99,14 +100,21 @@ fn update_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
             v.describe_heading()
             look.plain_text(mut v, "current", s.t("Tienes la $VERSION", "You have $VERSION"), 13.0, ui.FACE_REGULAR, p.muted)
             v.spacer("gap", .Fixed(1.0), .Fixed(4.0))
-            look.centered_text(mut v, "text", s.t("Abre el instalador cuando se descargue. No detiene tus contenedores y conserva tus datos.", "Open the installer once it is downloaded. It does not stop your containers and keeps your data."), 13.0, ui.FACE_REGULAR, p.text, UPDATE_W - 24.0)
+            if s.is_updating() { return }
+            let other = s.setup_job.is_some()
+            let text = if s.update_failed { s.t("No se pudo actualizar. Puedes intentarlo otra vez o descargar el instalador con el navegador.", "The update failed. You can try again or download the installer with your browser.") }
+                else if other { s.t("Podrás actualizar cuando termine lo que está haciendo Runbay.", "You can update once Runbay finishes what it is doing.") }
+                else { s.t("Runbay se cierra y se vuelve a abrir. No detiene tus contenedores y conserva tus datos.", "Runbay closes and opens again. It does not stop your containers and keeps your data.") }
+            look.centered_text(mut v, "text", text, 13.0, ui.FACE_REGULAR, if s.update_failed { p.warn } else { p.text }, UPDATE_W - 24.0)
             v.spacer("end", .Fixed(1.0), .Fixed(6.0))
         }
+        if s.is_updating() { setup_progress(s, UPDATE_W, p, mut v) }
         v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             look.button(mut v, "notes", s.t("Ver novedades", "What's new"), .Ghost, p, .OpenUrl("$RELEASES_URL/tag/v$version"))
             v.space()
-            look.button(mut v, "later", s.t("Ahora no", "Not now"), .Plain, p, .Cancel)
-            look.button(mut v, "download", s.t("Descargar", "Download"), .Primary, p, .DownloadUpdate)
+            if s.is_updating() { look.button(mut v, "later", s.t("Seguir en segundo plano", "Go on in the background"), .Plain, p, .Cancel); return }
+            if s.update_failed { look.button(mut v, "download", s.t("Usar el navegador", "Use the browser"), .Plain, p, .DownloadUpdate) } else { look.button(mut v, "later", s.t("Ahora no", "Not now"), .Plain, p, .Cancel) }
+            if s.setup_job.is_none() { look.button(mut v, "install", if s.update_failed { s.t("Reintentar", "Try again") } else { s.t("Actualizar", "Update") }, .Primary, p, .InstallUpdate) }
         }
     }
 }

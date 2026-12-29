@@ -1481,3 +1481,70 @@ test "the whole license is copied" {
     assert click(mut w, mut s, form_id(.About).child("license_text").child("owner").child("copy").child("action"))
     assert s.copied == "license"
 }
+
+test "Runbay updates itself from the dialog, and if it cannot the browser is offered" {
+    let actions = ui.key("root").child("update").child("center").child("middle").child("panel")
+    let s = state()
+    let _ = got(mut s, .LatestVersion(.Some("99.2.1")))
+    let _ = send(mut s, .ShowUpdate)
+    for lang in [Lang.Es, .En] {
+        s.lang = lang
+        s.setup_job = .None
+        s.update_failed = false
+        let w = scene(s, 980.0, 560.0)
+        assert click(mut w, mut s, actions.child("actions").child("install"))
+        assert s.is_updating() && !s.engine_is_busy() && s.docker_status is .Up
+        assert w.rect_of(actions.child("progress")) is .Some(_) && w.rect_of(actions.child("actions").child("install")) is .None
+        let _ = got(mut s, .Step(.Fetching { what: "Runbay 99.2.1", part: 40 }))
+        let _ = got(mut s, .Done { job: .Update { to: (99, 2, 1) }, setup_error: .Some(.NoUpdate) })
+        assert s.update_failed && s.notice.is_empty() && s.setup_job is .None && s.shows_update()
+        redraw(mut w, s)
+        for part in ["notes", "download", "install"] {
+            let .Some(r) = w.rect_of(actions.child("actions").child(part)) else { assert false; return }
+            assert r.x >= 300.0 - 0.5 && r.x + r.w <= 680.0 + 0.5
+        }
+    }
+    assert send(mut s, .InstallUpdate).any { e => e is .Setup(.Update { to }) && to == (99, 2, 1) }
+    s.docker_status = .Down
+    assert !s.is_waiting()
+    s.setup_job = .Some(.Import { every_image: false })
+    assert send(mut s, .InstallUpdate).is_empty()
+}
+
+test "Docker Desktop is only uninstalled after seeing what would be lost" {
+    let panel = ui.key("root").child("leave").child("center").child("middle").child("panel")
+    let s = state()
+    s.page = .Settings
+    s.topic = .Docker
+    s.prefs.engine = .Runbay
+    s.setup = installer.SetupStatus { surveyed: true, installed: true, has_desktop: true, desktop_bytes: 28_000_000_000, has_linux_docker: true }
+    let w = scene(s, 1300.0, 2000.0)
+    assert click(mut w, mut s, form_id(.Docker).child("leave_row").child("button"))
+    assert s.setup_job is .Some(.CompareDesktop) && !s.leaving_desktop
+    let _ = got(mut s, .DesktopCompared(installer.DesktopReport { images: ["redis:8"] }))
+    let _ = got(mut s, .Done { job: .CompareDesktop, setup_error: .None })
+    redraw(mut w, s)
+    assert w.rect_of(panel.child("safe")) is .Some(_) && w.rect_of(panel.child("images")) is .Some(_) && w.rect_of(panel.child("linux")) is .Some(_) && w.rect_of(panel.child("actions").child("bring")) is .None
+    assert click(mut w, mut s, panel.child("actions").child("cancel"))
+    assert !s.leaving_desktop && s.setup_job is .None
+    for lang in [Lang.Es, .En] {
+        s.lang = lang
+        let _ = got(mut s, .DesktopCompared(installer.DesktopReport { containers: ["a"], volumes: ["b"], changed: ["c"], inside: ["d"], images: ["e"] }))
+        let small = scene(s, 980.0, 560.0)
+        assert small.rect_of(panel.child("safe")) is .None
+        for part in ["cancel", "go", "bring"] {
+            let .Some(r) = small.rect_of(panel.child("actions").child(part)) else { assert false; return }
+            assert r.x >= 300.0 - 0.5 && r.x + r.w <= 680.0 + 0.5 && r.y + r.h <= 560.0
+        }
+    }
+    let _ = send(mut s, .RemoveDesktop)
+    let _ = got(mut s, .Done { job: .RemoveDesktop, setup_error: .Some(.DesktopStays) })
+    assert !s.notice.is_empty() && s.setup_message.is_empty()
+    let _ = send(mut s, .RemoveDesktop)
+    assert s.setup_job is .Some(.RemoveDesktop) && !s.leaving_desktop && s.notice.is_empty()
+    let _ = got(mut s, .SetupStatus(installer.SetupStatus { surveyed: true, installed: true }))
+    let _ = got(mut s, .Done { job: .RemoveDesktop, setup_error: .None })
+    assert s.setup_message.contains("28") || s.setup_message.contains("26")
+    let after = scene(s, 1300.0, 2000.0)
+    assert after.rect_of(form_id(.Docker).child("news")) is .Some(_)
+}
