@@ -106,7 +106,7 @@ fn docker_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
     }
     let copying = s.setup_job is .Some(job) && job is .Import { .. } | .CompareDesktop | .RemoveDesktop && own && s.setup.installed && s.setup.has_desktop
     if s.engine_is_busy() { if !copying { setup_progress(s, w, p, mut v) } } else if s.setup_error is .Some(why) && (why is .NoWsl | .OldWsl) {
-        v.row("wsl", ui.Box { h: .Fixed(TOOLBAR_H), align: .Center }) { mut v => look.button(mut v, "button", if why is .NoWsl { s.t("Instalar WSL", "Install WSL") } else { s.t("Actualizar WSL", "Update WSL") }, .Primary, p, .InstallWsl) }
+        v.row("wsl", ui.Box { h: .Fixed(TOOLBAR_H), align: .Center }) { mut v => wsl_button(s, why is .OldWsl, p, mut v) }
     } else if !s.setup_message.is_empty() && !(own && s.setup.installed) { help_note(mut v, "news", s.setup_message, w, p) }
     section_gap(mut v, "after_engine")
     section_heading(mut v, "now", s.t("Estado", "Status"), p)
@@ -147,6 +147,13 @@ fn docker_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
             }
         }
         section_gap(mut v, "after_memory")
+        if s.setup.engine_bytes > 0 {
+            section_heading(mut v, "disk", s.t("Disco", "Disk"), p)
+            let size = disk_text(s.setup.engine_bytes)
+            help_note(mut v, "disk_text", s.t("Ocupa $size en Windows. Crece al usarse, pero no encoge solo al borrar imágenes o volúmenes.", "It takes up $size in Windows. It grows with use, but does not shrink by itself when images or volumes are deleted."), w, p)
+            if s.setup_job.is_none() { v.row("disk_row", ui.Box { h: .Fixed(TOOLBAR_H), align: .Center }) { mut v => look.button(mut v, "button", s.t("Compactar…", "Compact…"), .Plain, p, .ConfirmCompact) } }
+            section_gap(mut v, "after_disk")
+        }
         if s.setup.has_desktop {
             section_heading(mut v, "bring", "Docker Desktop", p)
             help_note(mut v, "bring_text", s.t("Copia aquí los contenedores, los volúmenes y las imágenes que usan, o todas. Allí no cambia nada, y lo que ya tengas aquí se queda como está.", "Copies the containers, the volumes and the images they use, or all of them. Nothing changes there, and what you already have here is left as it is."), w, p)

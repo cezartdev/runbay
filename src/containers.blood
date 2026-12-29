@@ -276,6 +276,7 @@ fn selection_bar(s: State, p: look.Palette, mut v: ui.View<Msg>) {
                 selection_button(mut v, "stop", s.t("Detener los elegidos", "Stop selected"), look.ICON_STOP, p.stop, !s.ordered_targets(.Stop, target).is_empty(), p, .RunVerb { verb: .Stop, on: target.clone() })
             }
         }
+        if s.page is .Volumes && s.can_back_up() { look.button(mut v, "export", s.t("Exportar", "Export"), .Plain, p, .ExportVolumes(s.visible_selection())) }
         look.button(mut v, "delete", s.t("Borrar", "Delete"), .Danger, p, .ConfirmDelete(target))
         look.icon_button(mut v, "clear", s.t("Quitar la selección", "Clear selection"), look.ICON_CLOSE, ROW_BUTTON, p.muted, p, .ClearSelection)
     }

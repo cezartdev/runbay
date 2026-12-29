@@ -21,7 +21,7 @@ namespace runbay
 
 pub fn main() -> u8 {
     let code: u8 = 0
-    provide { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, proc.Proc, morph.Dwm, engine.Io, std.tasks.PoolTasks, std.sys.Host } {
+    provide { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, proc.Proc, native.Native, morph.Dwm, engine.Io, std.tasks.PoolTasks, std.sys.Host } {
         proc.ensure_min_threads()
         proc.force_wsl_utf8()
         let args = std.os.args()
@@ -393,15 +393,6 @@ priv fn window(
                 .Setup(job) => {
                     if job is .Import { .. } | .CompareDesktop { ui_closer.expect_startup() }
                     let _ = chores.send(job)
-                }
-                .InstallWsl => {
-                    let old = s.setup_error is .Some(why) && why is .OldWsl
-                    if sys.launch_as_admin("wsl.exe", if old { "--update" } else { "--install --no-distribution" }) {
-                        s.setup_error = .None
-                        s.notice = ""
-                        s.setup_message = s.t("Cuando termine, puede que haya que reiniciar Windows. Después, elige otra vez el motor.", "When it finishes you may have to restart Windows. Then choose the engine again.")
-                    }
-                    runner.invalidate_all()
                 }
                 .Save => if !save_prefs(s.prefs) {
                     s.notice = s.t("No se pudo guardar la configuración: se perderá al cerrar.", "The settings could not be saved: they will be lost on exit.")

@@ -6,6 +6,7 @@
 ;   installing WSL asks for one.
 ; - WSL counts as installed when its own package is there. `wsl.exe` comes with Windows even without it, and
 ;   running it to find out may leave it waiting for a key.
+; - Windows restarts after installing WSL, and then it opens Runbay once, to go on with the engine.
 ; - Runbay itself quits and undoes what it changed in Windows (`--quit` and `--uninstall`): it knows what
 ;   that was. Files are only deleted here once it has finished.
 ; - Runbay updates itself by running this silently with `/UPDATE=1`, which opens it again at the end.
@@ -20,6 +21,7 @@
 #expr GetVersionComponents(Exe, Major, Minor, Patch, Build)
 #define Version Str(Major) + "." + Str(Minor) + "." + Str(Patch)
 #define Repository "https://github.com/cezartdev/runbay"
+#define RunOnce "Software\Microsoft\Windows\CurrentVersion\RunOnce"
 
 [Setup]
 AppId={{6D0B7C52-3E0B-4C1B-9E55-0C6B7E1D2A94}
@@ -130,7 +132,9 @@ var
 begin
   WizardForm.StatusLabel.Caption := CustomMessage('InstallingWsl');
   WslJustInstalled := ShellExec('runas', ExpandConstant('{sys}\wsl.exe'), '--install --no-distribution', '', SW_SHOWNORMAL, ewWaitUntilTerminated, ExitCode) and (ExitCode = 0);
-  if not WslJustInstalled then
+  if WslJustInstalled then
+    RegWriteStringValue(HKCU, '{#RunOnce}', 'Runbay', '"' + ExpandConstant('{app}\Runbay.exe') + '"')
+  else
     SuppressibleMsgBox(CustomMessage('WslFailed'), mbError, MB_OK, IDOK);
 end;
 
@@ -164,6 +168,7 @@ var
   Data: String;
   DeleteEngine: Boolean;
 begin
+  RegDeleteValue(HKCU, '{#RunOnce}', 'Runbay');
   Data := ExpandConstant('{localappdata}\Runbay');
   DeleteEngine := FileExists(Data + '\engine.txt') and
     (SuppressibleMsgBox(CustomMessage('DeleteEngine'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES);

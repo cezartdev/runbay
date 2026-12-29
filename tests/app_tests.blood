@@ -1548,3 +1548,105 @@ test "Docker Desktop is only uninstalled after seeing what would be lost" {
     let after = scene(s, 1300.0, 2000.0)
     assert after.rect_of(form_id(.Docker).child("news")) is .Some(_)
 }
+
+priv fn library_with_engine() -> State {
+    let s = library()
+    s.page = .Volumes
+    s.prefs.engine = .Runbay
+    s.setup = installer.SetupStatus { surveyed: true, installed: true, engine_bytes: 8_000_000_000 }
+    s
+}
+
+test "volumes are exported from their row or together, but not while they are in use" {
+    let s = library_with_engine()
+    let w = scene(s, W, H)
+    let row = rows_id(.Volumes).child("v_standalone").child("end").child("pin")
+    assert click(mut w, mut s, row.child("export").child("action"))
+    let .Some(job) = s.setup_job.clone() else { assert false; return }
+    assert job == .ExportVolumes { names: ["standalone"], lang: .Es }
+    let _ = send(mut s, .ExportVolumes(["standalone"]))
+    assert !s.notice.is_empty()
+    let _ = got(mut s, .Done { job: job.clone(), setup_error: .None })
+    assert s.setup_job is .None && s.news.is_empty()
+    let _ = send(mut s, .HideNotice)
+    assert send(mut s, .ExportVolumes(["standalone", "data"])).is_empty()
+    assert s.notice.contains("data") && !s.notice.contains("standalone") && s.setup_job is .None
+    let _ = send(mut s, .HideNotice)
+    let _ = got(mut s, .VolumesSaved { place: "C:\\x", count: 2 })
+    redraw(mut w, s)
+    assert w.rect_of(ui.key("root").child("shell").child("main").child("page").child("notice").child("open")) is .Some(_)
+    let _ = send(mut s, .HideNotice)
+    assert s.news.is_empty()
+    s.prefs.engine = .Desktop
+    redraw(mut w, s)
+    assert w.rect_of(row.child("export")) is .None && w.rect_of(row.child("actions")) is .Some(_)
+}
+
+test "restoring says what will happen, and does nothing to a volume in use" {
+    let actions = ui.key("root").child("restore").child("center").child("middle").child("panel").child("actions")
+    let s = library_with_engine()
+    let _ = got(mut s, .ArchivePicked { file: "C:\\a\\data.tar.gz", name: "data" })
+    let _ = send(mut s, .RestoreVolume)
+    assert s.setup_job is .None && s.restoring is .Some(_)
+    let _ = send(mut s, .SetRestoreName("a b"))
+    let _ = send(mut s, .RestoreVolume)
+    assert s.setup_job is .None && s.restoring is .Some(_)
+    let _ = send(mut s, .SetRestoreName(" standalone "))
+    for lang in [Lang.Es, .En] {
+        s.lang = lang
+        let small = scene(s, 980.0, 560.0)
+        assert small.rect_of(restore_field_id()) is .Some(_)
+        for part in ["cancel", "go"] {
+            let .Some(r) = small.rect_of(actions.child(part)) else { assert false; return }
+            assert r.x >= 300.0 - 0.5 && r.x + r.w <= 680.0 + 0.5
+        }
+    }
+    let _ = send(mut s, .RestoreVolume)
+    let .Some(job) = s.setup_job.clone() else { assert false; return }
+    assert job == .RestoreVolume { file: "C:\\a\\data.tar.gz", name: "standalone", replace: true } && s.restoring is .None
+    let _ = got(mut s, .Done { job: job.clone(), setup_error: .None })
+    let _ = got(mut s, .ArchivePicked { file: "C:\\a\\data.tar.gz", name: "new" })
+    let _ = send(mut s, .RestoreVolume)
+    assert s.setup_job == .Some(installer.Job.RestoreVolume { file: "C:\\a\\data.tar.gz", name: "new", replace: false })
+}
+
+test "compacting stops Docker for a moment and says what was gained" {
+    let s = library_with_engine()
+    s.page = .Settings
+    s.topic = .Docker
+    let w = scene(s, 1300.0, 2000.0)
+    assert click(mut w, mut s, form_id(.Docker).child("disk_row").child("button"))
+    assert s.confirming_compact && s.setup_job is .None
+    redraw(mut w, s)
+    assert click(mut w, mut s, ui.key("root").child("compact").child("center").child("middle").child("panel").child("actions").child("go"))
+    assert s.setup_job is .Some(.Compact) && s.docker_status is .Restarting && !s.confirming_compact
+    let _ = got(mut s, .SetupStatus(installer.SetupStatus { surveyed: true, installed: true, engine_bytes: 5_000_000_000 }))
+    let _ = got(mut s, .Done { job: .Compact, setup_error: .None })
+    assert s.news.contains("8") && s.news.contains("5") && s.docker_status is .Starting
+    let _ = got(mut s, .Containers([]))
+    let _ = send(mut s, .Compact)
+    let _ = got(mut s, .Done { job: .Compact, setup_error: .Some(.OtherLinux("Ubuntu")) })
+    assert s.notice.contains("Ubuntu") && s.docker_status is .Waiting && s.news.is_empty()
+}
+
+test "without WSL the button installs it, and the engine goes on after a restart" {
+    let s = State { docker_status: .Down, system_lang: .Es }
+    s.prefs.engine = .Runbay
+    s.setup = installer.SetupStatus { surveyed: true }
+    let _ = send(mut s, .Setup(.Install))
+    let _ = got(mut s, .Done { job: .Install, setup_error: .Some(.NoWsl) })
+    let button = ui.key("root").child("shell").child("main").child("page").child("offline").child("wsl")
+    let w = scene(s, W, H)
+    assert click(mut w, mut s, button)
+    assert s.setup_job == .Some(installer.Job.InstallWsl { update: false }) && s.notice.is_empty()
+    let _ = got(mut s, .Done { job: .InstallWsl { update: false }, setup_error: .Some(.NeedsRestart) })
+    assert s.notice.contains("Reinicia")
+    redraw(mut w, s)
+    assert w.rect_of(button) is .None
+    let after = State { docker_status: .Down }
+    after.prefs.engine = .Runbay
+    let _ = got(mut after, .RestartFinished)
+    assert after.setup_job is .Some(.ResumeInstall)
+    assert got(mut after, .Done { job: .ResumeInstall, setup_error: .None }).any { e => e is .Setup(.Start) }
+    assert after.prefs.start_docker
+}

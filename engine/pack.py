@@ -58,7 +58,8 @@ def main() -> None:
     version = hashlib.sha256(setup.encode()).hexdigest()[:12]
     setup = setup.replace("#VERSION#", version)
     compare = (HERE / "compare.sh").read_text(encoding="utf-8")
-    for text in (setup, compare):
+    volumes = (HERE / "volumes.sh").read_text(encoding="utf-8")
+    for text in (setup, compare, volumes):
         assert '"' + RAW_STRING_HASHES not in text and "\r" not in text
     payload = f'''/// What is installed inside WSL. Written by `engine/pack.py`: do not edit it by hand.
 namespace runbay.payload
@@ -68,6 +69,8 @@ pub const VERSION: str = "{version}"
 pub const SETUP: str = r{RAW_STRING_HASHES}"{setup}"{RAW_STRING_HASHES}
 
 pub const COMPARE: str = r{RAW_STRING_HASHES}"{compare}"{RAW_STRING_HASHES}
+
+pub const VOLUMES: str = r{RAW_STRING_HASHES}"{volumes}"{RAW_STRING_HASHES}
 '''
     PAYLOAD.write_text(payload, encoding="utf-8", newline="\n")
     print("version", version, "-", len(payload), "bytes, relay", RELAY.stat().st_size)

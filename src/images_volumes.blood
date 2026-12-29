@@ -47,6 +47,7 @@ fn images_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
 
 fn volumes_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
     page_head(mut v, page_name(s, .Volumes), if s.volumes_feed.ready { s.t("${s.volumes.len()} en total", "${s.volumes.len()} total") } else { "" }, p) { mut v =>
+        if s.can_back_up() { look.button(mut v, "restore", s.t("Restaurar una copia…", "Restore a backup…"), .Plain, p, .ChooseArchive) }
         look.button(mut v, "new", s.t("Crear volumen", "New volume"), .Primary, p, .OpenNewVolume)
     }
     v.row("tools", ui.Box { h: .Fixed(TOOLBAR_H), gap: 8.0, align: .Center }) { mut v =>
@@ -58,7 +59,7 @@ fn volumes_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) 
     let empty = if !s.volumes_feed.ready { s.t("Leyendo los volúmenes…", "Reading volumes…") } else if s.volumes.is_empty() { s.t("Todavía no hay volúmenes.", "There are no volumes yet.") } else { s.t("Ningún volumen coincide con el filtro.", "No volume matches the filter.") }
     let cols = Page.Volumes.columns()
     let n = RowSummary { shown: shown.len(), all: s.volumes.len(), total: shown.len().to_f32() * LIBRARY_ROW, empty }
-    table(s, mut v, w, std.num.max(h - PAGE_HEAD_H - TOOLBAR_H - GAP * 2.0, 120.0), n, ROW_BUTTON, p) { mut v, g, r =>
+    table(s, mut v, w, std.num.max(h - PAGE_HEAD_H - TOOLBAR_H - GAP * 2.0, 120.0), n, if s.can_back_up() { ROW_BUTTON * 2.0 } else { ROW_BUTTON }, p) { mut v, g, r =>
         for x in shown {
             let users = s.volume_users(x)
             let back = library_row_colors(s.selected.contains(x.name), p)
@@ -69,7 +70,10 @@ fn volumes_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) 
                     .Size => look.right_aligned_cell(mut v, "size", if x.size is .Some(n) { disk_text(n) } else { "" }, 12.5, p.text, cw)
                     _ => copy_cell(s, mut v, "name", x.name, x.name, x.name, 13.5, ui.FACE_MEDIUM, p.text, cw, back.hovered, p)
                 } }
-                pinned_actions(mut v, g, back, p) { mut v => delete_button(s, x.name, x.name, users.is_empty(), .Volumes([x.name.clone()]), p, mut v) }
+                pinned_actions(mut v, g, back, p) { mut v =>
+                    if s.can_back_up() { look.icon_button(mut v, "export", s.t("Exportar ${x.name}", "Export ${x.name}"), look.ICON_EXPORT, ROW_BUTTON, p.muted, p, .ExportVolumes([x.name.clone()])) }
+                    delete_button(s, x.name, x.name, users.is_empty(), .Volumes([x.name.clone()]), p, mut v)
+                }
             }
             library_row_input(mut v, r)
         }

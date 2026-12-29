@@ -1,0 +1,58 @@
+/// Installs WSL where it is missing and goes on after the restart that Windows may need.
+///
+/// - `wsl.exe` comes with Windows even without WSL, and then it waits for a key, so its package is looked for
+///   first and a short limit is set when it is not there.
+/// - WSL gives the same error when virtualization is off in the BIOS, when a part of Windows is missing and
+///   when that part is waiting for a restart. The first is told apart by asking Windows; the last, by the note
+///   Windows leaves in the registry.
+/// - With Hyper-V running, the processor says that virtualization is off, so that only counts without it.
+/// - `restart.txt` means that the engine was being installed. Runbay asks Windows to open it once after the
+///   restart, and goes on whenever it finds that file.
+namespace runbay.installer
+
+const NO_WSL_LIMIT_MS: u32 = 15000
+const INSTALL_WSL_POLLS: u64 = 3600
+const VIRTUALIZATION_OFF: u32 = 3
+const VIRTUALIZATION_QUERY: str = "if ((Get-CimInstance Win32_ComputerSystem).HypervisorPresent -or @((Get-CimInstance Win32_Processor).VirtualizationFirmwareEnabled) -contains 'True') { exit 0 } else { exit 3 }"
+const PENDING_RESTART_KEY: str = "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing\\RebootPending"
+const NO_VIRTUAL_MACHINE: [str; 6] = ["HCS_E_HYPERV_NOT_INSTALLED", "HCS_E_SERVICE_NOT_AVAILABLE", "WSL_E_VIRTUAL_MACHINE_PLATFORM_REQUIRED", "WSL_E_WSL_OPTIONAL_COMPONENT_REQUIRED", "0x80370102", "0x80370114"]
+
+fn has_wsl(folders: Folders) -> bool needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    runbay.proc.run("wsl.exe --version", "", "", if file_exists("${folders.programs}\\WSL\\wsl.exe") { MINUTE_MS } else { NO_WSL_LIMIT_MS }) is .Some(0)
+}
+
+fn lacks_virtual_machine(text: str) -> bool { NO_VIRTUAL_MACHINE.any { code => text.contains(code) } }
+
+priv fn is_virtualization_off(folders: Folders) -> bool needs { runbay.proc.Proc, runbay.sys.Win32 } {
+    runbay.proc.run("\"${folders.system}\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NonInteractive -Command \"$VIRTUALIZATION_QUERY\"", "", "", MINUTE_MS) is .Some(VIRTUALIZATION_OFF)
+}
+
+priv fn is_restart_pending(folders: Folders) -> bool needs { runbay.proc.Proc, runbay.sys.Win32 } { runbay.proc.run("\"${folders.system}\\reg.exe\" query \"$PENDING_RESTART_KEY\"", "", "", MINUTE_MS) is .Some(0) }
+
+fn missing_wsl(folders: Folders) -> SetupError needs { runbay.proc.Proc, runbay.sys.Win32 } { if is_virtualization_off(folders) { .NoVirtualization } else { .NoWsl } }
+
+fn missing_virtual_machine(folders: Folders, just_installed: bool) -> SetupError needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    if is_virtualization_off(folders) { return .NoVirtualization }
+    if !just_installed && !is_restart_pending(folders) { return .NoWsl }
+    let _ = write_text(restart_note(folders), "engine")
+    let _ = runbay.sys.set_open_after_restart(true)
+    .NeedsRestart
+}
+
+priv fn restart_note(folders: Folders) -> str { "${folders.data}\\restart.txt" }
+
+fn take_restart_note(folders: Folders) -> bool needs { std.sys.Fs } {
+    let found = file_exists(restart_note(folders))
+    delete_file(restart_note(folders))
+    found
+}
+
+fn install_wsl(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, update: bool) needs { runbay.native.Native, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
+    report_step(session, outcomes, .AddingWsl)
+    let process = runbay.native.start_as_admin("${folders.system}\\wsl.exe", if update { "--update" } else { "--install --no-distribution" })
+    if process == 0 { fail SetupFailed { why: .WslNotInstalled } }
+    let done = false
+    for _ in 0..INSTALL_WSL_POLLS { if runbay.proc.wait(process, 500) { done = true; break } }
+    let _ = runbay.sys.Win32.close_handle(process)
+    if !done || !has_wsl(folders) { fail SetupFailed { why: .WslNotInstalled } }
+}

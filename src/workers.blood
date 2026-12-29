@@ -51,6 +51,10 @@ pub enum Outcome {
     Down
     SetupStatus(installer.SetupStatus)
     DesktopCompared(installer.DesktopReport)
+    RestartFinished
+    VolumesSaved { place: str, count: u64 }
+    ArchivePicked { file: str, name: str }
+    VolumeRestored(str)
     Step(installer.Step)
     Done { job: installer.Job, setup_error: Option<installer.SetupError> }
 }
