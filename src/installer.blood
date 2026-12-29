@@ -64,6 +64,7 @@ pub enum Job {
     PickArchive(runbay.Lang)
     RestoreVolume { file: str, name: str, replace: bool }
     Compact
+    UpgradeEngine
 }
 
 @derive(Eq, Show)
@@ -90,6 +91,8 @@ pub enum Step {
     Saving { at: u64, of: u64, name: str }
     Restoring(str)
     Compacting
+    Upgrading
+    PuttingBack
 }
 
 @derive(Eq, Show)
@@ -124,6 +127,8 @@ pub enum SetupError {
     NotRestored(str)
     OtherLinux(str)
     NotCompacted
+    NotUpgraded
+    UpgradeBroken
 }
 
 @derive(Copy, Eq, Show)
@@ -163,6 +168,8 @@ pub fn Step.text(s: Step, l: runbay.Lang) -> str {
         .Saving { at, of, name } => if of == 1 { l.t("Exportando $name", "Exporting $name") } else { l.t("Exportando volumen $at de $of · $name", "Exporting volume $at of $of · $name") }
         .Restoring(name) => l.t("Restaurando $name", "Restoring $name")
         .Compacting => l.t("Compactando el disco", "Compacting the disk")
+        .Upgrading => l.t("Actualizando el motor. Puede tardar unos minutos", "Updating the engine. It may take a few minutes")
+        .PuttingBack => l.t("No arrancó bien. Volviendo a la versión anterior", "It did not start well. Going back to the previous version")
     }
 }
 
@@ -210,12 +217,15 @@ pub fn SetupError.text(s: SetupError, l: runbay.Lang) -> str {
         .NotRestored(name) => l.t("No se pudo restaurar $name. Lo que tenía sigue como estaba.", "$name could not be restored. What it had is still there.")
         .OtherLinux(names) => l.t("Para compactar hay que apagar WSL, y $names está en uso. Ciérralo antes.", "Compacting needs WSL to shut down, and $names is in use. Close it first.")
         .NotCompacted => l.t("Windows no dejó compactar el disco. Tus datos siguen igual.", "Windows did not allow compacting the disk. Your data is as it was.")
+        .NotUpgraded => l.t("La actualización del motor falló y se volvió a la versión anterior. Tus datos siguen igual.", "Updating the engine failed, and the previous version was put back. Your data is as it was.")
+        .UpgradeBroken => l.t("La actualización del motor quedó a medias. Tus datos siguen ahí: vuelve a pulsar «Actualizar motor».", "The engine's update was left unfinished. Your data is still there: press \"Update the engine\" again.")
     }
 }
 
-pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.sync.Channel<Job>, outcomes: std.sync.Channel<runbay.Outcome>) needs { runbay.desktop.Kernel, runbay.native.Native, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.sync.Channel<Job>, outcomes: std.sync.Channel<runbay.Outcome>) needs { runbay.desktop.Kernel, runbay.native.Native, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs, std.sys.Stdio } {
     while true {
         let job = try { jobs.recv()? } catch { std.sync.ChannelClosed { .. } => return }
+        runbay.journal.note("$job")
         let setup_error: Option<SetupError> = .None
         try {
             match job {
@@ -230,6 +240,7 @@ pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.s
                 .PickArchive(lang) => pick_archive(session, outcomes, lang)
                 .RestoreVolume { file, name, replace } => restore_volume(session, outcomes, folders, file, name, replace)?
                 .Compact => compact_engine(session, outcomes, folders)?
+                .UpgradeEngine => upgrade_engine(session, outcomes, folders)?
                 .Import { every_image } => import_desktop(session, outcomes, folders, every_image)?
                 .Start => start_engine(session, outcomes, folders)?
                 .Stop => {
@@ -249,6 +260,10 @@ pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.s
                 .Update { to } => update_runbay(session, outcomes, folders, to)?
             }
         } catch { SetupFailed { why } => setup_error = .Some(why) }
+        if setup_error is .Some(why) {
+            runbay.journal.note("$job: $why")
+            if why is .NoStart { runbay.journal.note(engine_log(folders)) }
+        }
         runbay.report(session, outcomes, .SetupStatus(survey_machine(folders)))
         runbay.report(session, outcomes, .Done { job, setup_error })
     }
@@ -515,6 +530,14 @@ fn start_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay
     select_docker_context(folders, .Runbay)
 }
 
+fn engine_log(folders: Folders) -> str needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    let output = "${folders.data}\\dockerd.txt"
+    let _ = runbay.proc.run("wsl.exe -d ${runbay.engine.DISTRO} --exec tail -n 40 /var/log/dockerd.log", "", output, MINUTE_MS)
+    let told = read_text(output)
+    delete_file(output)
+    "dockerd.log\n$told"
+}
+
 fn stop_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32 } fails { SetupFailed } {
     if !is_listening() { return }
     report_step(session, outcomes, .Halting)
@@ -546,6 +569,7 @@ pub fn uninstall(session: runbay.DockerSession, outcomes: std.sync.Channel<runba
     let _ = runbay.sys.remove_from_path(bin_dir(folders))
     let _ = runbay.sys.set_autostart(false)
     let _ = runbay.sys.set_open_after_restart(false)
+    runbay.journal.forget(folders.data)
     !delete_engine || !file_exists("${folders.data}\\engine\\ext4.vhdx")
 }
 

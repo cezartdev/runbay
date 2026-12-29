@@ -138,7 +138,7 @@ pub struct Host {
     stopping: bool = false
 }
 
-pub fn serve(dir: str, gateway: HostGateway, host_calls: std.sync.Channel<HostCall>, common_pipe_is_free: () -> bool, may_rest: () -> bool) -> bool needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+pub fn serve(dir: str, gateway: HostGateway, host_calls: std.sync.Channel<HostCall>, common_pipe_is_free: () -> bool, may_rest: () -> bool) -> bool needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs, std.sys.Stdio } {
     let data = Vec.filled<u8>(512, 0)
     if Io.start_sockets(0x202, mut data) != 0 { return false }
     let sd: u64 = 0
@@ -166,11 +166,12 @@ pub fn serve(dir: str, gateway: HostGateway, host_calls: std.sync.Channel<HostCa
             common_checked = now
             has_common_pipe = common_pipe_is_free() && open_pipe(mut host, 1)
         }
-        if host.wsl_process != 0 && runbay.proc.Proc.wait(host.wsl_process, 0) == 0 { drop_connections(mut host, gateway) }
+        if host.wsl_process != 0 && runbay.proc.Proc.wait(host.wsl_process, 0) == 0 { runbay.journal.note("Linux ended by itself"); drop_connections(mut host, gateway) }
         if is_in_use(host) { host.last_used_at = now }
         if host.wsl_process != 0 && now >= host.idle_check_at && now - host.last_used_at > IDLE_STOP_MS && may_rest() { stop_if_idle(mut host, gateway, now) }
     }
     stop_engine(mut host, gateway)
+    runbay.journal.note("stopped")
     true
 }
 
@@ -184,18 +185,19 @@ priv fn is_in_use(host: Host) -> bool { host.connections.any { l => l.client_is_
 
 priv fn distro_command(what: str) -> str { "wsl.exe -d $DISTRO --exec $what" }
 
-priv fn wake_engine(mut host: Host, gateway: HostGateway) -> bool needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+priv fn wake_engine(mut host: Host, gateway: HostGateway) -> bool needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs, std.sys.Stdio } {
     if host.wsl_process != 0 { return true }
     host.wsl_process = runbay.proc.spawn(distro_command("/sbin/runbay-init"), "", "")
-    if host.wsl_process == 0 { return false }
+    if host.wsl_process == 0 { runbay.journal.note("wsl.exe did not open"); return false }
     let started = Io.ticks()
     let note = "${host.data_dir}\\vm.txt"
-    if !(runbay.proc.run(distro_command("/bin/wslinfo --vm-id"), "", note, WAKE_TIMEOUT_MS.to_u32()) is .Some(0)) { stop_engine(mut host, gateway); return false }
+    if !(runbay.proc.run(distro_command("/bin/wslinfo --vm-id"), "", note, WAKE_TIMEOUT_MS.to_u32()) is .Some(0)) { runbay.journal.note("Linux did not start"); stop_engine(mut host, gateway); return false }
     host.vm_id = read_guid(runbay.proc.read_output(note))
     while !dockerd_answers(host) {
-        if host.vm_id.is_empty() || Io.ticks() - started > WAKE_TIMEOUT_MS || runbay.proc.Proc.wait(host.wsl_process, 0) == 0 { stop_engine(mut host, gateway); return false }
+        if host.vm_id.is_empty() || Io.ticks() - started > WAKE_TIMEOUT_MS || runbay.proc.Proc.wait(host.wsl_process, 0) == 0 { runbay.journal.note("dockerd did not answer"); stop_engine(mut host, gateway); return false }
         runbay.sys.Win32.pause(50)
     }
+    runbay.journal.note("dockerd is up, after ${Io.ticks() - started} ms")
     listen_to_containers(host, gateway)
     host.last_used_at = Io.ticks()
     host.idle_check_at = 0
@@ -285,7 +287,7 @@ priv fn start_write(mut host: Host, i: u64, toward_server: bool) -> bool needs {
     true
 }
 
-priv fn operation_finished(mut host: Host, gateway: HostGateway, i: u64, overlapped: u64, ok: bool, bytes: u64) needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+priv fn operation_finished(mut host: Host, gateway: HostGateway, i: u64, overlapped: u64, ok: bool, bytes: u64) needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs, std.sys.Stdio } {
     if i >= host.connections.len() { return }
     host.connections[i].pending -= 1
     let toward_server = host.connections[i].to_server.buffer == overlapped
@@ -310,7 +312,7 @@ priv fn operation_finished(mut host: Host, gateway: HostGateway, i: u64, overlap
     }
 }
 
-priv fn request_received(mut host: Host, gateway: HostGateway, i: u64) needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+priv fn request_received(mut host: Host, gateway: HostGateway, i: u64) needs { Io, runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs, std.sys.Stdio } {
     let got = host.connections[i].request.view_of()
     let more = got.len() < MAX_BUFFERED_REQUEST
     let out = std.bytes.Bytes.new()

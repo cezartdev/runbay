@@ -21,7 +21,7 @@ namespace runbay
 
 pub fn main() -> u8 {
     let code: u8 = 0
-    provide { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, proc.Proc, native.Native, morph.Dwm, engine.Io, std.tasks.PoolTasks, std.sys.Host } {
+    provide { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, proc.Proc, native.Native, journal.Output, morph.Dwm, engine.Io, std.tasks.PoolTasks, std.sys.Host } {
         proc.ensure_min_threads()
         proc.force_wsl_utf8()
         let args = std.os.args()
@@ -29,11 +29,13 @@ pub fn main() -> u8 {
         if args.contains("--uninstall") { sys.Win32.exit_process(if tray.quit_running_instance() && uninstall(args.contains("--delete-engine")) { 0 } else { 1 }) }
         let _ = sys.Win32.set_working_dir(sys.utf16z(data_dir()))
         if args.contains("--engine") {
+            journal.open("${data_dir()}\\${journal.ENGINE_LOG}")
             run_engine()
             sys.Win32.exit_process(0)
         }
         if args.contains(installer.AFTER_UPDATE) { installer.finish_update() }
         if tray.reveal_running_instance() { sys.Win32.exit_process(0) }
+        journal.open("${data_dir()}\\${journal.APP_LOG}")
         let host = std.sys.Env.var("DOCKER_HOST") ?? ""
         let desk = DockerSession {
             pipes: pipe.docker_pipes(.Some(host.clone())), docker_host_forced: host.starts_with("npipe://"), use_own_engine: std.sync.Atomic.new<u64>(if load_prefs().engine is .Runbay { 1 } else { 0 })
@@ -95,7 +97,7 @@ priv fn uninstall(delete_engine: bool) -> bool needs { proc.Proc, sys.Win32, std
     done
 }
 
-priv fn run_engine() needs { engine.Io, proc.Proc, sys.Win32, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+priv fn run_engine() needs { engine.Io, proc.Proc, sys.Win32, std.sys.Env, std.sys.Fs, std.tasks.Tasks, std.sys.Stdio } {
     let folders = installer.folders()
     let dir = data_dir()
     let gateway = engine.HostGateway { listener: std.sync.Atomic.new<u64>(0), port: std.sync.Atomic.new<u64>(0) }
@@ -154,7 +156,7 @@ const SWAP_WARMUP_FRAMES: u64 = 3
 
 priv fn window(
     desk: DockerSession, corner: tray.TrayIcon, ui_closer: desktop.UiCloser, queries: std.sync.Channel<Query>, actions: std.sync.Channel<Action>, outcomes: std.sync.Channel<Outcome>, asks: std.sync.Channel<tray.TrayRequest>, chores: std.sync.Channel<installer.Job>, commands: std.sync.Channel<CliJob>
-) -> u8 needs { ui.WindowHost, sys.Win32, tray.Shell, morph.Dwm, desktop.Kernel, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+) -> u8 needs { ui.WindowHost, sys.Win32, tray.Shell, morph.Dwm, desktop.Kernel, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     let s = State { prefs: load_prefs(), system_light: sys.is_light_theme(), system_lang: if sys.is_windows_in_spanish() { .Es } else { .En }, autostart: sys.autostart(), docker_host_forced: desk.docker_host_forced }
     s.apply_prefs()
     s.panel_mode = s.prefs.open_panel
@@ -273,6 +275,7 @@ priv fn window(
             changed = true
         }
         if changed { runner.invalidate_all() }
+        for text in std.mem.take(mut s.errors_to_log) { journal.note(text) }
         keep_unseen_windows(mut s, 0)
         if s.shows_main() && !was_showing_main { main_just_opened = handles.main.load(.Relaxed) != 0 }
         was_showing_main = s.shows_main()
@@ -386,7 +389,7 @@ priv fn window(
                     if !sys.docker_desktop(verb) {
                         ui_closer.allow_ui()
                         s.docker_status = if what is .Start { .Down } else { .Up }
-                        s.notice = s.t("No se encontró el programa docker.", "The docker program was not found.")
+                        show_error(mut s, s.t("No se encontró el programa docker.", "The docker program was not found."))
                         runner.invalidate_all()
                     }
                 }
@@ -395,12 +398,16 @@ priv fn window(
                     let _ = chores.send(job)
                 }
                 .Save => if !save_prefs(s.prefs) {
-                    s.notice = s.t("No se pudo guardar la configuración: se perderá al cerrar.", "The settings could not be saved: they will be lost on exit.")
+                    show_error(mut s, s.t("No se pudo guardar la configuración: se perderá al cerrar.", "The settings could not be saved: they will be lost on exit."))
                     runner.invalidate_all()
                 }
                 .Autostart(on) => if !sys.set_autostart(on) {
                     s.autostart = !on
-                    s.notice = s.t("Windows no dejó cambiar los programas de inicio.", "Windows did not allow changing the startup programs.")
+                    show_error(mut s, s.t("Windows no dejó cambiar los programas de inicio.", "Windows did not allow changing the startup programs."))
+                    runner.invalidate_all()
+                }
+                .OpenLog => if !sys.open_text("${data_dir()}\\${journal.APP_LOG}") {
+                    show_error(mut s, s.t("No se pudo abrir el registro.", "The log could not be opened."))
                     runner.invalidate_all()
                 }
                 .Pin(on) => { let _ = runner.with_window(Win.Mini) { mut w => { let _ = w.set_window_level(if on { .Floating } else { .Normal }) } } }

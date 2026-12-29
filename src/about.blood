@@ -4,7 +4,7 @@
 /// program cannot read either once it is installed. The tests compare them.
 namespace runbay
 
-pub const VERSION: str = "0.6.0"
+pub const VERSION: str = "0.7.0"
 pub const AUTHOR: str = "Cesar Salazar"
 pub const COPYRIGHT: str = "Copyright (c) 2026 Cesar Salazar"
 pub const LICENSE_TEXT: str = "Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated documentation files (the \"Software\"), to deal in the Software without restriction, including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies of the Software, and to permit persons to whom the Software is furnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all copies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE."
@@ -36,7 +36,7 @@ fn about_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
     section_heading(mut v, "updates", s.t("Actualizaciones", "Updates"), p)
     switch_row(
         mut v, "check_updates", s.t("Avisar cuando haya una versión nueva", "Tell me when there is a new version")
-        s.t("Pregunta a GitHub cuál es la última, una vez al día. No instala nada sin preguntarte.", "Asks GitHub which one is the latest, once a day. It installs nothing without asking."), s.prefs.check_updates, w, p, .CheckUpdates(!s.prefs.check_updates)
+        s.t("Pregunta una vez al día a GitHub por Runbay y a Alpine Linux por su motor. No instala nada sin preguntarte.", "Once a day it asks GitHub about Runbay and Alpine Linux about its engine. It installs nothing without asking."), s.prefs.check_updates, w, p, .CheckUpdates(!s.prefs.check_updates)
     )
     v.row("update", ui.Box { h: .Fixed(TOOLBAR_H), gap: 12.0, align: .Center }) { mut v =>
         if s.newer_version() is .Some(version) { look.button(mut v, "download", s.t("Actualizar a la $version", "Update to $version"), .Primary, p, .ShowUpdate) } else { look.button(mut v, "find", s.t("Buscar ahora", "Check now"), .Plain, p, .FindUpdate) }
@@ -52,7 +52,9 @@ fn about_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
         look.button(mut v, "repo", s.t("Ver en GitHub", "View on GitHub"), .Plain, p, .OpenUrl(REPO_URL))
         look.button(mut v, "releases", s.t("Versiones", "Releases"), .Plain, p, .OpenUrl("$REPO_URL/releases"))
         look.button(mut v, "issues", s.t("Informar de un problema", "Report a problem"), .Plain, p, .OpenUrl("$REPO_URL/issues"))
+        look.button(mut v, "log", s.t("Abrir el registro", "Open the log"), .Plain, p, .OpenLog)
     }
+    help_note(mut v, "log_text", s.t("El registro apunta los errores en este equipo y no se envía a nadie. Puede contener nombres de contenedores y volúmenes: míralo antes de compartirlo.", "The log keeps the errors on this computer and is not sent to anyone. It may contain names of containers and volumes: look at it before sharing it."), w, p)
     section_gap(mut v, "after_author")
     section_heading(mut v, "license", s.t("Licencia MIT", "MIT License"), p)
     help_note(mut v, "license_note", s.t("Software libre: puedes usarlo, modificarlo y compartirlo si conservas este aviso.", "Free software: you can use it, change it and share it as long as you keep this notice."), w, p)

@@ -1,0 +1,183 @@
+/// The notices that float over the bottom right corner of both windows: what went well and what did not.
+///
+/// - The newest one is in front and the others show their edge behind it. With the mouse over them they spread
+///   out so that they can all be read, and the time they have left does not run.
+/// - Good news leaves by itself, later if it has a button to press. Errors stay until they are dismissed.
+/// - Time only runs while there is a window to read them in, so that what happens in the background is seen.
+/// - The same text is not shown twice: it comes back to the front. Past `MOST_TOASTS` the oldest one leaves,
+///   good news first; every error is in the log.
+/// - What leaves fades over the rest, so one that is behind goes at once instead of being seen in front.
+/// - Text keeps to whole pixels, also while it moves, as everywhere else.
+namespace runbay
+
+const MOST_TOASTS: u64 = 5
+const NEWS_S: u64 = 6
+const NEWS_WITH_BUTTON_S: u64 = 12
+
+@derive(Eq, Show)
+pub enum ToastAction { None, OpenFolder(str), Compact }
+
+@derive(Eq, Show)
+pub struct Toast {
+    pub id: u64
+    pub text: str
+    pub is_error: bool = false
+    pub action: ToastAction = .None
+    pub left_s: u64 = 0
+}
+
+fn add_toast(mut s: State, text: str, is_error: bool, move action: ToastAction) {
+    let id = s.next_toast
+    if s.toasts.find_index({ t => t.text == text && t.is_error == is_error }) is .Some(i) { id = s.toasts[i].id } else { s.next_toast += 1 }
+    s.toasts.retain { t => t.id != id }
+    if s.toasts.len() >= MOST_TOASTS {
+        let last = s.toasts[s.toasts.find_index({ t => !t.is_error }) ?? 0].id
+        s.toasts.retain { t => t.id != last }
+    }
+    let left_s = if is_error { 0 } else if action is .None { NEWS_S } else { NEWS_WITH_BUTTON_S }
+    s.toasts.push(Toast { id, text: text.clone(), is_error, action, left_s })
+}
+
+fn show_error(mut s: State, text: str) {
+    if !s.toasts.any({ t => t.is_error && t.text == text }) { s.errors_to_log.push(text.clone()) }
+    add_toast(mut s, text, true, .None)
+}
+
+fn show_news(mut s: State, text: str, move action: ToastAction = .None) { add_toast(mut s, text, false, move action) }
+
+fn hide_toast(mut s: State, id: u64) {
+    s.toasts.retain { t => t.id != id }
+    if s.toasts.len() < 2 { s.over_toasts = false }
+}
+
+fn age_toasts(mut s: State) {
+    let is_seen = s.shows_main() || s.shows_mini()
+    if s.toasts.is_empty() || !is_seen { s.over_toasts = false }
+    if s.over_toasts || !is_seen { return }
+    for i in 0..s.toasts.len() { if !s.toasts[i].is_error && s.toasts[i].left_s > 0 { s.toasts[i].left_s -= 1 } }
+    s.toasts.retain { t => t.is_error || t.left_s > 0 }
+}
+
+const TOAST_W: f32 = 400.0
+const TOAST_PAD: f32 = 14.0
+const TOAST_END: f32 = 7.0
+const TOAST_ICON: f32 = 20.0
+const TOAST_GAP: f32 = 10.0
+const TOAST_LINE: f32 = 18.0
+const TOAST_BUTTON: f32 = 34.0
+const TOAST_BUTTONS_GAP: f32 = 4.0
+const TOAST_TEXT: f32 = 13.0
+const TOAST_MOST_LINES: u64 = 6
+const TOAST_PEEK: f32 = 10.0
+const TOAST_NARROWER: f32 = 10.0
+const TOASTS_BEHIND: u64 = 2
+const TOAST_ENTERS_FROM: f32 = 16.0
+
+priv struct ToastShape { lines: Vec<str>, beside: bool, h: f32 }
+
+priv struct ToastButton { key: str, label: str, msg: Msg }
+
+priv fn toast_buttons(s: State, t: Toast) -> Vec<ToastButton> {
+    let all: Vec<ToastButton> = []
+    match t.action {
+        .OpenFolder(place) => all.push(ToastButton { key: "open", label: s.t("Abrir carpeta", "Open folder"), msg: .OpenUrl(place.clone()) })
+        .Compact => if !s.panel_mode { all.push(ToastButton { key: "compact", label: s.t("Compactar…", "Compact…"), msg: .ConfirmCompact }) }
+        .None => {}
+    }
+    all.push(ToastButton { key: "hide", label: s.t("Entendido", "Got it"), msg: .HideToast(t.id) })
+    all
+}
+
+priv fn toast_shape(s: State, t: Toast, w: f32, mut v: ui.View<Msg>) -> ToastShape {
+    let room = w - TOAST_PAD * 2.0 - TOAST_ICON - TOAST_GAP
+    let taken = TOAST_GAP - TOAST_PAD + TOAST_END
+    for b in toast_buttons(s, t) { taken += v.measure_text(b.label, ui.Font.sized(13.0, ui.FACE_SEMIBOLD)) + 32.0 + TOAST_BUTTONS_GAP }
+    let lines = look.lines_of(mut v, t.text, TOAST_TEXT, ui.FACE_REGULAR, room)
+    let beside = lines.len() == 1 && v.measure_text(t.text, ui.Font.sized(TOAST_TEXT, ui.FACE_REGULAR)) <= room - taken
+    if beside { return ToastShape { lines, beside, h: TOAST_BUTTON + TOAST_END * 2.0 } }
+    if lines.len() > TOAST_MOST_LINES {
+        lines.truncate(TOAST_MOST_LINES)
+        lines[TOAST_MOST_LINES - 1] = "${lines[TOAST_MOST_LINES - 1]} …"
+    }
+    ToastShape { h: TOAST_PAD + lines.len().to_f32() * TOAST_LINE + TOAST_BUTTONS_GAP + TOAST_BUTTON + TOAST_END, lines, beside }
+}
+
+priv fn whole(x: f32) -> f32 { std.f32.floor(x + 0.5) }
+
+priv fn part_way(a: f32, b: f32, part: f32) -> f32 { a + (b - a) * part }
+
+fn toasts(s: State, side: f32, low: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let vp = v.vp()
+    let w = std.num.min(TOAST_W, vp.w - side * 2.0)
+    let n = s.toasts.len()
+    let shapes = [toast_shape(s, t, w, mut v) for t in s.toasts]
+    let spread: f32 = 0.0
+    for shape in shapes { spread += shape.h + TOAST_GAP }
+    let open = v.spring("toasts_open", if s.over_toasts && n > 1 { 1.0 } else { 0.0 }, motion.SETTLE)
+    let front = v.spring("toasts_front", if n == 0 { 0.0 } else { shapes[n - 1].h }, motion.SNAP)
+    let behind = std.num.min(std.num.max(n, 1) - 1, TOASTS_BEHIND).to_f32() * TOAST_PEEK
+    let pile = if n == 0 { 0.0 } else { std.f32.ceil(std.num.max(part_way(front + behind, spread - TOAST_GAP, open), shapes[n - 1].h)) }
+    let layer = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toasts", ui.Box { pad: ui.Insets { left: vp.w - side - w, top: std.num.max(vp.h - low - pile, 0.0) }, style: layer }) { mut v =>
+        if n == 0 { return }
+        v.stack("pile", ui.Box { w: .Fixed(w), h: .Fixed(pile) }) { mut v =>
+            let left = spread
+            for i in 0..n {
+                let t = s.toasts[i]
+                left -= shapes[i].h + TOAST_GAP
+                let depth = v.spring("depth${t.id}", std.num.min(n - 1 - i, TOASTS_BEHIND).to_f32(), motion.SETTLE)
+                let up = v.spring("up${t.id}", left, motion.SETTLE)
+                let is_front = i + 1 == n
+                let h = if is_front { shapes[i].h } else { whole(part_way(front, shapes[i].h, open)) }
+                let inset = whole(part_way(depth * TOAST_NARROWER, 0.0, open))
+                let y = whole(pile - h - part_way(depth * TOAST_PEEK, up, open))
+                let moves = v.style(ui.Style { fade_enter: true, fade_exit: is_front || open > 0.5, enter_dy: TOAST_ENTERS_FROM })
+                v.col("t${t.id}", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: inset, top: std.num.max(y, 0.0) }, style: moves }) { mut v =>
+                    toast_card(s, t, shapes[i], w, inset, h, is_front || open > 0.05, p, mut v)
+                }
+            }
+        }
+        v.on_input { move e => match e.kind {
+            .Move => if s.over_toasts { .Take } else { .Send(.HoverToasts(true)) }
+            .Leave => .Send(.HoverToasts(false))
+            .Down { .. } => .Take
+            _ => .Pass
+        } }
+    }
+}
+
+priv fn toast_card(s: State, t: Toast, shape: ToastShape, w: f32, inset: f32, h: f32, is_read: bool, p: look.Palette, mut v: ui.View<Msg>) {
+    let ink = if t.is_error { p.bad } else { p.good }
+    let bg = ui.Color.over_srgb(p.panel, ink, 0.12)
+    let st = ui.Style {
+        bg: .Some(bg), radius: 12.0, border_w: 1.0, border: .Some(ui.Color.over_srgb(bg, ink, 0.4)), clip_children: true, snap_children: true
+        shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: if p.light { 0.16 } else { 0.45 }
+    }
+    v.col("card", ui.Box { w: .Fixed(w - inset * 2.0), h: .Fixed(h), style: v.style(st) }) { mut v =>
+        if !is_read { return }
+        let top = if shape.beside { (h - TOAST_LINE) / 2.0 } else { TOAST_PAD }
+        v.row("head", ui.Box { h: if shape.beside { .Fill } else { .Hug }, gap: TOAST_GAP, pad: ui.Insets { left: TOAST_PAD, right: TOAST_END } }) { mut v =>
+            v.col("mark", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: whole(top - 1.0) } }) { mut v => look.glyph(mut v, "icon", if t.is_error { look.ICON_ALERT } else { look.ICON_DONE }, TOAST_ICON, ink) }
+            v.col("text", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: whole(top) } }) { mut v =>
+                let room = w - TOAST_PAD * 2.0 - TOAST_ICON - TOAST_GAP
+                for i in 0..shape.lines.len() {
+                    v.row("line$i", ui.Box { w: .Hug, h: .Fixed(TOAST_LINE) }) { mut v => look.fitted_text(mut v, "text", shape.lines[i], TOAST_TEXT, ui.FACE_REGULAR, p.text, room) }
+                }
+            }
+            v.describe_live_polite()
+            if shape.beside {
+                v.space()
+                v.col("end", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { top: TOAST_END } }) { mut v => toast_actions(s, t, p, mut v) }
+            }
+        }
+        if !shape.beside {
+            v.row("foot", ui.Box { h: .Hug, pad: ui.Insets { top: TOAST_BUTTONS_GAP, right: TOAST_END } }) { mut v => v.space(); toast_actions(s, t, p, mut v) }
+        }
+    }
+}
+
+priv fn toast_actions(s: State, t: Toast, p: look.Palette, mut v: ui.View<Msg>) {
+    v.row("actions", ui.Box { w: .Hug, h: .Fixed(TOAST_BUTTON), gap: TOAST_BUTTONS_GAP }) { mut v =>
+        for b in toast_buttons(s, t) { look.button(mut v, b.key, b.label, .Ghost, p, b.msg.clone()) }
+    }
+}

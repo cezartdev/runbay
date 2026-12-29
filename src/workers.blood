@@ -19,6 +19,7 @@ pub enum Query {
     Inspect { key: str, id: str }
     Images
     Volumes
+    BuildCache
     Info
 }
 
@@ -27,6 +28,7 @@ pub enum Action {
     DropImage(str)
     DropVolume(str)
     NewVolume(str)
+    CleanUp(CleanUp)
 }
 
 pub enum Outcome {
@@ -41,6 +43,9 @@ pub enum Outcome {
     BuildsFailed(CliError)
     TerminalFailed
     LatestVersion(Option<str>)
+    EnginePackages(Option<Vec<installer.Package>>)
+    BuildCache(u64)
+    CleanedUp { freed: u64, error: Option<DockerError> }
     Images { all: Vec<Image>, images_size: u64 }
     Volumes(Vec<Volume>)
     Info(Engine)
@@ -157,7 +162,7 @@ priv fn run_query(pipes: Vec<str>, q: Query, mut starts: Vec<Start>) -> Outcome 
             .Inspected { key: key.clone(), lines: json_lines(r.body), mounts: (try read_mounts(r.body)).ok() ?? [] }
         }
         .Images => {
-            let r = pipe.call(pipes, "GET", "/system/df?type=image")?
+            let r = pipe.call(pipes, "GET", IMAGES_PATH)?
             if !r.ok() { return .ListFailed { page: .Images, error: read_error(r) } }
             let (all, images_size) = try { read_images(r.body, now_seconds())? } catch { std.json.Bad { .. } => return .ListFailed { page: .Images, error: .Unexpected } }
             .Images { all, images_size }
@@ -166,6 +171,10 @@ priv fn run_query(pipes: Vec<str>, q: Query, mut starts: Vec<Start>) -> Outcome 
             let r = pipe.call(pipes, "GET", "/system/df?type=volume")?
             if !r.ok() { return .ListFailed { page: .Volumes, error: read_error(r) } }
             .Volumes(try { read_volumes(r.body, now_seconds())? } catch { std.json.Bad { .. } => return .ListFailed { page: .Volumes, error: .Unexpected } })
+        }
+        .BuildCache => {
+            let r = pipe.call(pipes, "GET", CACHE_PATH)?
+            .BuildCache(if r.ok() { (try read_cache_size(r.body)).ok() ?? 0 } else { 0 })
         }
         .Info => {
             let r = pipe.call(pipes, "GET", "/info")?
@@ -185,6 +194,7 @@ pub fn action_worker(session: DockerSession, jobs: std.sync.Channel<Action>, out
             .DropImage(handle) => report(session, outcomes, .ActionFinished { id: handle.clone(), verb: .Delete, error: request_change(session.names(), "DELETE", "/images/$handle", "") })
             .DropVolume(name) => report(session, outcomes, .ActionFinished { id: name.clone(), verb: .Delete, error: request_change(session.names(), "DELETE", "/volumes/$name", "") })
             .NewVolume(name) => report(session, outcomes, .VolumeCreated { name: name.clone(), error: request_change(session.names(), "POST", "/volumes/create", "{\"Name\":\"$name\"}") })
+            .CleanUp(what) => report(session, outcomes, clean_up(session.names(), what))
         }
     }
 }

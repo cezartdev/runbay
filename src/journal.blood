@@ -1,0 +1,54 @@
+/// The log file, which tells what went wrong when something does.
+///
+/// - The app writes to `runbay.log` and the engine to `engine.log`, both in `%LOCALAPPDATA%\Runbay`. They are
+///   never sent anywhere: the user opens them from "Settings › About".
+/// - The error output of a window program goes nowhere. Here it is the log itself, so when Blood stops the
+///   program because of a bug, the line of the source and the calls that led to it are written there.
+/// - It is opened to append only, so that lines written by several threads do not overwrite each other.
+/// - A log that has grown past `MOST_BYTES` is renamed when the program opens, and replaces the one before.
+/// - Names of containers and volumes may appear, but never what they hold, their variables or their output.
+namespace runbay.journal
+
+const APPEND: u32 = 0x100004
+const SHARE_ALL: u32 = 7
+const OPEN_ALWAYS: u32 = 4
+const NORMAL_FILE: u32 = 0x80
+const STD_ERROR: u32 = 0xFFFFFFF4
+const NO_FILE: u64 = 0xFFFFFFFFFFFFFFFF
+const MOST_BYTES: u64 = 512 * 1024
+pub const APP_LOG: str = "runbay.log"
+pub const ENGINE_LOG: str = "engine.log"
+
+@target(os: "windows")
+pub shareable extern service Output {
+    fn open_file(@ptr name: [u16], access: u32, share: u32, security: u64, how: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn set_std(which: u32, handle: u64) -> i32 = "SetStdHandle";
+}
+
+pub fn older(path: str) -> str { "$path.1" }
+
+pub fn open(path: str) needs { Output, runbay.sys.Win32, std.sys.Fs, std.sys.Stdio } {
+    let size = try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 }
+    if size > MOST_BYTES {
+        runbay.installer.delete_file(older(path))
+        try { std.sys.Fs.rename(path, older(path))? } catch { std.sys.IoError { .. } => {} }
+    }
+    let file = Output.open_file(runbay.sys.utf16z(path), APPEND, SHARE_ALL, 0, OPEN_ALWAYS, NORMAL_FILE, 0)
+    if file == NO_FILE { return }
+    let _ = Output.set_std(STD_ERROR, file)
+    note("Runbay ${runbay.VERSION}")
+}
+
+pub fn note(text: str) needs { runbay.sys.Win32, std.sys.Stdio } {
+    let t: Vec<u16> = [0, 0, 0, 0, 0, 0, 0, 0]
+    runbay.sys.Win32.local_time(mut t)
+    std.sys.Stdio.eprintln(line(t, text))
+}
+
+fn line(t: [u16], text: str) -> str { "${t[0]}-${two(t[1])}-${two(t[3])} ${two(t[4])}:${two(t[5])}:${two(t[6])}  ${text.trim().replace("\r", "").replace("\n", "\n    ")}" }
+
+priv fn two(n: u16) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn forget(dir: str) needs { std.sys.Fs } {
+    for name in [APP_LOG, ENGINE_LOG] { let path = "$dir\\$name"; runbay.installer.delete_file(path); runbay.installer.delete_file(older(path)) }
+}

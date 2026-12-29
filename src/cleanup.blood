@@ -1,0 +1,94 @@
+/// Deletes at once what Docker can get again: the images that no container uses and what it keeps to build
+/// faster.
+///
+/// - Containers and volumes are never deleted here, not even stopped or unused ones: they may hold data. An
+///   image used by a stopped container counts as used.
+/// - Docker itself decides what is unused when it is asked, not the lists on screen, which may be old.
+/// - The images start unticked. They can be downloaded again, or built, but that takes longer than the cache.
+/// - Images go first, because the cache shares files with them and would not free those otherwise.
+/// - Docker counts twice what images and cache share, so what is freed is measured before and after.
+/// - What is freed stays inside the engine's disk, so with Runbay's engine it is then offered to compact it.
+namespace runbay
+
+@derive(Copy, Eq, Show)
+pub struct CleanUp { pub images: bool = false, pub cache: bool = true }
+
+const PRUNE_IMAGES: str = "/images/prune?filters=%7B%22dangling%22%3A%5B%22false%22%5D%7D"
+const PRUNE_CACHE: str = "/build/prune?all=true"
+pub const IMAGES_PATH: str = "/system/df?type=image"
+pub const CACHE_PATH: str = "/system/df?type=build-cache"
+
+@derive(std.Json)
+priv struct RawCache { @std.Json(rename: "BuildCache") items: Option<Vec<RawCacheItem>> }
+
+@derive(std.Json)
+priv struct RawCacheItem {
+    @std.Json(rename: "Size") size: Option<u64>
+    @std.Json(rename: "InUse") in_use: Option<bool>
+    @std.Json(rename: "Shared") shared: Option<bool>
+}
+
+pub fn read_cache_size(body: [u8]) -> u64 fails { std.json.Bad } {
+    let total: u64 = 0
+    let raw = std.json.decode_bytes<RawCache>(body)?
+    for x in raw.items.clone() ?? [] { if !(x.in_use ?? false) && !(x.shared ?? false) { total += x.size ?? 0 } }
+    total
+}
+
+priv fn space_taken(pipes: Vec<str>) -> u64 needs { sys.Win32 } fails { pipe.Unreachable } {
+    let (images, cache) = (pipe.call(pipes, "GET", IMAGES_PATH)?, pipe.call(pipes, "GET", CACHE_PATH)?)
+    let taken = if (try read_images(images.body, 0)).ok() is .Some(all) { all.1 } else { 0 }
+    taken + ((try read_cache_size(cache.body)).ok() ?? 0)
+}
+
+fn clean_up(pipes: Vec<str>, what: CleanUp) -> Outcome needs { sys.Win32 } {
+    try {
+        let before = space_taken(pipes)?
+        for (wanted, path) in [(what.images, PRUNE_IMAGES), (what.cache, PRUNE_CACHE)] {
+            if !wanted { continue }
+            let r = pipe.call(pipes, "POST", path)?
+            if !r.ok() { return .CleanedUp { freed: 0, error: .Some(read_error(r)) } }
+        }
+        .CleanedUp { freed: before - std.num.min(space_taken(pipes)?, before), error: .None }
+    } catch { pipe.Unreachable { .. } => .CleanedUp { freed: 0, error: .Some(.NoReply) } }
+}
+
+pub fn State.unused_images(s: State) -> Vec<Image> { [i.clone() for i in s.images if s.image_users(i).is_empty()] }
+
+fn clean_up_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    let .Some(what) = s.cleaning else { return }
+    let unused = s.unused_images()
+    let size = disk_text(s.images_size - std.num.min(s.used_images_size(), s.images_size))
+    let names = summarize_names([if i.tag.is_empty() { image_name(s, i) } else { "${i.repo}:${i.tag}" } for i in unused], s.lang)
+    ui.kit.dialog(mut v, "clean", true, s.t("Limpiar Docker", "Clean up Docker"), p.theme(), .Cancel) { mut v =>
+        clean_up_row(
+            mut v, "cache", s.t("Caché de compilación", "Build cache"), if s.build_cache is .Some(n) { disk_text(n) } else { "…" }
+            s.t("La próxima compilación tardará más.", "The next build will take longer."), what.cache, p, .PickCleanUp(CleanUp { cache: !what.cache, ..what })
+        )
+        clean_up_row(
+            mut v, "images", s.t("Imágenes que no usa ningún contenedor", "Images that no container uses"), if unused.is_empty() { "" } else { size }
+            if unused.is_empty() { s.t("No hay ninguna.", "There are none.") } else { names }, what.images && !unused.is_empty(), p, .PickCleanUp(CleanUp { images: !what.images && !unused.is_empty(), ..what })
+        )
+        help_note(mut v, "text", s.t("No se borra ningún contenedor ni volumen.", "No container or volume is deleted."), NAMES_W, p)
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            look.button(mut v, "cancel", s.t("Cancelar", "Cancel"), .Ghost, p, .Cancel)
+            look.button(mut v, "go", s.t("Limpiar", "Clean up"), if what.images || what.cache { .Primary } else { .Plain }, p, .CleanUp)
+        }
+    }
+}
+
+priv fn clean_up_row(mut v: ui.View<Msg>, key: str, name: str, size: str, about: str, on: bool, p: look.Palette, move msg: Msg) {
+    let room = NAMES_W - look.CHECKBOX_W - 8.0
+    v.row(key, ui.Box { w: .Fixed(NAMES_W), gap: 8.0 }) { mut v =>
+        look.checkbox(mut v, "tick", name, if on { .On } else { .Off }, p, move msg)
+        v.col("words", ui.Box { w: .Fixed(room), gap: 2.0, pad: ui.Insets { top: 6.0 } }) { mut v =>
+            v.row("head", ui.Box { w: .Fixed(room), align: .Center }) { mut v =>
+                look.plain_text(mut v, "name", name, 13.5, ui.FACE_MEDIUM, p.text)
+                v.space()
+                look.plain_text(mut v, "size", size, 13.0, ui.FACE_REGULAR, p.text)
+            }
+            v.text_box("about", about, .Fixed(room), .Hug, v.style(look.style(12.5, ui.FACE_REGULAR, p.muted)))
+        }
+    }
+}

@@ -128,6 +128,12 @@ fn docker_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
     } }
     section_gap(mut v, "after_state")
     if own && s.setup.installed {
+        section_heading(mut v, "packages", s.t("Actualización del motor", "Engine updates"), p)
+        help_note(mut v, "packages_text", engine_update_text(s), w, p)
+        if s.setup_job.is_none() { v.row("packages_row", ui.Box { h: .Fixed(TOOLBAR_H), align: .Center }) { mut v =>
+            if s.can_update_engine() { look.button(mut v, "update", s.t("Actualizar motor…", "Update the engine…"), .Primary, p, .ConfirmEngineUpdate) } else { look.button(mut v, "find", s.t("Buscar ahora", "Check now"), .Plain, p, .FindEngineUpdate) }
+        } }
+        section_gap(mut v, "after_packages")
         section_heading(mut v, "memory", s.t("Memoria", "Memory"), p)
         switch_row(
             mut v, "rest", s.t("Parar el motor cuando no se usa", "Stop the engine when it is not used")

@@ -206,7 +206,7 @@ pub fn fitted_text<Msg>(mut v: ui.View<Msg>, key: str, text: str, size: f32, fac
     v.text(key, short, v.style(style(size, face, color)))
 }
 
-priv fn lines_of<Msg>(mut v: ui.View<Msg>, text: str, size: f32, face: u8, width: f32) -> Vec<str> {
+pub fn lines_of<Msg>(mut v: ui.View<Msg>, text: str, size: f32, face: u8, width: f32) -> Vec<str> {
     let font = ui.Font.sized(size, face)
     let lines: Vec<str> = []
     let line = ""

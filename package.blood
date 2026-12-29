@@ -2,7 +2,7 @@
 /// into the executable, which would otherwise need the Visual C++ package that Windows does not include.
 Package {
     name: "runbay"
-    version: "0.6.0"
+    version: "0.7.0"
     entry: "runbay.main"
     deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "motion", source: .Blood }]
     windows: Windows { icon: "assets/runbay.ico", product: "Runbay", description: "Runbay" }
@@ -20,7 +20,7 @@ Package {
             "Shell_NotifyIconW", "CreateWindowExW", "DefWindowProcW", "GetMessageW", "DispatchMessageW", "RegisterWindowMessageW", "GetSystemMetrics"
             "AllowSetForegroundWindow", "runbay_tray_proc"
             "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess", "QueryFullProcessImageNameW", "TerminateProcess"
-            "CreateProcessW", "GlobalMemoryStatusEx", "SendMessageTimeoutW", "WaitForSingleObject", "GetExitCodeProcess", "SetEnvironmentVariableW"
+            "CreateProcessW", "GlobalMemoryStatusEx", "SendMessageTimeoutW", "WaitForSingleObject", "GetExitCodeProcess", "SetEnvironmentVariableW", "SetStdHandle"
             "CreateNamedPipeW", "ConnectNamedPipe", "ConvertStringSecurityDescriptorToSecurityDescriptorW"
             "CreateIoCompletionPort", "GetQueuedCompletionStatus", "PostQueuedCompletionStatus", "CancelIoEx"
             "GetLastError", "GetSaveFileNameW", "GetOpenFileNameW", "ShellExecuteExW", "OpenVirtualDisk", "CompactVirtualDisk", "GetTickCount64", "GetProcessHeap", "HeapAlloc", "HeapFree", "RtlMoveMemory"

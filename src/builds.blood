@@ -45,6 +45,7 @@ pub enum CliJob {
     DropBuilds(Vec<str>)
     Terminal { id: str, name: str }
     FindUpdate
+    FindEngineUpdate
 }
 
 @derive(std.Json)
@@ -135,6 +136,7 @@ pub fn cli_worker(session: DockerSession, folders: installer.Folders, jobs: std.
                 let answer = run_program("\"${folders.system}\\curl.exe\" $UPDATE_REQUEST $LATEST_URL", folders, UPDATE_MS)
                 report(session, outcomes, .LatestVersion(if answer is .Ok(address) { version_in(address) } else { .None }))
             }
+            .FindEngineUpdate => report(session, outcomes, .EnginePackages(installer.find_packages(folders)))
             .Terminal { id, name } => {
                 let line = "\"${folders.system}\\cmd.exe\" /d /s /c \"title $name & $docker exec -it $id sh -c \"$NEW_CONSOLE_SHELL\" & if errorlevel $FIRST_SHELL_ERROR pause\""
                 if missing || !proc.open_console(line) { report(session, outcomes, .TerminalFailed) }

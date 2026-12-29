@@ -14,46 +14,41 @@ const MINI_TAB_PAD: f32 = 3.0
 const MINI_PAD: f32 = 10.0
 const MINI_CARDS: f32 = 62.0
 const MINI_ROW: f32 = 46.0
-const MINI_NOTICE: f32 = 40.0
 pub const MINI_FEWEST_ROWS: u64 = 4
 const MINI_ROWS: u64 = 7
 const MINI_WAITING: f32 = 184.0
 const MINI_STOPPED: f32 = 178.0
 
 pub fn mini_height(s: State) -> f32 {
-    let extra = if s.notice.is_empty() { 0.0 } else { MINI_NOTICE }
-    if !(s.docker_status is .Up) { return MINI_HEAD + (if s.is_waiting() { MINI_WAITING } else { MINI_STOPPED }) + extra }
+    if !(s.docker_status is .Up) { return MINI_HEAD + (if s.is_waiting() { MINI_WAITING } else { MINI_STOPPED }) }
     let rows = std.num.max(std.num.min(s.containers.len(), MINI_ROWS), MINI_FEWEST_ROWS)
-    MINI_HEAD + MINI_PAD + MINI_TABS + MINI_CARDS + MINI_PAD * 2.0 + rows.to_f32() * MINI_ROW + 6.0 + extra
+    MINI_HEAD + MINI_PAD + MINI_TABS + MINI_CARDS + MINI_PAD * 2.0 + rows.to_f32() * MINI_ROW + 6.0
 }
 
 pub fn draw_mini(s: State, mut v: ui.View<Msg>) {
     let p = look.palette(s.light, s.prefs.tone)
-    v.col("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg) }) }) { mut v =>
-        mini_head(s, p, mut v)
-        if !s.notice.is_empty() {
-            let st = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(p.bg, p.bad, 0.14)) })
-            v.row("notice", ui.Box { h: .Fixed(MINI_NOTICE), gap: 4.0, align: .Center, pad: ui.Insets { left: 14.0, right: 6.0 }, style: st }) { mut v =>
-                look.fitted_text(mut v, "text", s.notice, 12.0, ui.FACE_REGULAR, p.text, MINI_W - 60.0)
-                v.space()
-                look.icon_button(mut v, "hide", s.t("Cerrar el aviso", "Dismiss"), look.ICON_CLOSE, 28.0, p.muted, p, .HideNotice)
-            }
-        }
-        if !(s.docker_status is .Up) { offline(s, MINI_W - 40.0, 80.0, p, mut v); return }
-        mini_tabs(s, p, mut v)
-        v.row("cards", ui.Box { h: .Fixed(MINI_CARDS + MINI_PAD * 2.0), gap: MINI_PAD, pad: ui.Insets.all(MINI_PAD) }) { mut v => mini_cards(s, p, mut v) }
-        let empty = mini_empty_text(s)
-        if !empty.is_empty() {
-            v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => look.centered_text(mut v, "text", empty, 12.5, ui.FACE_REGULAR, p.muted, MINI_W - 40.0) }
-            return
-        }
-        v.scroll("rows_${s.panel_page.key()}", ui.Box { h: .Fill }) { mut v => match s.panel_page {
-            .Images => for used in [true, false] { for i in s.images { if s.image_users(i).is_empty() != used { image_line(s, i, used, p, mut v) } } }
-            .Volumes => for used in [true, false] { for x in s.volumes { if s.volume_users(x).is_empty() != used { volume_line(s, x, p, mut v) } } }
-            .Builds => for b in s.builds { build_line(s, b, p, mut v) }
-            _ => for active in [true, false] { for c in s.containers { if c.is_active() == active { mini_row(s, c, p, mut v) } } }
-        } }
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg) }) }) { mut v =>
+        v.col("body", ui.Box { h: .Fill }) { mut v => mini_body(s, p, mut v) }
+        toasts(s, MINI_PAD, MINI_PAD, p, mut v)
     }
+}
+
+priv fn mini_body(s: State, p: look.Palette, mut v: ui.View<Msg>) {
+    mini_head(s, p, mut v)
+    if !(s.docker_status is .Up) { offline(s, MINI_W - 40.0, 80.0, p, mut v); return }
+    mini_tabs(s, p, mut v)
+    v.row("cards", ui.Box { h: .Fixed(MINI_CARDS + MINI_PAD * 2.0), gap: MINI_PAD, pad: ui.Insets.all(MINI_PAD) }) { mut v => mini_cards(s, p, mut v) }
+    let empty = mini_empty_text(s)
+    if !empty.is_empty() {
+        v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => look.centered_text(mut v, "text", empty, 12.5, ui.FACE_REGULAR, p.muted, MINI_W - 40.0) }
+        return
+    }
+    v.scroll("rows_${s.panel_page.key()}", ui.Box { h: .Fill }) { mut v => match s.panel_page {
+        .Images => for used in [true, false] { for i in s.images { if s.image_users(i).is_empty() != used { image_line(s, i, used, p, mut v) } } }
+        .Volumes => for used in [true, false] { for x in s.volumes { if s.volume_users(x).is_empty() != used { volume_line(s, x, p, mut v) } } }
+        .Builds => for b in s.builds { build_line(s, b, p, mut v) }
+        _ => for active in [true, false] { for c in s.containers { if c.is_active() == active { mini_row(s, c, p, mut v) } } }
+    } }
 }
 
 priv fn mini_empty_text(s: State) -> str {

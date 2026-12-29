@@ -1,0 +1,108 @@
+/// Keeps Docker and the rest of the engine up to date.
+///
+/// - What does it is `engine/upgrade.sh`, which says what each exit code means. It keeps a copy of the
+///   programs, and puts it back if the new ones do not run.
+/// - A program may run and still not work, so the engine is started and has to answer with all the containers
+///   it had. If it does not, the copy is put back. Only then is the copy thrown away.
+/// - Looking for new versions wakes Linux up, so it is only done by itself while the engine is running.
+/// - Alpine adds a revision, as in `29.10.2-r0`, when it fixes something without a new version.
+namespace runbay.installer
+
+const UPGRADE_NO_CONNECTION: u32 = 3
+const UPGRADE_NO_ROOM: u32 = 6
+const UPGRADE_UNDONE: u32 = 7
+const CHECK_MS: u32 = 120000
+const ENGINE_PACKAGES: [(str, str); 3] = [("docker-engine", "Docker"), ("containerd", "containerd"), ("runc", "runc")]
+
+@derive(Eq, Show)
+pub struct Package { pub name: str, pub from: str, pub to: str }
+
+pub fn read_packages(text: str) -> Vec<Package> {
+    let all: Vec<Package> = []
+    for x in text.replace("\r", "").split("\n") {
+        let w = x.trim().split(" ")
+        if w.len() == 3 { all.push(Package { name: w[0].clone(), from: w[1].clone(), to: w[2].clone() }) }
+    }
+    all
+}
+
+priv fn without_revision(version: str) -> str { version.split("-r")[0].clone() }
+
+pub fn packages_text(all: Vec<Package>, l: runbay.Lang) -> str {
+    let known: Vec<str> = []
+    for (package, name) in ENGINE_PACKAGES {
+        if all.find_index({ x => x.name == package }) is .Some(i) {
+            let (from, to) = (without_revision(all[i].from), without_revision(all[i].to))
+            known.push(if from == to { l.t("$name $to con correcciones", "$name $to with fixes") } else { "$name $from → $to" })
+        }
+    }
+    let rest = all.len() - known.len()
+    if rest > 0 { known.push(if rest == 1 { l.t("1 paquete de Linux", "1 Linux package") } else { l.t("$rest paquetes de Linux", "$rest Linux packages") }) }
+    std.text.join(known, ", ")
+}
+
+fn upgrade_script(action: str) -> str { "ACTION=$action\n${runbay.payload.UPGRADE}" }
+
+priv fn run_upgrade_script(folders: Folders, action: str, ms: u32) -> (Option<u32>, str) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    let (script, output) = ("${folders.data}\\$action.sh", "${folders.data}\\$action.txt")
+    if !write_text(script, upgrade_script(action)) { return (.None, "") }
+    let code = runbay.proc.run("wsl.exe -d ${runbay.engine.DISTRO} --exec sh -s", script, output, ms)
+    let told = read_text(output)
+    delete_file(script)
+    delete_file(output)
+    (code, told)
+}
+
+pub fn find_packages(folders: Folders) -> Option<Vec<Package>> needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    let (code, told) = run_upgrade_script(folders, "check", CHECK_MS)
+    if code is .Some(0) { .Some(read_packages(told)) } else { .None }
+}
+
+priv fn container_ids() -> Option<Vec<str>> needs { runbay.sys.Win32 } {
+    let r = try { runbay.pipe.call([runbay.engine.PIPE], "GET", "/containers/json?all=1")? } catch { runbay.pipe.Unreachable { .. } => return .None }
+    if !r.ok() { return .None }
+    let all = try { runbay.read_containers(r.body)? } catch { std.json.Bad { .. } => return .None }
+    .Some([c.id.clone() for c in all])
+}
+
+fn has_all(now: Vec<str>, before: Vec<str>) -> bool { !before.any { id => !now.contains(id) } }
+
+priv fn restart_linux() needs { runbay.proc.Proc, runbay.sys.Win32 } { let _ = runbay.proc.run("wsl.exe --terminate ${runbay.engine.DISTRO}", "", "", MINUTE_MS) }
+
+priv fn starts_well(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, before: Vec<str>) -> bool needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
+    try { start_engine(session, outcomes, folders)? } catch { SetupFailed { .. } => return false }
+    if container_ids() is .Some(now) { has_all(now, before) } else { false }
+}
+
+fn upgrade_engine(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs, std.sys.Stdio } fails { SetupFailed } {
+    let was_up = is_listening()
+    let before: Vec<str> = if was_up { container_ids() ?? fail SetupFailed { why: .NoStart } } else { [] }
+    stop_engine(session, outcomes, folders)?
+    report_step(session, outcomes, .Upgrading)
+    let (code, told) = run_upgrade_script(folders, "upgrade", MINUTE_MS * 20)
+    runbay.journal.note("upgrade.sh: ${code ?? 1}\n$told")
+    restart_linux()
+    if !(code is .Some(0)) {
+        if was_up { start_engine(session, outcomes, folders)? }
+        fail SetupFailed { why: match code ?? 1 {
+            UPGRADE_NO_CONNECTION => .NoDownload("Alpine Linux")
+            UPGRADE_NO_ROOM => .NoRoom
+            UPGRADE_UNDONE => .NotUpgraded
+            _ => .UpgradeBroken
+        } }
+    }
+    if starts_well(session, outcomes, folders, before) {
+        let _ = run_upgrade_script(folders, "keep", MINUTE_MS)
+        if !was_up { stop_engine(session, outcomes, folders)?; shut_down_unused_wsl(folders) }
+        return
+    }
+    report_step(session, outcomes, .PuttingBack)
+    runbay.journal.note(engine_log(folders))
+    try { stop_engine(session, outcomes, folders)? } catch { SetupFailed { .. } => {} }
+    let (undone, why) = run_upgrade_script(folders, "undo", MINUTE_MS * 5)
+    runbay.journal.note("undo: ${undone ?? 1}\n$why")
+    restart_linux()
+    if !(undone is .Some(0)) { fail SetupFailed { why: .UpgradeBroken } }
+    start_engine(session, outcomes, folders)?
+    fail SetupFailed { why: .NotUpgraded }
+}
