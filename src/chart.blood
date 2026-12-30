@@ -63,7 +63,7 @@ fn hover_marker(mut v: ui.View<Msg>, at: ui.canvas.Pt, size: ui.Size, r: ui.Rect
     let x = std.f32.floor(at.x) + 0.5
     v.canvas_static("mark", size) { mut c =>
         c.line(ui.canvas.Pt { x, y: r.y }, ui.canvas.Pt { x, y: r.y + r.h }, ui.canvas.StrokeStyle { width: 1.0, ink: p.text.with_alpha(0.16) })
-        for (width, color) in [(11.0f32, p.panel), (7.5, ink)] {
+        for (width, color) in [(11.0f32, p.solid), (7.5, ink)] {
             c.line(at, ui.canvas.Pt { x: at.x + 0.01, y: at.y }, ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND })
         }
     }
@@ -79,7 +79,7 @@ fn hover_bubble(mut v: ui.View<Msg>, at: ui.canvas.Pt, w: f32, time: str, value:
     let left = if at.x + BUBBLE_GAP + BUBBLE_W + 8.0 <= w { at.x + BUBBLE_GAP } else { at.x - BUBBLE_GAP - BUBBLE_W }
     let top: f32 = if left < CARD_TEXT_W { 62.0 } else { 10.0 }
     v.col("bubble", ui.Box { w: .Hug, pad: ui.Insets { left: std.f32.floor(left), top: std.f32.floor(top) } }) { mut v =>
-        let st = ui.Style { bg: .Some(p.raised), border_w: 1.0, border: .Some(p.line), radius: 8.0 }
+        let st = look.glazed(ui.Style { bg: .Some(if p.glass { p.floating } else { p.raised }), border_w: 1.0, border: .Some(p.rim), radius: 8.0 }, p)
         v.col("box", ui.Box { w: .Fixed(BUBBLE_W), h: .Fixed(BUBBLE_H), gap: 3.0, justify: .Center, pad: ui.Insets.xy(10.0, 0.0), style: v.style(st) }) { mut v =>
             look.plain_text(mut v, "time", time, 12.0, ui.FACE_SEMIBOLD, p.text)
             v.row("what", ui.Box { gap: 6.0, align: .Center }) { mut v =>

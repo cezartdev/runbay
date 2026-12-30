@@ -19,6 +19,7 @@ pub struct Volume {
     pub name: str
     pub size: Option<u64>
     pub age: Option<i64>
+    pub is_local: bool = true
 }
 
 @derive(std.Json)
@@ -77,6 +78,8 @@ priv struct RawVolume {
     @std.Json(rename: "Name") name: str
     @std.Json(rename: "CreatedAt") created: Option<str>
     @std.Json(rename: "UsageData") usage: Option<RawVolumeUse>
+    @std.Json(rename: "Driver") driver: Option<str>
+    @std.Json(rename: "Options") options: Option<Map<str, str>>
 }
 
 @derive(std.Json)
@@ -88,7 +91,7 @@ pub fn read_volumes(body: [u8], now: i64) -> Vec<Volume> fails { std.json.Bad } 
     for r in raw.volumes.clone() ?? [] {
         let age: Option<i64> = if (try std.time.parse_rfc3339(r.created.clone() ?? "")).ok() is .Some(t) { .Some(now - t.ns / 1_000_000_000) } else { .None }
         let size: Option<u64> = if r.usage is .Some(u) && u.size >= 0 { .Some(u.size.to_u64()) } else { .None }
-        out.push(Volume { name: r.name.clone(), size, age })
+        out.push(Volume { name: r.name.clone(), size, age, is_local: (r.driver.clone() ?? "local") == "local" && (r.options is .None || r.options is .Some(o) && o.is_empty()) })
     }
     out.sort_by { (a: Volume, b: Volume) -> Ordering => a.name.cmp(b.name) }
     out

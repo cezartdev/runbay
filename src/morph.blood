@@ -8,6 +8,9 @@
 /// - A cloaked window keeps its place, its size and what it has drawn, but is not seen. The new one arrives
 ///   transparent, because it has to be drawn first.
 /// - The old window ends up hidden but not minimized, so that it can be drawn and resized if it comes back.
+/// - Windows draws those copies without the blur of the glass, over a flat color instead. So with glass the stage
+///   has the only one, already on when it is shown, and both windows lend their content without theirs. The old
+///   one is cloaked first, or it would be seen blurred behind itself, and fades out as the new one appears.
 /// - Without Windows' animations, or if there is no stage, the windows are swapped at once.
 namespace runbay.morph
 
@@ -16,12 +19,14 @@ const FADE_FROM: f32 = 0.15
 const FADE_TO: f32 = 0.7
 
 const WS_POPUP: u32 = 0x80000000
+const SS_BLACKRECT: u32 = 4
 const WS_EX_STAGE: u32 = 0x080000A8
 const HWND_TOPMOST: u64 = 0xFFFFFFFFFFFFFFFF
 const SWP_NOACTIVATE: u32 = 0x10
 const SW_SHOWNA: i32 = 8
 const SW_HIDE: i32 = 0
 const DWMWA_TRANSITIONS_OFF: u32 = 3
+const DWMWA_DARK: u32 = 20
 const DWMWA_FRAME_BOUNDS: u32 = 9
 const DWMWA_CLOAK: u32 = 13
 const DWMWA_CORNERS: u32 = 33
@@ -35,6 +40,7 @@ pub shareable extern service Dwm {
     fn update(thumbnail: u64, @ptr what: [u8]) -> i32 = "DwmUpdateThumbnailProperties";
     fn unregister(thumbnail: u64) -> i32 = "DwmUnregisterThumbnail";
     fn attribute(hwnd: u64, attribute: u32, @ptr mut value: [i32], size: u32) -> i32 = "DwmGetWindowAttribute";
+    fn extend_frame(hwnd: u64, @ptr margins: [i32]) -> i32 = "DwmExtendFrameIntoClientArea";
     fn destroy(hwnd: u64) -> i32 = "DestroyWindow";
 }
 
@@ -64,26 +70,31 @@ pub fn opacity(part: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
-pub fn swap_windows(old: u64, new: u64, border: u32) needs { Dwm, runbay.sys.Win32, runbay.tray.Shell, std.sys.Clock } {
+pub fn swap_windows(old: u64, new: u64, border: u32, is_glass: bool) needs { Dwm, runbay.sys.Win32, runbay.tray.Shell, std.sys.Clock } {
     let (from, to) = (frame_bounds(old), frame_bounds(new))
     let stage: u64 = 0
     let (before, after): (u64, u64) = (0, 0)
     if runbay.sys.wants_animation() && from.w > 0.0 && to.w > 0.0 {
-        stage = runbay.tray.Shell.create(WS_EX_STAGE, runbay.sys.utf16z("Static"), runbay.sys.utf16z(""), WS_POPUP, 0, 0, 0, 0, 0, 0, runbay.sys.Win32.module(0), 0)
+        stage = runbay.tray.Shell.create(WS_EX_STAGE, runbay.sys.utf16z("Static"), runbay.sys.utf16z(""), WS_POPUP | SS_BLACKRECT, 0, 0, 0, 0, 0, 0, runbay.sys.Win32.module(0), 0)
     }
     if stage != 0 {
         let _ = runbay.sys.Win32.set_attribute(stage, DWMWA_CORNERS, [DWMWCP_ROUND], 4)
         let _ = runbay.sys.Win32.set_attribute(stage, DWMWA_TRANSITIONS_OFF, [1], 4)
-        runbay.sys.paint_frame(stage, border, border)
+        runbay.sys.paint_frame(stage, border)
         let _ = Dwm.register(stage, old, mut before)
         let _ = Dwm.register(stage, new, mut after)
-        draw(stage, before, after, from, to, 0.0)
+        draw(stage, before, after, from, to, 0.0, is_glass)
+        if is_glass { make_glass(stage, new) }
+        let _ = runbay.sys.Win32.set_attribute(old, DWMWA_TRANSITIONS_OFF, [1], 4)
+        let _ = runbay.sys.Win32.next_frame()
+        if is_glass { cloak(old, true) }
         let _ = runbay.sys.Win32.show_window(stage, SW_SHOWNA)
+        if is_glass { runbay.sys.take_glass_off(old); runbay.sys.take_glass_off(new) }
         let _ = runbay.sys.Win32.next_frame()
     }
     cloak(new, true)
     runbay.sys.make_opaque(new)
-    let _ = runbay.sys.Win32.set_foreground(new)
+    if !is_glass { let _ = runbay.sys.Win32.set_foreground(new) }
     if stage != 0 {
         let _ = runbay.sys.Win32.next_frame()
         cloak(old, true)
@@ -92,9 +103,10 @@ pub fn swap_windows(old: u64, new: u64, border: u32) needs { Dwm, runbay.sys.Win
         while t < 1.0 {
             let _ = runbay.sys.Win32.next_frame()
             t = std.num.min((std.sys.Clock.now() - start).to_f32() / 1000000.0 / DURATION_MS, 1.0)
-            draw(stage, before, after, from, to, eased(t))
+            draw(stage, before, after, from, to, eased(t), is_glass)
         }
     }
+    if stage != 0 && is_glass { let _ = runbay.sys.set_glass(new, true, true) }
     cloak(new, false)
     let _ = runbay.sys.Win32.set_foreground(new)
     let _ = runbay.sys.Win32.set_attribute(old, DWMWA_TRANSITIONS_OFF, [1], 4)
@@ -108,9 +120,17 @@ pub fn swap_windows(old: u64, new: u64, border: u32) needs { Dwm, runbay.sys.Win
     }
 }
 
-priv fn draw(stage: u64, before: u64, after: u64, from: Area, to: Area, part: f32) needs { Dwm, runbay.sys.Win32 } {
+priv fn make_glass(stage: u64, like: u64) needs { Dwm, runbay.sys.Win32 } {
+    let is_dark: Vec<i32> = [0]
+    let _ = Dwm.attribute(like, DWMWA_DARK, mut is_dark, 4)
+    let _ = Dwm.extend_frame(stage, [-1, -1, -1, -1])
+    let _ = runbay.sys.Win32.set_attribute(stage, DWMWA_DARK, [if is_dark[0] != 0 { 1 } else { 0 }], 4)
+    let _ = runbay.sys.set_glass(stage, true, true)
+}
+
+priv fn draw(stage: u64, before: u64, after: u64, from: Area, to: Area, part: f32, is_glass: bool) needs { Dwm, runbay.sys.Win32 } {
     let now = between(from, to, part)
-    place(before, cover(now, from), 1.0)
+    place(before, cover(now, from), if is_glass { 1.0 - opacity(part) } else { 1.0 })
     place(after, cover(now, to), opacity(part))
     let _ = runbay.sys.Win32.set_window_pos(stage, HWND_TOPMOST, now.x.to_i32(), now.y.to_i32(), now.w.to_i32(), now.h.to_i32(), SWP_NOACTIVATE)
 }

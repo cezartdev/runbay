@@ -58,6 +58,8 @@ pub enum Outcome {
     DesktopCompared(installer.DesktopReport)
     RestartFinished
     VolumesSaved { place: str, count: u64 }
+    BackupsDone { folder: str, count: u64, in_use: Vec<str>, failed: Vec<str> }
+    BackupFolderPicked(str)
     ArchivePicked { file: str, name: str }
     VolumeRestored(str)
     Step(installer.Step)

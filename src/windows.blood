@@ -5,6 +5,11 @@
 /// - Windows does not let the app's loop run while it resizes a window, and the background would show instead
 ///   of the interface. So the main window's edges are moved by the app: `main_proc` notes the edge and
 ///   `follow_edge_drag` moves it, right after Windows composes a frame.
+/// - Glass is the blur that Windows draws behind a window. The UI engine has to be told too, or it asks for an
+///   opaque background every time the window is activated. Windows 10 does not have it.
+/// - Windows changes that blur for a flat color in the windows that are not active, and the panel hardly ever is.
+///   With glass, both windows tell it that they still are; the UI engine is told the truth.
+/// - Windows paints a title bar under the glass of the panel and the menu, so it is left without color.
 /// - The hidden icons flyout stays open while a menu is open, but Windows has to be told that there is one.
 /// - `ShellExecute` returns more than 32 when it could start the program.
 namespace runbay.sys
@@ -17,6 +22,12 @@ const DWMWA_CORNERS: u32 = 33
 const DWMWCP_ROUND: u32 = 2
 const DWMWA_BORDER_COLOR: u32 = 34
 const DWMWA_CAPTION_COLOR: u32 = 35
+const DWMWA_COLOR_NONE: u32 = 0xFFFFFFFE
+const DWMWA_BACKDROP: u32 = 38
+const BACKDROP_NONE: u32 = 1
+const BACKDROP_MICA: u32 = 2
+const BACKDROP_ACRYLIC: u32 = 3
+const WM_ACTIVATE: u32 = 6
 const HKEY_CURRENT_USER: u64 = 0xFFFFFFFF80000001
 const HKEY_LOCAL_MACHINE: u64 = 0xFFFFFFFF80000002
 const RRF_RT_REG_SZ: u32 = 2
@@ -94,6 +105,7 @@ pub shareable extern service Win32 {
     fn panel_proc() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>
     @c_symbol("runbay_main_proc")
     fn main_proc() -> std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>
+    fn default_proc(hwnd: u64, message: u32, wparam: u64, lparam: u64) -> u64 = "DefWindowProcW";
     fn wrap_data(hwnd: u64, proc: std.ffi.CFn<fn(u64, u32, u64, u64, u64, u64) -> u64>, id: u64, mut data: u64) -> i32 = "GetWindowSubclass";
     fn next_frame() -> i32 = "DwmFlush";
     fn set_capture(hwnd: u64) -> u64 = "SetCapture";
@@ -115,6 +127,7 @@ pub shareable extern service Win32 {
     fn window_long(hwnd: u64, index: i32) -> u64 = "GetWindowLongPtrW";
     fn set_window_long(hwnd: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
     fn set_attribute(hwnd: u64, attribute: u32, @ptr value: [u32], size: u32) -> i32 = "DwmSetWindowAttribute";
+    fn attribute(hwnd: u64, attribute: u32, mut value: u32, size: u32) -> i32 = "DwmGetWindowAttribute";
     fn shell_execute(hwnd: u64, verb: u64, @ptr file: [u16], @ptr args: [u16], dir: u64, show: i32) -> u64 = "ShellExecuteW";
     fn reg_text(key: u64, @ptr path: [u16], @ptr name: [u16], flags: u32, kind: u64, @ptr mut text: [u16], mut size: u32) -> i32 = "RegGetValueW";
     fn tell_all(hwnd: u64, message: u32, wparam: u64, @ptr what: [u16], flags: u32, ms: u32, result: u64) -> u64 = "SendMessageTimeoutW";
@@ -155,10 +168,27 @@ fn to_colorref(rgb: u32) -> u32 {
     ((rgb & 0xff) << 16) | (rgb & 0xff00) | (rgb >> 16)
 }
 
-pub fn paint_frame(hwnd: u64, caption: u32, border: u32) needs { Win32 } {
-    let _ = Win32.set_attribute(hwnd, DWMWA_CAPTION_COLOR, [to_colorref(caption)], 4)
+pub fn paint_frame(hwnd: u64, border: u32) needs { Win32 } {
+    let _ = Win32.set_attribute(hwnd, DWMWA_CAPTION_COLOR, [DWMWA_COLOR_NONE], 4)
     let _ = Win32.set_attribute(hwnd, DWMWA_BORDER_COLOR, [to_colorref(border)], 4)
 }
+
+priv fn backdrop(hwnd: u64) -> u32 needs { Win32 } {
+    let kind: u32 = 0
+    if Win32.attribute(hwnd, DWMWA_BACKDROP, mut kind, 4) == 0 { kind } else { 0 }
+}
+
+pub fn take_glass_off(hwnd: u64) needs { Win32 } { let _ = Win32.set_attribute(hwnd, DWMWA_BACKDROP, [BACKDROP_NONE], 4) }
+
+pub fn set_glass(hwnd: u64, on: bool, is_popup: bool) -> bool needs { Win32 } {
+    let wanted = if on { BACKDROP_ACRYLIC } else if is_popup { BACKDROP_NONE } else { BACKDROP_MICA }
+    if backdrop(hwnd) == wanted { return true }
+    if Win32.set_attribute(hwnd, DWMWA_BACKDROP, [wanted], 4) != 0 { return false }
+    let _ = Win32.default_proc(hwnd, WM_NCACTIVATE, if on || Win32.foreground() == hwnd { 1 } else { 0 }, NO_REPAINT)
+    true
+}
+
+const NO_REPAINT: u64 = 0xFFFFFFFFFFFFFFFF
 
 pub const CAPTION_BUTTONS: f32 = 138.0
 
@@ -265,7 +295,7 @@ pub fn show_transparent(hwnd: u64) needs { Win32 } {
 @c_fn("runbay_panel_proc")
 pub fn panel_proc(hwnd: u64, message: u32, wparam: u64, lparam: u64, _id: u64, _data: u64) -> u64 needs { Win32 } {
     if message == WM_NCCALCSIZE || message == WM_NCPAINT { return 0 }
-    Win32.wrapped(hwnd, message, wparam, if message == WM_NCACTIVATE { 0xFFFFFFFFFFFFFFFF } else { lparam })
+    Win32.wrapped(hwnd, message, if message == WM_NCACTIVATE && backdrop(hwnd) == BACKDROP_ACRYLIC { 1 } else { wparam }, if message == WM_NCACTIVATE { NO_REPAINT } else { lparam })
 }
 
 pub struct EdgeDrag { edge: u64, rect: Vec<i32>, at: ScreenPoint, least: (i32, i32) }
@@ -276,6 +306,12 @@ pub fn main_proc(hwnd: u64, message: u32, wparam: u64, lparam: u64, id: u64, _da
         let _ = Win32.wrap(hwnd, Win32.main_proc(), id, wparam)
         let _ = Win32.set_capture(hwnd)
         return 0
+    }
+    if (message == WM_ACTIVATE || message == WM_NCACTIVATE) && backdrop(hwnd) == BACKDROP_ACRYLIC {
+        let out = Win32.wrapped(hwnd, message, wparam, lparam)
+        let _ = set_glass(hwnd, true, false)
+        let _ = Win32.default_proc(hwnd, WM_NCACTIVATE, 1, NO_REPAINT)
+        return out
     }
     Win32.wrapped(hwnd, message, wparam, lparam)
 }
@@ -380,6 +416,12 @@ pub fn time_of_day() -> u64 needs { Win32 } {
     let t: Vec<u16> = [0, 0, 0, 0, 0, 0, 0, 0]
     Win32.local_time(mut t)
     t[4].to_u64() * 3600 + t[5].to_u64() * 60 + t[6].to_u64()
+}
+
+pub fn local_minute() -> u64 needs { Win32 } {
+    let t: Vec<u16> = [0, 0, 0, 0, 0, 0, 0, 0]
+    Win32.local_time(mut t)
+    runbay.days_of(t[0].to_u64(), t[1].to_u64(), t[3].to_u64()) * 1440 + t[4].to_u64() * 60 + t[5].to_u64()
 }
 
 pub fn icon_font() -> str needs { Win32 } {

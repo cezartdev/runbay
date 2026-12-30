@@ -60,7 +60,7 @@ fn clean_up_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
     let unused = s.unused_images()
     let size = disk_text(s.images_size - std.num.min(s.used_images_size(), s.images_size))
     let names = summarize_names([if i.tag.is_empty() { image_name(s, i) } else { "${i.repo}:${i.tag}" } for i in unused], s.lang)
-    ui.kit.dialog(mut v, "clean", true, s.t("Limpiar Docker", "Clean up Docker"), p.theme(), .Cancel) { mut v =>
+    look.dialog(mut v, "clean", s.t("Limpiar Docker", "Clean up Docker"), p, .Cancel) { mut v =>
         clean_up_row(
             mut v, "cache", s.t("Caché de compilación", "Build cache"), if s.build_cache is .Some(n) { disk_text(n) } else { "…" }
             s.t("La próxima compilación tardará más.", "The next build will take longer."), what.cache, p, .PickCleanUp(CleanUp { cache: !what.cache, ..what })

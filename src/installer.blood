@@ -61,7 +61,9 @@ pub enum Job {
     InstallWsl { update: bool }
     ResumeInstall
     ExportVolumes { names: Vec<str>, lang: runbay.Lang }
-    PickArchive(runbay.Lang)
+    PickArchive { folder: str, lang: runbay.Lang }
+    BackUp { folder: str, left_out: Vec<str>, keep: u64, pause: bool }
+    PickBackupFolder(runbay.Lang)
     RestoreVolume { file: str, name: str, replace: bool }
     Compact
     UpgradeEngine
@@ -120,6 +122,7 @@ pub enum SetupError {
     VolumeInUse(str)
     VolumeElsewhere(str)
     NoPlace
+    NoBackupFolder(str)
     NoRoom
     BadArchive
     NotSaved(str)
@@ -210,6 +213,7 @@ pub fn SetupError.text(s: SetupError, l: runbay.Lang) -> str {
         .VolumeInUse(name) => l.t("$name lo usa un contenedor en ejecución. Detenlo antes, para que la copia salga bien.", "$name is used by a running container. Stop it first, so the copy is sound.")
         .VolumeElsewhere(name) => l.t("Los datos de $name no están en este motor, sino en la carpeta o servidor al que apunta.", "The data of $name is not in this engine, but in the folder or server it points to.")
         .NoPlace => l.t("No se llega a ese archivo. Elige una carpeta de un disco de este equipo.", "That file cannot be reached. Choose a folder on a drive of this machine.")
+        .NoBackupFolder(place) => l.t("No se pudieron copiar los volúmenes: no se llega a $place. Conecta ese disco o elige otra carpeta.", "The volumes could not be backed up: $place cannot be reached. Connect that drive or choose another folder.")
         .NoRoom => l.t("No queda espacio en el disco.", "There is no room left on the disk.")
         .BadArchive => l.t("Ese archivo no es una copia de un volumen o está dañado. No se cambió nada.", "That file is not a volume backup or is damaged. Nothing was changed.")
         .NotSaved(name) => l.t("No se pudo exportar $name.", "$name could not be exported.")
@@ -237,7 +241,9 @@ pub fn setup_worker(session: runbay.DockerSession, folders: Folders, jobs: std.s
                 .Install | .ResumeInstall => install_engine(session, outcomes, folders, false)?
                 .InstallWsl { update } => { install_wsl(session, outcomes, folders, update)?; install_engine(session, outcomes, folders, true)? }
                 .ExportVolumes { names, lang } => export_volumes(session, outcomes, folders, names, lang)?
-                .PickArchive(lang) => pick_archive(session, outcomes, lang)
+                .PickArchive { folder, lang } => pick_archive(session, outcomes, folder, lang)
+                .BackUp { folder, left_out, keep, pause } => back_up_volumes(session, outcomes, folders, folder, left_out, keep, pause)?
+                .PickBackupFolder(lang) => pick_backup_folder(session, outcomes, lang)?
                 .RestoreVolume { file, name, replace } => restore_volume(session, outcomes, folders, file, name, replace)?
                 .Compact => compact_engine(session, outcomes, folders)?
                 .UpgradeEngine => upgrade_engine(session, outcomes, folders)?

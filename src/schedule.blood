@@ -1,0 +1,194 @@
+/// Scheduled volume backups: when the next one is due, what is chosen about them and their settings.
+///
+/// - Times are minutes of the local clock counted from 1970, so that "every day at 13:00" is the time that the
+///   user sees, also when the hour changes.
+/// - Nothing is added to Windows' own scheduler: Runbay makes the copies while it is open, also in the
+///   background. If it was closed at the time, the copy is made later, once Docker has been running for a while.
+/// - The app does not attend to its clock while no window is seen, except for this (`watch_backups`).
+/// - Docker is never started for this if the user has stopped it. An engine that is only resting is woken up.
+/// - When the folder cannot be reached or the engine does not start, it is tried again after an hour. If only
+///   some volume fails, the rest are saved and it waits for its next time, so as not to pause containers over
+///   and over.
+/// - What is left out is remembered, not what is included, so new volumes are saved without having to say so.
+namespace runbay
+
+const DAY_MIN: u64 = 1440
+const BACKUP_SETTLE_S: u64 = 120
+const BACKUP_RETRY_S: u64 = 3600
+const BACKUP_FOLDER_NAME: str = "Runbay backups"
+
+@derive(Eq, Show)
+pub struct BackupPlan {
+    pub on: bool = false
+    pub every_days: u64 = 1
+    pub hour: u64 = 13
+    pub keep: u64 = 7
+    pub pause: bool = true
+    pub folder: str = ""
+    pub left_out: Vec<str> = []
+    pub since: u64 = 0
+    pub last: u64 = 0
+}
+
+@derive(std.Json)
+pub struct RawBackups {
+    on: Option<bool>
+    every_days: Option<u64>
+    hour: Option<u64>
+    keep: Option<u64>
+    pause: Option<bool>
+    folder: Option<str>
+    left_out: Option<Vec<str>>
+    since: Option<u64>
+    last: Option<u64>
+}
+
+fn BackupPlan.raw(b: BackupPlan) -> RawBackups {
+    RawBackups { on: .Some(b.on), every_days: .Some(b.every_days), hour: .Some(b.hour), keep: .Some(b.keep), pause: .Some(b.pause), folder: .Some(b.folder.clone()), left_out: .Some(b.left_out.clone()), since: .Some(b.since), last: .Some(b.last) }
+}
+
+fn read_backup_plan(raw: RawBackups) -> BackupPlan {
+    let base = BackupPlan {}
+    BackupPlan {
+        on: raw.on ?? base.on, every_days: if (raw.every_days ?? 1) >= 7 { 7 } else { 1 }, hour: (raw.hour ?? base.hour) % 24, keep: std.num.min(std.num.max(raw.keep ?? base.keep, 1), 365)
+        pause: raw.pause ?? base.pause, folder: raw.folder.clone() ?? "", left_out: raw.left_out.clone() ?? [], since: raw.since ?? 0, last: raw.last ?? 0
+    }
+}
+
+pub fn days_of(year: u64, month: u64, day: u64) -> u64 {
+    let y = if month <= 2 { year - 1 } else { year }
+    let (era, m) = (y / 400, (month + 9) % 12)
+    let of_era = y - era * 400
+    era * 146097 + of_era * 365 + of_era / 4 - of_era / 100 + (153 * m + 2) / 5 + day - 1 - 719468
+}
+
+pub fn date_of(days: u64) -> str {
+    let z = days + 719468
+    let era = z / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 })
+    let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 }
+    "$year-${two_figures(month)}-${two_figures(day)}"
+}
+
+pub fn two_figures(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+pub fn BackupPlan.next(b: BackupPlan, now: u64) -> u64 {
+    let after = std.num.min(std.num.max(b.last, b.since), now) + (b.every_days - 1) * DAY_MIN
+    let at = after / DAY_MIN * DAY_MIN + b.hour * 60
+    if at > after { at } else { at + DAY_MIN }
+}
+
+pub fn moment_text(at: u64, now: u64, l: Lang) -> str {
+    let (day, today) = (at / DAY_MIN, now / DAY_MIN)
+    let time = "${at % DAY_MIN / 60}:${two_figures(at % 60)}"
+    if day == today { l.t("hoy a las $time", "today at $time") } else if day == today + 1 { l.t("mañana a las $time", "tomorrow at $time") }
+    else if day + 1 == today { l.t("ayer a las $time", "yesterday at $time") } else { l.t("el ${date_of(day)} a las $time", "on ${date_of(day)} at $time") }
+}
+
+pub fn State.backup_folder(s: State) -> str { if s.prefs.backups.folder.is_empty() { "${s.home}\\$BACKUP_FOLDER_NAME" } else { s.prefs.backups.folder.clone() } }
+
+fn is_unnamed_volume(name: str) -> bool {
+    if name.len() != 64 { return false }
+    for i in 0..64u64 { let b = name.byte(i); if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false } }
+    true
+}
+
+pub fn Volume.can_be_saved(v: Volume) -> bool { v.is_local && !is_unnamed_volume(v.name) }
+
+fn is_making_backups(s: State) -> bool { s.setup_job is .Some(job) && job is .BackUp { .. } }
+
+fn watch_backups(mut s: State, mut effects: Vec<Effect>) {
+    if !s.prefs.backups.on || !s.can_back_up() || !(s.docker_status is .Up | .Resting) { s.backup_wait_s = std.num.max(s.backup_wait_s, BACKUP_SETTLE_S); return }
+    if s.backup_wait_s > 0 { s.backup_wait_s -= 1; return }
+    if s.setup_job.is_some() || s.is_cleaning || s.minute == 0 || s.prefs.backups.next(s.minute) > s.minute { return }
+    start_backups(mut s, mut effects)
+}
+
+fn start_backups(mut s: State, mut effects: Vec<Effect>) {
+    let b = s.prefs.backups.clone()
+    let _ = start_backup_job(mut s, .BackUp { folder: s.backup_folder(), left_out: b.left_out.clone(), keep: b.keep, pause: b.pause }, mut effects)
+}
+
+fn backups_failed(mut s: State, why: installer.SetupError, mut effects: Vec<Effect>) {
+    s.backup_wait_s = BACKUP_RETRY_S
+    if !(why is .NoBackupFolder(_) | .NoStart) { s.prefs.backups.since = s.minute; effects.push(.Save) }
+}
+
+fn backups_done(mut s: State, folder: str, count: u64, in_use: Vec<str>, failed: Vec<str>, mut effects: Vec<Effect>) {
+    if count > 0 { s.prefs.backups.last = s.minute } else { s.prefs.backups.since = s.minute }
+    effects.push(.Save)
+    if !failed.is_empty() { let names = summarize_names(failed, s.lang); show_error(mut s, s.t("No se pudo copiar: $names", "Could not be backed up: $names")) }
+    let left = if in_use.is_empty() { "" } else { let names = summarize_names(in_use, s.lang); s.t(" En uso y sin copiar: $names.", " In use and not backed up: $names.") }
+    if count == 0 && left.is_empty() { if failed.is_empty() { show_news(mut s, s.t("No hay volúmenes que copiar.", "There are no volumes to back up."), .None) }; return }
+    let made = if count == 0 { "" } else if count == 1 { s.t("Copia de 1 volumen terminada.", "1 volume backed up.") } else { s.t("Copia de $count volúmenes terminada.", "$count volumes backed up.") }
+    show_news(mut s, "$made$left".trim(), if count == 0 { .None } else { .OpenFolder(folder.clone()) })
+}
+
+const KEEP_CHOICES: [u64; 4] = [3, 7, 14, 30]
+
+fn backups_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let b = s.prefs.backups.clone()
+    section_heading(mut v, "plan", s.t("Copias programadas", "Scheduled backups"), p)
+    if !s.can_back_up() { help_note(mut v, "engine", s.t("Las copias son de los volúmenes del motor de Runbay. Elígelo en «Docker» para usarlas.", "Backups are for the volumes in Runbay's engine. Choose it in \"Docker\" to use them."), w, p); return }
+    switch_row(mut v, "on", s.t("Copiar los volúmenes automáticamente", "Back up the volumes automatically"), backup_status_text(s), b.on, w, p, .PlanBackups(BackupPlan { on: !b.on, since: s.minute, ..b.clone() }))
+    if b.on {
+        pick_row(mut v, "every", s.t("Cada cuánto", "How often"), "", w, p) { mut v =>
+            for (days, name) in [(1u64, s.t("Cada día", "Every day")), (7, s.t("Cada semana", "Every week"))] { look.button(mut v, "d$days", name, if b.every_days == days { .Primary } else { .Plain }, p, .PlanBackups(BackupPlan { every_days: days, ..b.clone() })) }
+        }
+        pick_row(mut v, "hour", s.t("Hora", "Time"), s.t("Si Runbay está cerrado, se hace al volver a abrirlo.", "If Runbay is closed, it is done when it opens again."), w, p) { mut v =>
+            look.icon_button(mut v, "less", s.t("Una hora antes", "An hour earlier"), look.ICON_MINUS, TOOLBAR_H, p.muted, p, .PlanBackups(BackupPlan { hour: (b.hour + 23) % 24, ..b.clone() }))
+            v.row("time", ui.Box { w: .Fixed(52.0), h: .Fixed(TOOLBAR_H), align: .Center, justify: .Center }) { mut v => look.plain_text(mut v, "text", "${b.hour}:00", 14.0, ui.FACE_SEMIBOLD, p.text) }
+            look.icon_button(mut v, "more", s.t("Una hora después", "An hour later"), look.ICON_PLUS, TOOLBAR_H, p.muted, p, .PlanBackups(BackupPlan { hour: (b.hour + 1) % 24, ..b.clone() }))
+        }
+    }
+    pick_row(mut v, "keep", s.t("Copias que se conservan", "Copies to keep"), s.t("De cada volumen. Las más antiguas se borran.", "Of each volume. The oldest ones are deleted."), w, p) { mut v =>
+        for n in KEEP_CHOICES { look.button(mut v, "k$n", "$n", if b.keep == n { .Primary } else { .Plain }, p, .PlanBackups(BackupPlan { keep: n, ..b.clone() })) }
+    }
+    switch_row(
+        mut v, "pause", s.t("Pausar los contenedores mientras se copia su volumen", "Pause containers while their volume is copied")
+        s.t("Suelen ser segundos, y siguen donde estaban. Sin esto, lo que está en uso no se copia.", "It usually takes seconds, and they go on where they were. Without it, what is in use is skipped."), b.pause, w, p, .PlanBackups(BackupPlan { pause: !b.pause, ..b.clone() })
+    )
+    section_gap(mut v, "after_plan")
+    section_heading(mut v, "folder", s.t("Carpeta", "Folder"), p)
+    v.row("place", ui.Box { w: .Fixed(w), h: .Fixed(46.0), align: .Center, pad: ui.Insets.xy(16.0, 0.0), style: row_style(mut v, false, p) }) { mut v => look.fitted_text(mut v, "path", s.backup_folder(), 13.0, ui.FACE_REGULAR, p.text, w - 32.0) }
+    help_note(mut v, "folder_text", s.t("En otro disco, las copias también te sirven si este falla. Pueden contener contraseñas y datos: cuida quién ve la carpeta.", "On another drive, the backups are also there if this one fails. They may hold passwords and data: mind who can see the folder."), w, p)
+    let idle = s.setup_job.is_none()
+    v.row("folder_row", ui.Box { h: .Fixed(TOOLBAR_H), gap: 8.0, align: .Center }) { mut v =>
+        if idle { look.button(mut v, "change", s.t("Cambiar…", "Change…"), .Plain, p, .ChooseBackupFolder) }
+        if b.last > 0 { look.button(mut v, "open", s.t("Abrir carpeta", "Open folder"), .Plain, p, .OpenUrl(s.backup_folder())) }
+    }
+    section_gap(mut v, "after_folder")
+    section_heading(mut v, "which", s.t("Volúmenes", "Volumes"), p)
+    let all = [x.clone() for x in s.volumes if x.can_be_saved()]
+    if !s.volumes_feed.ready { help_note(mut v, "which_text", s.t("Aparecerán cuando Docker esté en ejecución.", "They will show up once Docker is running."), w, p) }
+    else if all.is_empty() { help_note(mut v, "which_text", s.t("Todavía no hay volúmenes con nombre.", "There are no volumes with a name yet."), w, p) }
+    else { v.col("volumes", ui.Box { w: .Fixed(w), pad: ui.Insets.xy(8.0, 6.0), style: row_style(mut v, false, p) }) { mut v => for x in all { backup_volume_row(s, x, w - 16.0, p, mut v) } } }
+    if is_making_backups(s) { setup_progress(s, w, p, mut v) } else if idle { v.row("now", ui.Box { h: .Fixed(TOOLBAR_H), gap: 8.0, align: .Center }) { mut v =>
+        look.button(mut v, "go", s.t("Copiar ahora", "Back up now"), .Primary, p, .BackUpNow)
+        look.button(mut v, "restore", s.t("Restaurar una copia…", "Restore a backup…"), .Plain, p, .ChooseArchive)
+    } }
+}
+
+priv fn backup_status_text(s: State) -> str {
+    let b = s.prefs.backups.clone()
+    let past = if b.last == 0 { s.t("Todavía no hay copias.", "There are no backups yet.") } else { s.t("Última: ${moment_text(b.last, s.minute, s.lang)}.", "Last one: ${moment_text(b.last, s.minute, s.lang)}.") }
+    if !b.on { return past }
+    let next = b.next(s.minute)
+    let coming = if next <= s.minute { s.t("Se hará en cuanto se pueda, con Docker en ejecución.", "Due as soon as Docker has been running for a while.") } else { s.t("Próxima: ${moment_text(next, s.minute, s.lang)}.", "Next one: ${moment_text(next, s.minute, s.lang)}.") }
+    "$coming $past"
+}
+
+priv fn backup_volume_row(s: State, x: Volume, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let out = s.prefs.backups.left_out.contains(x.name)
+    v.row("v_${x.name}", ui.Box { w: .Fixed(w), h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+        look.checkbox(mut v, "tick", s.t("Copiar ${x.name}", "Back up ${x.name}"), if out { .Off } else { .On }, p, .BackUpVolume { name: x.name.clone(), on: out })
+        look.fitted_text(mut v, "name", x.name, 13.0, ui.FACE_REGULAR, if out { p.muted } else { p.text }, w - 140.0)
+        v.space()
+        look.right_aligned_cell(mut v, "size", if x.size is .Some(n) { disk_text(n) } else { "" }, 12.5, p.muted, 80.0)
+        v.spacer("end", .Fixed(4.0), .Fixed(1.0))
+    }
+}

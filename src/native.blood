@@ -1,4 +1,4 @@
-/// Windows calls whose structures hold addresses: the file dialogs, running a program as administrator and
+/// Windows calls whose structures hold addresses: the file and folder dialogs, running a program as administrator and
 /// compacting a virtual disk.
 ///
 /// - Texts are copied to memory that does not move, whose address goes in the structure, and freed at the end.
@@ -7,7 +7,7 @@
 ///   Their owner is a window of another thread, which Windows disables meanwhile.
 /// - Compacting only gives back what Linux has told the disk that it no longer uses, so no administrator and
 ///   no mounting are needed. The disk must not be open: WSL keeps it until its virtual machine is gone.
-/// - `comdlg32` and `virtdisk` are loaded on first use, or they would take up memory all the time.
+/// - `comdlg32`, `ole32` and `virtdisk` are loaded on first use, or they would take up memory all the time.
 namespace runbay.native
 
 const SAVE_FLAGS: u64 = 0x2880800 | 0xE
@@ -26,6 +26,11 @@ pub shareable extern service Native {
     fn copy_out(@ptr mut to: [u16], from: u64, len: u64) = "RtlMoveMemory";
     fn ask_save(@ptr mut form: [u64]) -> i32 = "GetSaveFileNameW";
     fn ask_open(@ptr mut form: [u64]) -> i32 = "GetOpenFileNameW";
+    fn start_ole(reserved: u64) -> i32 = "OleInitialize";
+    fn stop_ole() = "OleUninitialize";
+    fn browse(@ptr mut form: [u64]) -> u64 = "SHBrowseForFolderW";
+    fn path_of(item: u64, @ptr mut path: [u16]) -> i32 = "SHGetPathFromIDListW";
+    fn free_item(item: u64) = "CoTaskMemFree";
     fn execute(@ptr mut info: [u64]) -> i32 = "ShellExecuteExW";
     fn open_disk(@ptr kind: [u32], @ptr path: [u16], access: u32, flags: u32, parameters: u64, mut disk: u64) -> u32 = "OpenVirtualDisk";
     fn compact(disk: u64, flags: u32, parameters: u64, overlapped: u64) -> u32 = "CompactVirtualDisk";
@@ -46,24 +51,47 @@ fn filter_units(name: str, pattern: str) -> Vec<u16> {
     all
 }
 
-priv fn ask_file(save: bool, owner: u64, title: str, kind: str, pattern: str, name: str) -> Option<str> needs { Native } {
+priv fn ask_file(save: bool, owner: u64, title: str, kind: str, pattern: str, name: str, folder: str) -> Option<str> needs { Native } {
     let units = runbay.sys.utf16z(name)
     while units.len() < MAX_FILE { units.push(0) }
     let (file, words, filter) = (pin(units), pin(runbay.sys.utf16z(title)), pin(filter_units(kind, pattern)))
-    defer { release([file, words, filter]) }
+    let start = if folder.is_empty() { 0 } else { pin(runbay.sys.utf16z(folder)) }
+    defer { release([file, words, filter, start]) }
     if file == 0 || words == 0 || filter == 0 { return .None }
-    let form: Vec<u64> = [152, owner, 0, filter, 0, 1 << 32, file, MAX_FILE, 0, 0, 0, words, if save { SAVE_FLAGS } else { OPEN_FLAGS }, 0, 0, 0, 0, 0, 0]
+    let form: Vec<u64> = [152, owner, 0, filter, 0, 1 << 32, file, MAX_FILE, 0, 0, start, words, if save { SAVE_FLAGS } else { OPEN_FLAGS }, 0, 0, 0, 0, 0, 0]
     let chosen = if save { Native.ask_save(mut form) } else { Native.ask_open(mut form) }
     if chosen == 0 { return .None }
     Native.copy_out(mut units, file, MAX_FILE * 2)
-    let n: u64 = 0
-    while n < MAX_FILE && units[n] != 0 { n += 1 }
-    try { .Some(std.sys.utf16_to_utf8([units[i] for i in 0..n])?) } catch { std.sys.Utf16Invalid { .. } => .None }
+    text_of(units)
 }
 
-pub fn ask_where_to_save(owner: u64, title: str, kind: str, pattern: str, name: str) -> Option<str> needs { Native } { ask_file(true, owner, title, kind, pattern, name) }
+pub fn ask_where_to_save(owner: u64, title: str, kind: str, pattern: str, name: str) -> Option<str> needs { Native } { ask_file(true, owner, title, kind, pattern, name, "") }
 
-pub fn ask_what_to_open(owner: u64, title: str, kind: str, pattern: str) -> Option<str> needs { Native } { ask_file(false, owner, title, kind, pattern, "") }
+pub fn ask_what_to_open(owner: u64, title: str, kind: str, pattern: str, folder: str) -> Option<str> needs { Native } { ask_file(false, owner, title, kind, pattern, "", folder) }
+
+const BROWSE_FLAGS: u64 = 0x41
+const MAX_PATH: u64 = 260
+
+pub fn ask_for_folder(owner: u64, title: str) -> Option<str> needs { Native } {
+    let with_ole = Native.start_ole(0) >= 0
+    defer { if with_ole { Native.stop_ole() } }
+    let (shown, words) = (pin(Vec.filled<u16>(MAX_PATH, 0)), pin(runbay.sys.utf16z(title)))
+    defer { release([shown, words]) }
+    if shown == 0 || words == 0 { return .None }
+    let form: Vec<u64> = [owner, 0, shown, words, BROWSE_FLAGS, 0, 0, 0]
+    let item = Native.browse(mut form)
+    if item == 0 { return .None }
+    defer { Native.free_item(item) }
+    let units = Vec.filled<u16>(MAX_PATH, 0)
+    if Native.path_of(item, mut units) == 0 { return .None }
+    text_of(units)
+}
+
+priv fn text_of(units: Vec<u16>) -> Option<str> {
+    let n: u64 = 0
+    while n < units.len() && units[n] != 0 { n += 1 }
+    try { .Some(std.sys.utf16_to_utf8([units[i] for i in 0..n])?) } catch { std.sys.Utf16Invalid { .. } => .None }
+}
 
 pub fn start_as_admin(program: str, arguments: str) -> u64 needs { Native } {
     let (verb, file, words) = (pin(runbay.sys.utf16z("runas")), pin(runbay.sys.utf16z(program)), pin(runbay.sys.utf16z(arguments)))

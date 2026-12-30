@@ -19,6 +19,7 @@ const ACTIONS_W: f32 = ROW_BUTTON * 3.0
 
 const CARD_H: f32 = 66.0
 const CARD_OPEN_H: f32 = 168.0
+const CPU_LEAST_PEAK: f32 = 2.0
 
 fn containers_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
     let up: u64 = 0
@@ -43,7 +44,7 @@ fn usage_cards(s: State, now: TotalUsage, points: Vec<TotalUsage>, w: f32, h: f3
     for x in s.samples { limit = std.num.max(limit, x.mem_limit) }
     let half = std.f32.floor((w - GAP) / 2.0)
     v.row("cards", ui.Box { h: .Fixed(h), gap: GAP }) { mut v =>
-        load_card(s, mut v, "cpu", "CPU", cpu_text(now.cpu), "", points, 5.0, p.accent, p.accent_wash, half, h, grow, p)
+        load_card(s, mut v, "cpu", "CPU", cpu_text(now.cpu), "", points, CPU_LEAST_PEAK, p.accent, p.accent_wash, half, h, grow, p)
         load_card(s, mut v, "mem", s.t("Memoria", "Memory"), size_text(now.mem), if limit == 0 { "" } else { s.t("de ${size_text(limit)}", "of ${size_text(limit)}") }, points, 64.0, p.second, p.second_wash, half, h, grow, p)
     }
 }
@@ -102,7 +103,7 @@ fn group_row(s: State, project: str, open: f32, g: TableShape, cols: Vec<Column>
         else if paused == up { s.t("En pausa", "Paused") }
         else if up == members.len() { s.t("En ejecución", "Running") }
         else { s.t("$up de ${members.len()} en ejecución", "$up of ${members.len()} running") }
-    let back = RowColors { bg: p.panel, hovered: ui.Color.over_srgb(p.panel, p.raised, 0.6) }
+    let back = library_row_colors(false, p)
     table_row(mut v, "g_$project", GROUP_ROW, back) { mut v =>
         let ids = [s.containers[i].id.clone() for i in members if s.matches_filters(s.containers[i])]
         let title = if loose { s.t("Sin proyecto", "No project") } else { project.clone() }
@@ -115,7 +116,7 @@ fn group_row(s: State, project: str, open: f32, g: TableShape, cols: Vec<Column>
                 status_dot(mut v, if up == 0 { .None } else if up == members.len() && paused == 0 { .Some(p.good) } else { .Some(p.warn) }, p)
                 look.fitted_text(mut v, "text", count, 12.5, ui.FACE_REGULAR, p.muted, w - 16.0)
             }
-            .Cpu => look.right_aligned_cell(mut v, "cpu", if up == 0 { "" } else { cpu_text(cpu) }, 12.5, p.muted, w)
+            .Cpu => look.right_aligned_cell(mut v, "cpu", if up == 0 { "" } else { cpu_text(std.num.min(cpu, 100.0)) }, 12.5, p.muted, w)
             .Mem => look.right_aligned_cell(mut v, "mem", if up == 0 { "" } else { size_text(mem) }, 12.5, p.muted, w)
             .Started => started_cell(mut v, last, w, s.lang, p)
             .Name => if loose { look.fitted_cell(mut v, "name", title, 14.0, ui.FACE_SEMIBOLD, p.text, w) } else {
@@ -123,7 +124,7 @@ fn group_row(s: State, project: str, open: f32, g: TableShape, cols: Vec<Column>
                     let short = look.ellipsize(mut v, title, 14.0, ui.FACE_SEMIBOLD, w - look.COPY_W - look.COPY_GAP)
                     look.link(mut v, "enter", short, 14.0, ui.FACE_SEMIBOLD, p.text, p, .OpenStack(project.clone()))
                     v.describe_click_label(s.t("Abrir $project", "Open $project"))
-                    copy_button(s, mut v, project, "g_$project", .Some(back.hovered), p)
+                    copy_button(s, mut v, project, "g_$project", .Some(behind_copy(back.hovered, false, p)), p)
                 }
             }
             _ => v.row(col.key(), ui.Box { w: .Fixed(w), pad: ui.Insets { left: if col is .Ports { PORT_PAD } else { 0.0 } } }) { mut v => look.plain_text(mut v, "none", "–", 12.5, ui.FACE_REGULAR, p.muted) }
@@ -156,9 +157,11 @@ fn copy_cell(s: State, mut v: ui.View<Msg>, key: str, shown: str, text: str, spo
     let at = std.f32.floor(std.num.max(std.num.min(v.measure_text(short, font) + look.COPY_GAP, w - look.COPY_W), 0.0))
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(look.COPY_W) }) { mut v =>
         v.col("line", ui.Box { pad: ui.Insets { top: 3.0 } }) { mut v => v.text_box("text", short, .Fixed(w), .Fixed(18.0), v.style(look.style(size, face, ink))) }
-        v.row("tail", ui.Box { pad: ui.Insets { left: at } }) { mut v => copy_button(s, mut v, text, "$spot/$key", .Some(hovered), p) }
+        v.row("tail", ui.Box { pad: ui.Insets { left: at } }) { mut v => copy_button(s, mut v, text, "$spot/$key", .Some(behind_copy(hovered, at + look.COPY_W >= w, p)), p) }
     }
 }
+
+priv fn behind_copy(hovered: ui.Color, covers: bool, p: look.Palette) -> ui.Color { if !p.glass { hovered } else if covers { ui.Color.over_srgb(p.floating, p.accent, 0.08) } else { hovered.with_alpha(0.0) } }
 
 fn status_dot(mut v: ui.View<Msg>, color: Option<ui.Color>, p: look.Palette) {
     let st = match color {
@@ -221,7 +224,7 @@ fn port_links(c: Container, whole: bool, w: f32, p: look.Palette, mut v: ui.View
             }
             let st = ui.Style {
                 font: ui.Font.sized(12.5, ui.FACE_REGULAR), color: .Some(p.accent), radius: 6.0, pad: ui.Insets.xy(PORT_PAD, 3.0)
-                bg: .Some(p.panel.with_alpha(0.0)), hover_bg: .Some(p.raised), pressed_bg: .Some(p.line)
+                bg: .Some(p.panel.with_alpha(0.0)), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed)
             }
             v.button_box("p${port.host}", "${port.host}", .Hug, .Fixed(24.0), v.style(st), .OpenPort(port.host))
         }
@@ -268,7 +271,7 @@ fn selection_bar(s: State, p: look.Palette, mut v: ui.View<Msg>) {
         look.plain_text(mut v, "count", if ids.len() == 1 { s.t("1 elegido", "1 selected") } else { s.t("${ids.len()} elegidos", "${ids.len()} selected") }, 12.5, ui.FACE_REGULAR, p.muted)
         let target = match s.page { .Images => Target.Images(ids), .Volumes => Target.Volumes(ids), .Builds => Target.Builds(ids), _ => Target.Containers(ids) }
         if s.page is .Containers {
-            let group = v.style(ui.Style { bg: .Some(p.panel), border_w: 1.0, border: .Some(p.line), corners: .Capsule })
+            let group = v.style(ui.Style { bg: .Some(p.panel), border_w: 1.0, border: .Some(p.rim), corners: .Capsule })
             v.row("verbs", ui.Box { w: .Hug, h: .Fixed(TOOLBAR_H), gap: 2.0, align: .Center, pad: ui.Insets.xy(4.0, 0.0), style: group }) { mut v =>
                 let can_start = !s.ordered_targets(.Start, target).is_empty() || !s.ordered_targets(.Resume, target).is_empty()
                 selection_button(mut v, "start", s.t("Iniciar los elegidos", "Start selected"), look.ICON_PLAY, p.good, can_start, p, .RunVerb { verb: .Start, on: target.clone() })
@@ -283,5 +286,5 @@ fn selection_bar(s: State, p: look.Palette, mut v: ui.View<Msg>) {
 }
 
 fn selection_button(mut v: ui.View<Msg>, key: str, label: str, icon: str, ink: ui.Color, on: bool, p: look.Palette, move msg: Msg) {
-    if on { look.icon_button(mut v, key, label, icon, 30.0, ink, p, move msg) } else { look.glyph(mut v, key, icon, 30.0, p.neutral.with_alpha(0.7)) }
+    if on { look.icon_button(mut v, key, label, icon, 30.0, ink, p, move msg) } else { look.glyph(mut v, key, icon, 30.0, look.faded(p.neutral, 0.7)) }
 }

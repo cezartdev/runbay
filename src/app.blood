@@ -47,7 +47,7 @@ pub const LIST_PAGES: [Page; 4] = [.Containers, .Images, .Volumes, .Builds]
 pub enum Tab { Logs, Inspect, Mounts, Stats }
 
 @derive(Copy, Eq, Show)
-pub enum SettingsTopic { General, Look, Language, Docker, About }
+pub enum SettingsTopic { General, Look, Language, Docker, Backups, About }
 
 @derive(Copy, Eq, Show)
 pub enum UsageFilter { All, Used, Unused }
@@ -130,6 +130,7 @@ pub struct State {
     pub about_logo: Option<ui.ImageId> = .None
     pub prefs: Prefs = Prefs {}
     pub system_light: bool = false
+    pub is_glass_backed: bool = false
     pub system_lang: Lang = .Es
     pub light: bool = false
     pub lang: Lang = .Es
@@ -200,6 +201,9 @@ pub struct State {
     pub setup_error: Option<installer.SetupError> = .None
     pub setup_message: str = ""
     pub toasts: Vec<Toast> = []
+    pub home: str = ""
+    pub minute: u64 = 0
+    pub backup_wait_s: u64 = 120
     pub over_toasts: bool = false
     pub errors_to_log: Vec<str> = []
     next_toast: u64 = 0
@@ -252,6 +256,7 @@ pub enum Msg {
     ShowTopic(SettingsTopic)
     SetScheme(Scheme)
     SetTone(look.Tone)
+    SetGlass(bool)
     SetSpeech(Speech)
     OpenPanel(bool)
     StartWithDocker(bool)
@@ -270,6 +275,10 @@ pub enum Msg {
     RemoveDesktop
     ExportVolumes(Vec<str>)
     ChooseArchive
+    PlanBackups(BackupPlan)
+    BackUpVolume { name: str, on: bool }
+    BackUpNow
+    ChooseBackupFolder
     SetRestoreName(str)
     RestoreVolume
     ConfirmCompact
@@ -357,7 +366,9 @@ pub fn State.engine_is_busy(s: State) -> bool { s.setup_job.is_some() && !s.is_u
 
 pub fn State.is_waiting(s: State) -> bool { !(s.docker_status is .Up) && (s.engine_is_busy() || !(s.docker_status is .Down)) }
 
-pub fn State.shows_waiting(s: State) -> bool { s.is_waiting() && !s.hidden && (s.panel_mode || !(s.page is .Settings)) }
+pub fn State.misses_engine(s: State) -> bool { s.docker_status is .Down && s.lacks_engine() }
+
+pub fn State.shows_waiting(s: State) -> bool { (s.is_waiting() || s.misses_engine()) && !s.hidden && (s.panel_mode || !(s.page is .Settings)) }
 
 pub fn State.shows_dots(s: State) -> bool { s.shows_waiting() || (!s.hidden && !s.panel_mode && (s.shows_update() || (s.page is .Settings && s.topic is .About))) }
 
@@ -393,6 +404,7 @@ pub fn State.project_members(s: State, project: str) -> Vec<u64> {
 pub fn State.total_usage(s: State) -> TotalUsage {
     let all = TotalUsage { cpu: 0.0, mem: 0, at: s.clock }
     for u in s.usage { all.cpu += u.cpu; all.mem += u.mem }
+    all.cpu = std.num.min(all.cpu, 100.0)
     all
 }
 
@@ -621,7 +633,7 @@ pub fn State.active_users_of(s: State, volume: str) -> Vec<str> { [c.name.clone(
 
 pub fn State.has_volume(s: State, name: str) -> bool { s.volumes.any { v => v.name == name } }
 
-priv fn start_backup_job(mut s: State, move job: installer.Job, mut effects: Vec<Effect>) -> bool {
+fn start_backup_job(mut s: State, move job: installer.Job, mut effects: Vec<Effect>) -> bool {
     if s.setup_job.is_some() { show_error(mut s, s.t("Espera a que termine lo que está en curso.", "Wait for what is in progress to finish.")); return false }
     start_setup_job(mut s, job, mut effects)
 }
@@ -671,6 +683,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
         .Tick => {
             s.ticks += 1
             age_toasts(mut s)
+            watch_backups(mut s, mut effects)
             if s.prefs.check_updates { if s.update_check_in_s > 0 { s.update_check_in_s -= 1 } else { find_update(mut s, mut effects) } }
             if s.copied_ticks > 0 { s.copied_ticks -= 1; if s.copied_ticks == 0 { s.copied = "" } }
             if s.docker_status is .Starting && !s.uses_own_engine() && s.ticks > POWER_TIMEOUT_S {
@@ -754,6 +767,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
         .OpenPort(port) => effects.push(.Open("http://localhost:$port"))
         .Power(what) => {
             s.pending_power = .None
+            if is_making_backups(s) { show_error(mut s, wait_text(s)); s.quit_when_stopped = false; return }
             request_power(mut s, what, mut effects)
             s.quit_when_stopped = s.quit_when_stopped && s.docker_status is .Stopping
             if s.quit_when_stopped { s.hidden = true }
@@ -762,9 +776,10 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
         .OpenDocker => effects.push(.Open(DOCKER_DESKTOP_URL))
         .HideToast(id) => hide_toast(mut s, id)
         .HoverToasts(on) => s.over_toasts = on
-        .ShowTopic(topic) => s.topic = topic
+        .ShowTopic(topic) => { s.topic = topic; if topic is .Backups && s.docker_status is .Up { reload_page(mut s, .Volumes, mut effects) } }
         .SetScheme(scheme) => { s.prefs.scheme = scheme; s.apply_prefs(); effects.push(.Save) }
-        .SetTone(tone) => { s.prefs.tone = tone; effects.push(.Save) }
+        .SetTone(tone) => { s.prefs.tone = tone; if tone is .Clear { s.prefs.glass = true }; effects.push(.Save) }
+        .SetGlass(on) => { s.prefs.glass = on; if !on && s.prefs.tone is .Clear { s.prefs.tone = .Graphite }; effects.push(.Save) }
         .SetSpeech(speech) => { s.prefs.speech = speech; s.apply_prefs(); effects.push(.Save) }
         .OpenPanel(on) => { s.prefs.open_panel = on; effects.push(.Save) }
         .HideDesktopUi(on) => { s.prefs.hide_desktop_ui = on; effects.push(.Save) }
@@ -780,7 +795,15 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
             if !used.is_empty() { show_error(mut s, installer.SetupError.VolumeInUse(summarize_names(used, s.lang)).text(s.lang)); return }
             let _ = start_backup_job(mut s, .ExportVolumes { names, lang: s.lang }, mut effects)
         }
-        .ChooseArchive => { let _ = start_backup_job(mut s, .PickArchive(s.lang), mut effects) }
+        .ChooseArchive => { let _ = start_backup_job(mut s, .PickArchive { folder: s.backup_folder(), lang: s.lang }, mut effects) }
+        .PlanBackups(plan) => { s.prefs.backups = plan; effects.push(.Save) }
+        .BackUpVolume { name, on } => {
+            s.prefs.backups.left_out.retain { x => x != name }
+            if !on { s.prefs.backups.left_out.push(name) }
+            effects.push(.Save)
+        }
+        .BackUpNow => if s.can_back_up() { start_backups(mut s, mut effects) }
+        .ChooseBackupFolder => { let _ = start_backup_job(mut s, .PickBackupFolder(s.lang), mut effects) }
         .SetRestoreName(name) => if s.restoring is .Some(what) { s.restoring = .Some(Restoring { file: what.file.clone(), name }) }
         .RestoreVolume => {
             let .Some(what) = std.mem.take(mut s.restoring) else { return }
@@ -929,7 +952,15 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
     }
 }
 
+fn wait_text(s: State) -> str { s.t("Se están copiando los volúmenes. Espera a que termine.", "The volumes are being backed up. Wait until it finishes.") }
+
 priv fn quit(mut s: State, mut cmds: ui.Cmds<Msg>, mut effects: Vec<Effect>) {
+    if is_making_backups(s) {
+        if s.toasts.any({ t => t.text == wait_text(s) }) { s.closed = true; return }
+        show_error(mut s, wait_text(s))
+        update(mut s, .Reveal(.Last), mut cmds, mut effects)
+        return
+    }
     if s.stops_on_quit() { quit_and_stop(mut s, mut cmds, mut effects) } else { s.closed = true }
 }
 
@@ -1118,6 +1149,8 @@ pub fn receive(mut s: State, move got: Outcome, mut effects: Vec<Effect>) {
         .RestartFinished => { let _ = start_setup_job(mut s, .ResumeInstall, mut effects) }
         .ArchivePicked { file, name } => s.restoring = .Some(Restoring { file, name })
         .VolumesSaved { place, count } => show_news(mut s, if count == 1 { s.t("Volumen exportado en $place", "Volume exported to $place") } else { s.t("$count volúmenes exportados en $place", "$count volumes exported to $place") }, .OpenFolder(place.clone()))
+        .BackupsDone { folder, count, in_use, failed } => backups_done(mut s, folder, count, in_use, failed, mut effects)
+        .BackupFolderPicked(folder) => { s.prefs.backups.folder = folder; effects.push(.Save) }
         .VolumeRestored(name) => show_news(mut s, s.t("$name está restaurado.", "$name has been restored."))
         .Done { job, setup_error } => {
             if s.setup_job is .Some(now) && now == job { s.setup_job = .None; s.setup_step = .None }
@@ -1125,6 +1158,7 @@ pub fn receive(mut s: State, move got: Outcome, mut effects: Vec<Effect>) {
             if setup_error is .Some(why) {
                 show_error(mut s, why.text(s.lang))
                 s.setup_error = .Some(why.clone())
+                if job is .BackUp { .. } { backups_failed(mut s, why, mut effects) }
                 if s.quit_when_stopped { s.quit_when_stopped = false; s.hidden = false; effects.push(.BringToFront) }
                 if s.uses_own_engine() && s.docker_status is .Starting | .Restarting { s.docker_status = if job is .Compact | .UpgradeEngine { .Waiting } else { .Down }; if job is .Compact | .UpgradeEngine { refresh_containers(mut s, mut effects) } }
                 if s.uses_own_engine() && s.docker_status is .Stopping { s.docker_status = .Waiting; refresh_containers(mut s, mut effects) }

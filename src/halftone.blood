@@ -228,7 +228,7 @@ priv fn print(mut c: ui.canvas.Ctx, light: Vec<f32>, cells: u64, rows: (u64, u64
 
 priv fn dot_ink(l: f32, p: runbay.look.Palette) -> ui.Color {
     if p.light { return ui.Color.mix_srgb(p.text, p.accent, std.num.min(0.45 + l, 1.0)) }
-    if l < 0.7 { return ui.Color.mix_srgb(p.bg, p.accent, 0.3 + l) }
+    if l < 0.7 { return ui.Color.mix_srgb(p.deep, p.accent, 0.3 + l) }
     ui.Color.mix_srgb(p.accent, p.text, (l - 0.7) / 0.3)
 }
 

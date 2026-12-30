@@ -209,7 +209,7 @@ test "changing page clears the search, goes back to the list and stops reading l
 
 test "chart history does not grow forever" {
     let s = state()
-    for n in 1..200u64 { let _ = got(mut s, .Samples([Sample { id: "1", cpu_ns: n, system_ns: n * 10, cpus: 1, mem: 5, mem_limit: 9 }])) }
+    for n in 1..200u64 { let _ = got(mut s, .Samples([Sample { id: "1", cpu_ns: n, system_ns: n * 10, mem: 5, mem_limit: 9 }])) }
     assert s.history.len() == HISTORY_LEN
     assert (s.history[0].cpu - 10.0).abs() < 0.01
     assert s.history[0].mem == 5
@@ -418,7 +418,7 @@ test "theme and language follow Windows until one is chosen" {
 }
 
 test "what is saved reads back the same, and missing or odd values do no harm" {
-    let p = Prefs { scheme: .Dark, tone: .Cherry, speech: .En, open_panel: true, start_docker: true, hide_desktop_ui: false, engine: .Runbay, stop_when_idle: false, stop_on_quit: false, side_open: false, charts: true, pinned: false, panel_at: .Some(sys.ScreenPoint { x: -1200, y: 40 }) }
+    let p = Prefs { scheme: .Dark, tone: .Cherry, glass: true, speech: .En, open_panel: true, start_docker: true, hide_desktop_ui: false, engine: .Runbay, stop_when_idle: false, stop_on_quit: false, side_open: false, charts: true, pinned: false, panel_at: .Some(sys.ScreenPoint { x: -1200, y: 40 }) }
     assert read_prefs(p.to_json()) == p
     for t in look.tones() { assert read_prefs(Prefs { tone: t }.to_json()).tone == t }
     assert read_prefs("") == Prefs {}
@@ -564,6 +564,81 @@ test "the ship sails while Docker is on its way, and only where it is seen" {
     s.docker_status = .Down
     s.setup_job = .Some(.Install)
     assert s.shows_waiting()
+}
+
+test "the ship also sails when the engine is missing and while it is installed" {
+    let off = ui.key("root").child("shell").child("main").child("page").child("offline")
+    let s = state()
+    s.docker_status = .Down
+    s.setup = installer.SetupStatus { surveyed: true }
+    let w = scene(s, 980.0, 560.0)
+    assert s.shows_waiting() && w.rect_of(off.child("ship")) is .Some(_) && w.rect_of(off.child("install")) is .Some(_)
+    s.setup_job = .Some(.Install)
+    s.setup_step = .Some(.Image { at: 3, of: 11, name: "x" })
+    redraw(mut w, s)
+    assert s.shows_waiting() && w.rect_of(off.child("ship")) is .Some(_) && w.rect_of(off.child("install")) is .None
+    assert (w.rect_of(off.child("track")) is .Some(_)) == (s.setup_step is .Some(step) && step.part() is .Some(_))
+    s.setup_job = .None
+    s.setup.installed = true
+    s.prefs.engine = .Runbay
+    redraw(mut w, s)
+    assert !s.shows_waiting() && w.rect_of(off.child("ship")) is .None
+}
+
+test "the CPU of all the containers together stays within the machine" {
+    let s = state()
+    s.usage = [Usage { id: "1", cpu: 70.0, mem: 1 }, Usage { id: "2", cpu: 31.0, mem: 1 }]
+    assert s.total_usage().cpu == 100.0
+}
+
+test "every page, dialog and notice is drawn in liquid glass, with the same places" {
+    for light in [false, true] {
+        for page in LIST_PAGES {
+            let s = library()
+            s.light = light
+            s.page = page
+            show_error(mut s, LONG_NOTICE)
+            s.new_volume_name = .Some("ab")
+            let (solid, solid_panel) = (scene(s, 980.0, 560.0), panel_scene(s))
+            s.prefs.glass = true
+            let (glass, glass_panel) = (scene(s, 980.0, 560.0), panel_scene(s))
+            for id in [search_id(page), page_id(page).child("list"), toast_id(s.toasts[0]), dialog_button("name", "make")] { assert glass.rect_of(id) == solid.rect_of(id) && glass.rect_of(id) is .Some(_) }
+            for id in [ui.key("root").child("body").child("tabs"), ui.key("root").child("body").child("cards")] { assert glass_panel.rect_of(id) == solid_panel.rect_of(id) && glass_panel.rect_of(id) is .Some(_) }
+        }
+    }
+}
+
+test "in glass the columns are cut where the fixed buttons begin" {
+    let s = library()
+    s.prefs.glass = true
+    let head = page_id(.Containers).child("list").child("columns")
+    let .Some(cut) = scene(s, 980.0, 560.0).rect_of(head.child("cut")) else { assert false; return }
+    let g = table_shape(s, 980.0, ACTIONS_W)
+    assert g.is_cut && cut.w <= g.view
+}
+
+test "liquid glass is chosen in the settings" {
+    let s = library()
+    s.page = .Settings
+    s.topic = .Look
+    let w = scene(s, W, H)
+    assert click(mut w, mut s, form_id(.Look).child("surfaces").child("glass"))
+    assert s.prefs.glass && s.palette().glass
+    redraw(mut w, s)
+    assert click(mut w, mut s, form_id(.Look).child("surfaces").child("solid"))
+    assert !s.prefs.glass && !s.palette().glass
+}
+
+test "the clear tone is made of glass, so one brings the other" {
+    let s = library()
+    s.page = .Settings
+    s.topic = .Look
+    let _ = send(mut s, .SetTone(.Clear))
+    assert s.prefs.glass && s.palette().is_clear
+    let _ = send(mut s, .SetGlass(false))
+    assert s.prefs.tone is .Graphite && !s.palette().glass
+    let _ = send(mut s, .SetTone(.Ocean))
+    assert !s.prefs.glass
 }
 
 test "no band of the ship needs more dots than a canvas holds" {
@@ -829,7 +904,7 @@ test "the buttons for several fit the smallest window in both languages" {
 
 test "every settings topic is drawn and its options respond" {
     for lang in [Lang.Es, .En] {
-        for topic in [SettingsTopic.General, .Look, .Language, .Docker, .About] {
+        for topic in [SettingsTopic.General, .Look, .Language, .Docker, .Backups, .About] {
             for link in [DockerStatus.Up, .Down] {
                 let s = state()
                 s.page = .Settings
@@ -1203,7 +1278,7 @@ test "the icon menu offers what Docker allows, and each option does its job" {
         w.prefer(.Instant)
         let sh = ui.FakeShell {}
         let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_menu)
-        let root = ui.key("root")
+        let root = ui.key("root").child("items")
         let .Some(quit) = w.rect_of(root.child("quit")) else { assert false; return }
         assert (quit.y + quit.h + 6.0 - menu_height(s)).abs() < 1.0
         assert (w.rect_of(root.child("start")) is .Some(_)) == (link == .Down)
@@ -1594,6 +1669,31 @@ test "volumes are exported from their row or together, but not while they are in
     s.prefs.engine = .Desktop
     redraw(mut w, s)
     assert w.rect_of(row.child("export")) is .None && w.rect_of(row.child("actions")) is .Some(_)
+}
+
+test "the backup settings fit in the smallest window and change the plan" {
+    let s = library_with_engine()
+    s.page = .Settings
+    s.topic = .Backups
+    s.volumes_feed.ready = true
+    s.minute = 30_000_000
+    let form = form_id(.Backups)
+    let w = scene(s, W, 1400.0)
+    assert click(mut w, mut s, form.child("on")) && s.prefs.backups.on && s.prefs.backups.since == s.minute
+    for lang in [Lang.Es, .En] {
+        s.lang = lang
+        let small = scene(s, 980.0, 1400.0)
+        let .Some(edge) = small.rect_of(form.child("on")) else { assert false; return }
+        for (row, last) in [("every", "d7"), ("hour", "more"), ("keep", "k30")] {
+            let .Some(r) = small.rect_of(form.child(row).child("choices").child(last)) else { assert false; return }
+            assert r.x + r.w <= edge.x + edge.w - 15.0
+        }
+    }
+    redraw(mut w, s)
+    assert click(mut w, mut s, form.child("hour").child("choices").child("more")) && s.prefs.backups.hour == 14
+    assert click(mut w, mut s, form.child("every").child("choices").child("d7")) && s.prefs.backups.every_days == 7
+    assert click(mut w, mut s, form.child("volumes").child("v_data").child("tick")) && s.prefs.backups.left_out == ["data"]
+    assert click(mut w, mut s, form.child("now").child("go")) && s.setup_job is .Some(.BackUp { .. })
 }
 
 test "restoring says what will happen, and does nothing to a volume in use" {

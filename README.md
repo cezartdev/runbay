@@ -18,7 +18,7 @@ You need 64-bit Windows 10 2004 or later, with virtualization turned on in the B
 
 The sidebar, which can be folded down to icons, leads to four pages and the settings:
 
-- **Containers**: grouped by Compose project, which unfolds with a click, with their status, id, image, ports, CPU, memory and last start. At the top, total usage over the last two minutes; hover over a chart to see the value at each moment.
+- **Containers**: grouped by Compose project, which unfolds with a click, with their status, id, image, ports, CPU, memory and last start. At the top, total usage over the last two minutes; hover over a chart to see the value at each moment. 100 % of CPU is the whole computer, with all its cores, while in `docker stats` it is a single core.
 - **Images**: tag, size, age and which ones are used by a container. "[Clean up…](#giving-disk-space-back)" deletes the ones that are not, and the build cache.
 - **Volumes**: size, age and who uses them. They can be created here too, and [exported and restored](#backing-up-volumes).
 - **Builds**: what has been built with `docker build` or Compose, with its status, steps, how long it took and its logs, also while it is still running. The history is read with the `docker` command and Buildx.
@@ -86,6 +86,14 @@ The arrow on each volume saves it to a `.tar.gz` file, wherever you choose; with
 - The files keep their owners, permissions and links. It is an ordinary `tar`, which other tools can open.
 - Volumes with options of their own, such as those that point to another folder or to the network, are left out.
 
+**Scheduled backups** are off until you turn them on in "Settings › Backups". Choose every day or every week, the time, how many copies to keep, the folder and which volumes; new volumes are included on their own. Each volume gets a folder with files such as `shop_data 2026-12-29 13.00.tar.gz`, which "Restore a backup…" understands.
+
+- Runbay has to be open, in the background is enough. If it was closed at that time, the backup is made a couple of minutes after Docker is running again. If you have stopped Docker, it is not started for this.
+- Containers that use a volume are paused while it is read, and then go on where they were: one or two seconds for a small database, around 15 for 700 MB. That leaves what a power cut would have left, which databases such as PostgreSQL recover from. With pausing turned off, volumes in use are skipped, and it says which ones.
+- While something is paused, the data is written uncompressed, so for a moment it needs up to twice the size of the volume. If that does not fit, it is compressed at once and the pause is longer.
+- Only the files that these backups created are deleted, once there is a newer one. Volumes without a name are not saved.
+- By default they go to `Runbay backups` in your user folder. On another drive they are also there if this one fails. The files are not encrypted, and may hold passwords and data.
+
 ## Giving disk space back
 
 The engine's disk is a file that grows with use, but Windows does not get the room back when images or volumes are deleted. "Compact…", in "Settings › Docker", says how much it takes up and shrinks it, without an administrator. Docker is stopped for a few seconds, along with its containers, and starts again afterwards. It does not delete anything: remove first what you do not need. WSL has to shut down for it, so if another distro is open, it says which one and does nothing.
@@ -113,9 +121,10 @@ When the window or the panel is closed, the app stays open with an icon next to 
 | Topic | Options |
 | --- | --- |
 | General | Open Runbay on sign-in, start Docker when it opens, keep running in the background when closed, begin with the main window or the panel |
-| Appearance | Light, dark or same as Windows, and seven color tones, one of them after the demos of the Blood language. The logo, the taskbar icon and the one next to the clock follow the tone; the icon of the file and its shortcuts stay green |
+| Appearance | Light, dark or same as Windows, and eight color tones, one of them after the demos of the Blood language and another, the clear one, with no color of its own: it takes the one of what is behind the window. The logo, the taskbar icon and the one next to the clock follow the tone; the icon of the file and its shortcuts stay green. Surfaces can be solid or liquid glass: see-through, with bright edges, over soft lights of the chosen tone and what is behind the window, which Windows 11 blurs |
 | Language | Same as Windows, Spanish or English. English if Windows is not in Spanish |
 | Docker | Choose the engine; start, restart or stop it; stop it when it is not used; update it; tune WSL; compact its disk; bring what Docker Desktop has, uninstall it, or use it without its interface |
+| Backups | Back up the volumes on a schedule: how often, when, how many copies, where and which volumes; back up now or restore |
 | About | Version, whether to tell you when there is a new one, author, links to the code and to the releases, the log, and the license |
 
 Changes apply at once and are saved in `%APPDATA%\Runbay\settings.json`, along with whether the sidebar is folded, the charts are expanded and the panel is pinned, the panel's position, and the order and widths of the tables. Opening on sign-in is registered in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and opening once after the restart that WSL needs, in `RunOnce`, beside it.
@@ -145,7 +154,7 @@ The log is there too: `runbay.log` notes what Runbay does with the engine, the e
 
 ```
 blood pkg fetch                       # once, after cloning
-blood build -o "build/Runbay.exe"     # the folder must exist; tested with Blood 0.0.25
+blood build -o "build/Runbay.exe"     # the folder must exist; tested with Blood 0.0.26
                                       # with BLOOD_CPU=x86-64 it also runs on processors without AVX2
 blood test
 ISCC installer/runbay.iss             # build/Runbay-Setup.exe, with Inno Setup 6.6 or later
@@ -168,7 +177,8 @@ Each file starts with a comment about what it does and why; there are no others.
 | `src/toasts.blood` | The notices that float over the corner |
 | `src/table.blood`, `src/columns.blood` | Tables: scrolling, scrollbars, fixed buttons, and the order and width of the columns |
 | `src/settings.blood`, `src/about.blood`, `src/prefs.blood` | Settings page, its "About" topic, and what is saved and the languages |
-| `src/panel.blood`, `src/chart.blood`, `src/halftone.blood`, `src/anchor.blood`, `src/theme.blood` | Floating panel, charts, the dotted ship shown while Docker starts and the anchor of the update notice, colors and shared pieces |
+| `src/panel.blood`, `src/chart.blood`, `src/halftone.blood`, `src/anchor.blood` | Floating panel, charts, the dotted ship shown while Docker starts or is installed and the anchor of the update notice |
+| `src/theme.blood`, `src/glass.blood` | Colors and shared pieces, and the liquid glass appearance |
 | `src/updates.blood`, `src/upgrade.blood` | Whether there is a newer version, its icon and its dialog; and downloading it and putting it in place |
 | `src/tray.blood`, `src/menu.blood` | The icon next to the clock and its menu |
 | `src/engine.blood`, `src/requests.blood` | Runbay's engine on the Windows side: its pipe, the data going to Linux, when it stops and when it wakes up; and the requests that have to be changed |
@@ -177,7 +187,8 @@ Each file starts with a comment about what it does and why; there are no others.
 | `src/engine_update.blood`, `src/cleanup.blood` | Updating the engine, or going back if it does not start; and deleting unused images and the build cache |
 | `src/journal.blood` | The log |
 | `src/backup.blood` | Exporting and restoring volumes, and compacting the engine's disk |
-| `src/native.blood` | Windows' file dialogs, its request for an administrator and its virtual disks |
+| `src/schedule.blood` | When a scheduled backup is due, and its settings |
+| `src/native.blood` | Windows' file and folder dialogs, its request for an administrator and its virtual disks |
 | `src/farewell.blood` | Compares Docker Desktop with Runbay's engine and uninstalls it |
 | `src/desktop.blood` | Closes Docker Desktop's interface without stopping the engine |
 | `src/morph.blood` | The main window and the panel turning into each other |

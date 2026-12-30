@@ -2,9 +2,9 @@
 /// into the executable, which would otherwise need the Visual C++ package that Windows does not include.
 Package {
     name: "runbay"
-    version: "0.7.0"
+    version: "0.8.0"
     entry: "runbay.main"
-    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "motion", source: .Blood }]
+    deps: [Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }, Dep { name: "ui.app", source: .Blood, allow_ffi: true }, Dep { name: "ui.tokens", source: .Blood }, Dep { name: "motion", source: .Blood }]
     windows: Windows { icon: "assets/runbay.ico", product: "Runbay", description: "Runbay" }
     ffi: Ffi {
         symbols: [
@@ -16,16 +16,16 @@ Package {
             "DwmSetWindowAttribute", "ShellExecuteW", "RegGetValueW", "RegSetKeyValueW", "RegDeleteKeyValueW", "GetModuleFileNameW", "GetUserDefaultUILanguage"
             "MonitorFromPoint", "blood_win_set_titlebar", "Sleep", "SetWindowSubclass", "DefSubclassProc", "runbay_panel_proc"
             "GetWindowSubclass", "runbay_main_proc", "SetCapture", "DwmFlush", "GetKeyState", "SendMessageW", "GetCursorPos", "GetForegroundWindow", "IsWindowVisible", "NotifyWinEvent", "GetMonitorInfoW"
-            "LoadImageW", "DwmRegisterThumbnail", "DwmUpdateThumbnailProperties", "DwmUnregisterThumbnail", "DwmGetWindowAttribute", "DestroyWindow", "CreateIconFromResourceEx", "GetIconInfo", "GetDC", "ReleaseDC", "GetDIBits", "DeleteObject", "DestroyIcon", "GetDpiForWindow", "GetModuleHandleW", "GetLocalTime"
+            "LoadImageW", "DwmRegisterThumbnail", "DwmUpdateThumbnailProperties", "DwmUnregisterThumbnail", "DwmGetWindowAttribute", "DwmExtendFrameIntoClientArea", "DestroyWindow", "CreateIconFromResourceEx", "GetIconInfo", "GetDC", "ReleaseDC", "GetDIBits", "DeleteObject", "DestroyIcon", "GetDpiForWindow", "GetModuleHandleW", "GetLocalTime"
             "Shell_NotifyIconW", "CreateWindowExW", "DefWindowProcW", "GetMessageW", "DispatchMessageW", "RegisterWindowMessageW", "GetSystemMetrics"
             "AllowSetForegroundWindow", "runbay_tray_proc"
             "CreateToolhelp32Snapshot", "Process32FirstW", "Process32NextW", "OpenProcess", "QueryFullProcessImageNameW", "TerminateProcess"
             "CreateProcessW", "GlobalMemoryStatusEx", "SendMessageTimeoutW", "WaitForSingleObject", "GetExitCodeProcess", "SetEnvironmentVariableW", "SetStdHandle"
             "CreateNamedPipeW", "ConnectNamedPipe", "ConvertStringSecurityDescriptorToSecurityDescriptorW"
             "CreateIoCompletionPort", "GetQueuedCompletionStatus", "PostQueuedCompletionStatus", "CancelIoEx"
-            "GetLastError", "GetSaveFileNameW", "GetOpenFileNameW", "ShellExecuteExW", "OpenVirtualDisk", "CompactVirtualDisk", "GetTickCount64", "GetProcessHeap", "HeapAlloc", "HeapFree", "RtlMoveMemory"
+            "GetLastError", "GetSaveFileNameW", "GetOpenFileNameW", "ShellExecuteExW", "OleInitialize", "OleUninitialize", "SHBrowseForFolderW", "SHGetPathFromIDListW", "CoTaskMemFree", "OpenVirtualDisk", "CompactVirtualDisk", "GetTickCount64", "GetProcessHeap", "HeapAlloc", "HeapFree", "RtlMoveMemory"
             "WSAStartup", "WSASocketW", "connect", "bind", "listen", "accept", "setsockopt", "send", "recv", "shutdown", "closesocket"
         ]
-        windows: Link { libs: ["libvcruntime", "kernel32", "user32", "dwmapi", "shell32", "advapi32", "gdi32", "comctl32", "ws2_32", "comdlg32", "virtdisk"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/DELAYLOAD:comdlg32.dll", "-Wl,/DELAYLOAD:virtdisk.dll"] }
+        windows: Link { libs: ["libvcruntime", "kernel32", "user32", "dwmapi", "shell32", "advapi32", "gdi32", "comctl32", "ws2_32", "comdlg32", "virtdisk", "ole32"], ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/DELAYLOAD:comdlg32.dll", "-Wl,/DELAYLOAD:virtdisk.dll", "-Wl,/DELAYLOAD:ole32.dll"] }
     }
 }

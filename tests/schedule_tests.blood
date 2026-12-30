@@ -1,0 +1,138 @@
+/// Tests of the scheduled backups: when they are due, what they do to the state and which files they delete.
+namespace runbay
+
+const NOON: u64 = 20816 * 1440 + 720
+
+priv fn planned() -> State {
+    let s = State { home: "C:\\Users\\x", minute: NOON, docker_status: .Up, backup_wait_s: 0 }
+    s.prefs.engine = .Runbay
+    s.prefs.check_updates = false
+    s.prefs.backups = BackupPlan { on: true, hour: 13, since: NOON }
+    s.setup = installer.SetupStatus { surveyed: true, installed: true }
+    s
+}
+
+priv fn tell(mut s: State, move msg: Msg) -> Vec<Effect> {
+    let cmds = ui.Cmds.new<Msg>()
+    let effects: Vec<Effect> = []
+    update(mut s, move msg, mut cmds, mut effects)
+    effects
+}
+
+priv fn hear(mut s: State, move what: Outcome) -> Vec<Effect> {
+    let effects: Vec<Effect> = []
+    receive(mut s, move what, mut effects)
+    effects
+}
+
+priv fn figures(text: str, from: u64, to: u64) -> u64 {
+    let n: u64 = 0
+    for i in from..to { n = n * 10 + (text.byte(i) - '0').to_u64() }
+    n
+}
+
+test "dates and minutes match in both directions" {
+    assert days_of(1970, 1, 1) == 0 && days_of(2000, 3, 1) == 11017 && days_of(2026, 12, 29) == 20816
+    for d in [0u64, 58, 59, 60, 11015, 11016, 11017, 20816, 20819, 47540] {
+        let text = date_of(d)
+        assert days_of(figures(text, 0, 4), figures(text, 5, 7), figures(text, 8, 10)) == d
+    }
+    assert date_of(11016) == "2000-02-29" && date_of(20819) == "2027-01-01"
+}
+
+test "the next backup is the first time after the last one" {
+    let daily = BackupPlan { on: true, hour: 13, since: NOON }
+    assert daily.next(NOON) == NOON + 60
+    assert BackupPlan { hour: 12, since: NOON }.next(NOON) == NOON + 1440
+    assert BackupPlan { hour: 13, last: NOON - 5 * 1440, since: 1 }.next(NOON) < NOON
+    assert BackupPlan { hour: 13, last: NOON + 61 }.next(NOON + 62) == NOON + 60 + 1440
+    assert BackupPlan { every_days: 7, hour: 13, last: NOON + 65 }.next(NOON + 70) == NOON + 60 + 7 * 1440
+    assert BackupPlan { hour: 13, last: NOON + 900 * 1440 }.next(NOON) == NOON + 60
+    assert moment_text(NOON + 60, NOON, .Es) == "hoy a las 13:00" && moment_text(NOON - 1440 + 5, NOON, .En) == "yesterday at 12:05"
+    assert moment_text(NOON + 1440, NOON, .En) == "tomorrow at 12:00" && moment_text(NOON + 2880, NOON, .Es) == "el 2026-12-31 a las 12:00"
+}
+
+test "a backup starts when it is due, once Docker has been there for a while" {
+    let s = planned()
+    let _ = tell(mut s, .Tick)
+    assert s.setup_job is .None
+    s.minute = NOON + 60
+    s.docker_status = .Down
+    let _ = tell(mut s, .Tick)
+    assert s.setup_job is .None && s.backup_wait_s == 120
+    s.docker_status = .Up
+    for _ in 0..120u64 { let _ = tell(mut s, .Tick) }
+    assert s.setup_job is .None
+    let _ = tell(mut s, .Tick)
+    assert s.setup_job == .Some(installer.Job.BackUp { folder: "C:\\Users\\x\\Runbay backups", left_out: [], keep: 7, pause: true })
+    let _ = hear(mut s, .BackupsDone { folder: "C:\\b", count: 2, in_use: [], failed: [] })
+    let _ = hear(mut s, .Done { job: .BackUp { folder: "C:\\Users\\x\\Runbay backups", left_out: [], keep: 7, pause: true }, setup_error: .None })
+    assert s.prefs.backups.last == NOON + 60 && s.setup_job is .None
+    let _ = tell(mut s, .Tick)
+    assert s.setup_job is .None
+    for change in 0..3u64 {
+        let other = planned()
+        other.minute = NOON + 60
+        if change == 0 { other.prefs.backups.on = false } else if change == 1 { other.prefs.engine = .Desktop } else { other.is_cleaning = true }
+        let _ = tell(mut other, .Tick)
+        assert other.setup_job is .None
+    }
+}
+
+test "a missing folder is tried again in an hour, and other failures wait for the next time" {
+    let job = installer.Job.BackUp { folder: "Z:\\b", left_out: [], keep: 7, pause: true }
+    let s = planned()
+    s.minute = NOON + 60
+    let _ = tell(mut s, .Tick)
+    let _ = hear(mut s, .Done { job: job.clone(), setup_error: .Some(installer.SetupError.NoBackupFolder("Z:\\b")) })
+    assert s.backup_wait_s == 3600 && s.prefs.backups.last == 0 && s.prefs.backups.next(s.minute) <= s.minute
+    let _ = hear(mut s, .Done { job: job.clone(), setup_error: .Some(installer.SetupError.NoRoom) })
+    assert s.prefs.backups.last == 0 && s.prefs.backups.next(s.minute) == NOON + 60 + 1440
+}
+
+test "a backup says what it could not save" {
+    let s = planned()
+    let _ = hear(mut s, .BackupsDone { folder: "C:\\b", count: 1, in_use: ["db"], failed: ["odd"] })
+    assert s.toasts.any({ t => t.is_error && t.text.contains("odd") }) && s.toasts.any({ t => !t.is_error && t.text.contains("db") })
+    let none = planned()
+    let _ = hear(mut none, .BackupsDone { folder: "C:\\b", count: 0, in_use: [], failed: ["odd"] })
+    assert none.toasts.len() == 1 && none.prefs.backups.last == 0
+}
+
+test "Docker is not stopped in the middle of a backup, and quitting takes a second try" {
+    for stop in [true, false] {
+        let s = planned()
+        s.prefs.stop_on_quit = stop
+        let _ = tell(mut s, .BackUpNow)
+        let _ = tell(mut s, .Power(.Stop))
+        assert s.docker_status is .Up && s.toasts.len() == 1
+        let _ = tell(mut s, .HideToast(s.toasts[0].id))
+        let _ = tell(mut s, .MenuPicked(.Quit))
+        assert !s.closed && s.toasts.len() == 1
+        let _ = tell(mut s, .MenuPicked(.Quit))
+        assert s.closed
+    }
+}
+
+test "what is chosen about the backups is remembered" {
+    let s = planned()
+    let _ = tell(mut s, .BackUpVolume { name: "cache", on: false })
+    let _ = hear(mut s, .BackupFolderPicked("D:\\copies"))
+    assert read_prefs(s.prefs.to_json()).backups == s.prefs.backups && s.backup_folder() == "D:\\copies" && s.prefs.backups.left_out == ["cache"]
+    let _ = tell(mut s, .BackUpVolume { name: "cache", on: true })
+    assert s.prefs.backups.left_out.is_empty()
+    assert read_prefs("{}").backups == BackupPlan {} && read_prefs("{\"backups\":{\"on\":true,\"hour\":40,\"keep\":0,\"every_days\":3}}").backups == BackupPlan { on: true, hour: 16, keep: 1 }
+}
+
+test "only volumes with a name whose data is in the engine are saved" {
+    let body = "{\"Volumes\":[{\"Name\":\"a\",\"Driver\":\"local\",\"Options\":null},{\"Name\":\"b\",\"Driver\":\"local\",\"Options\":{}},{\"Name\":\"c\",\"Driver\":\"local\",\"Options\":{\"type\":\"nfs\"}},{\"Name\":\"d\",\"Driver\":\"other\"},{\"Name\":\"4bfbdf521c338da05b4ce3a91cbabf6a5f5600ae70dcb35ff196ac3e8ee64651\"}]}"
+    let all = read_volumes(std.bytes.of_str(body), 0)?
+    assert all.len() == 5 && [x.name.clone() for x in all if x.can_be_saved()] == ["a", "b"]
+}
+
+test "only the oldest scheduled copies of that same volume are deleted" {
+    let files = ["db 2026-12-27 13.00.tar.gz", "db 2026-12-29 13.00.tar.gz", "db 2026-12-28 13.00.tar.gz", "db 2026-12-01.tar.gz", "db.tar.gz", "db 2026-12-01 13.00.tar.gz.part", "db x 2026-12-01 13.00.tar.gz", "DB 2026-12-01 13.00.tar.gz", "notes.txt"]
+    let kept: Vec<str> = [f.clone() for f in files]
+    assert installer.copies_to_drop(kept, "db", 2) == ["db 2026-12-01 13.00.tar.gz.part", "db 2026-12-27 13.00.tar.gz"]
+    assert installer.copies_to_drop(kept, "db", 3).len() == 1 && installer.copies_to_drop([], "db", 1).is_empty()
+}

@@ -91,6 +91,7 @@ fn usage_chips(s: State, all: str, p: look.Palette, mut v: ui.View<Msg>) {
 }
 
 fn library_row_colors(on: bool, p: look.Palette) -> RowColors {
+    if p.glass { return RowColors { bg: p.accent.with_alpha(if on { 0.05 } else { 0.0 }), hovered: look.faded(p.hover, 0.7) } }
     let bg = if on { ui.Color.over_srgb(p.panel, p.accent, 0.07) } else { p.panel }
     RowColors { bg, hovered: ui.Color.over_srgb(bg, p.raised, 0.6) }
 }
@@ -107,6 +108,6 @@ fn row_checkbox(s: State, id: str, name: str, used: bool, p: look.Palette, mut v
 fn delete_button(s: State, id: str, name: str, free: bool, move target: Target, p: look.Palette, mut v: ui.View<Msg>) {
     v.row("actions", ui.Box { w: .Fixed(ROW_BUTTON), h: .Fixed(ROW_BUTTON), align: .Center, justify: .Center }) { mut v =>
         if s.busy_with(id).is_some() { ui.kit.spinner(mut v, "busy", 12.0, p.accent); return }
-        look.icon_button(mut v, "delete", s.t("Borrar $name", "Delete $name"), look.ICON_DELETE, ROW_BUTTON, if free { p.muted } else { p.neutral.with_alpha(0.7) }, p, .ConfirmDelete(target.clone()))
+        look.icon_button(mut v, "delete", s.t("Borrar $name", "Delete $name"), look.ICON_DELETE, ROW_BUTTON, if free { p.muted } else { look.faded(p.neutral, 0.7) }, p, .ConfirmDelete(target.clone()))
     }
 }

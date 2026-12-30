@@ -1,0 +1,71 @@
+/// The liquid glass appearance: clear surfaces with a bright edge over a background of soft lights.
+///
+/// - It is the palette of any scheme and tone with see-through surfaces, so views only ask for colors and pass
+///   their styles through `glazed`, which does nothing without glass.
+/// - Windows blurs what is behind the window. Where it cannot, `is_backed` is false and the background is
+///   opaque, or the desktop would be seen sharp behind the text.
+/// - The clear tone has no lights and hardly any tint, so that all its color is what is behind.
+/// - The UI engine does not blur what is inside the window. That is why what floats over other things is opaque:
+///   behind frosted glass they would be a flat color anyway.
+/// - Parts are small on dark because light is blended in linear space.
+/// - The lights are bells added up at the corners of a mesh of triangles, which the UI engine fills in between.
+///   Two triangles that meet over the center of a pixel leave it unpainted, so the mesh is a bit off them.
+namespace runbay.look
+
+const GLASS_SHEET: ui.GlassRim = ui.GlassRim { width: 1.0, glow_spread: 5.0, glow: 0.05, prism: 0.5, sheen: 0.7, corner: 0.6, wash: 0.0 }
+const GLASS_PILL: ui.GlassRim = ui.GlassRim { width: 1.0, glow_spread: 4.0, glow: 0.05, prism: 0.4, sheen: 0.8, corner: 0.6, wash: 0.0 }
+
+pub fn glazed(st: ui.Style, p: Palette) -> ui.Style { if p.glass { ui.Style { glass: .Surface, glass_rim: .Some(GLASS_SHEET), ..st } } else { st.clone() } }
+
+pub fn glassy(p: Palette, is_backed: bool) -> Palette {
+    let (white, black) = (opaque(0xffffff), opaque(0x000000))
+    let back: f32 = if !is_backed { 1.0 } else if p.is_clear { if p.light { 0.25 } else { 0.48 } } else if p.light { 0.4 } else { 0.58 }
+    if p.light {
+        return Palette {
+            glass: true, bg: p.bg.with_alpha(back), side: white.with_alpha(0.22), panel: white.with_alpha(0.52), raised: white.with_alpha(0.62), line: black.with_alpha(0.16), rim: white.with_alpha(0.95)
+            muted: ui.Color.over_srgb(p.muted, p.text, 0.65), floating: ui.Color.over_srgb(p.solid, p.accent, 0.04), nav: p.accent_wash.with_alpha(0.4), primary: p.accent, primary_ink: white, neutral: black.with_alpha(0.5), ..p
+        }
+    }
+    Palette {
+        glass: true, bg: p.deep.with_alpha(back), side: black.with_alpha(0.18), panel: white.with_alpha(0.01), raised: white.with_alpha(0.04), line: white.with_alpha(0.05), rim: white.with_alpha(0.11)
+        muted: ui.Color.over_srgb(p.muted, p.text, 0.8), floating: ui.Color.over_srgb(p.solid, p.accent, 0.07), nav: p.accent.with_alpha(0.13), primary: p.accent, primary_ink: p.deep, neutral: white.with_alpha(0.2), ..p
+    }
+}
+
+pub fn lights<Msg>(mut v: ui.View<Msg>, size: ui.Size, p: Palette) {
+    if !p.glass || p.is_clear { return }
+    let side = std.f32.ceil(std.num.max(size.w / (MESH_COLUMNS * 2).to_f32(), size.h / MESH_ROWS.to_f32()) / 4.0) * 4.0
+    for half in 0..2u64 {
+        v.canvas_static(if half == 0 { "lights" } else { "more_lights" }, size) { mut c =>
+            for col in half * MESH_COLUMNS..(half + 1) * MESH_COLUMNS { for row in 0..MESH_ROWS { light_cell(mut c, size, col.to_f32() * side, row.to_f32() * side, side, p) } }
+        }
+        v.decorative()
+    }
+}
+
+const MESH_COLUMNS: u64 = 8
+const MESH_ROWS: u64 = 8
+const MESH_OFFSET: f32 = 0.0173
+
+const LIGHTS: [(f32, f32, f32, f32, f32); 5] = [(0.02, 0.0, 0.19, 0.0, 1.1), (1.0, 0.98, 0.23, 1.0, 1.1), (0.74, -0.05, 0.13, 0.5, 0.7), (0.34, 1.05, 0.14, 0.1, 0.7), (0.56, 0.42, 0.11, 0.8, 0.2)]
+
+priv fn light_cell(mut c: ui.canvas.Ctx, size: ui.Size, x: f32, y: f32, side: f32, p: Palette) {
+    let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    let (l, r, t, b) = (x + MESH_OFFSET, x + side + MESH_OFFSET, y, y + side)
+    let (one, two) = (light_at(size, x, y, p), light_at(size, x + side, y + side, p))
+    c.tri(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(r, t), ui.canvas.Pt.new(r, b), one, light_at(size, x + side, y, p), two, sharp)
+    c.tri(ui.canvas.Pt.new(l, t), ui.canvas.Pt.new(r, b), ui.canvas.Pt.new(l, b), one, two, light_at(size, x, y + side, p), sharp)
+}
+
+priv fn light_at(size: ui.Size, x: f32, y: f32, p: Palette) -> ui.Color {
+    let far = std.num.max(size.w, size.h)
+    let (sum, second): (f32, f32) = (0.0, 0.0)
+    for (cx, cy, wide, hue, strength) in LIGHTS {
+        let (dx, dy) = ((x - cx * size.w) / far / wide, (y - cy * size.h) / far / wide)
+        let one = strength * (-0.5 * (dx * dx + dy * dy)).exp()
+        sum += one
+        second += one * hue
+    }
+    let (a, b, k) = (p.accent_wash, p.second_wash, if sum > 0.0 { second / sum } else { 0.0 })
+    ui.Color { r: a.r + (b.r - a.r) * k, g: a.g + (b.g - a.g) * k, b: a.b + (b.b - a.b) * k, a: sum * (if p.light { 0.34 } else { 0.10 }) }
+}

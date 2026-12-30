@@ -2,8 +2,8 @@
 ///
 /// - `service` is the Compose service, or the container name if it was not created by Compose; `project` is
 ///   empty in that case. A paused container still takes memory and can be stopped, so it counts as active.
-/// - CPU comes from comparing two samples; 100 is one whole core. As in `docker stats`, file cache that can be
-///   dropped does not count as memory.
+/// - CPU comes from comparing two samples; 100 is every core busy, unlike `docker stats`, where it is one core.
+///   As there, file cache that can be dropped does not count as memory.
 /// - Docker lists each published port twice, for IPv4 and IPv6, and writes year 1 as the start time of a
 ///   container that has never been started.
 /// - Logs of several containers are asked for with their times and merged by them. A line without one follows
@@ -165,7 +165,6 @@ pub struct Sample {
     pub id: str
     pub cpu_ns: u64
     pub system_ns: u64
-    pub cpus: u64
     pub mem: u64
     pub mem_limit: u64
 }
@@ -177,7 +176,6 @@ priv struct RawCpuUsage { total_usage: u64 }
 priv struct RawCpu {
     cpu_usage: RawCpuUsage
     system_cpu_usage: Option<u64>
-    online_cpus: Option<u64>
 }
 
 @derive(Copy, std.Json)
@@ -202,14 +200,14 @@ pub fn read_sample(id: str, body: [u8]) -> Sample fails { std.json.Bad } {
     let cache = if raw.memory_stats.stats is .Some(d) { d.inactive_file ?? 0 } else { 0 }
     Sample {
         id: id.clone(), cpu_ns: raw.cpu_stats.cpu_usage.total_usage, system_ns: raw.cpu_stats.system_cpu_usage ?? 0
-        cpus: raw.cpu_stats.online_cpus ?? 1, mem: if cache < used { used - cache } else { used }, mem_limit: raw.memory_stats.limit ?? 0
+        mem: if cache < used { used - cache } else { used }, mem_limit: raw.memory_stats.limit ?? 0
     }
 }
 
 pub fn cpu_between(old: Sample, new: Sample) -> f32 {
     if new.cpu_ns <= old.cpu_ns || new.system_ns <= old.system_ns { return 0.0 }
     let share = (new.cpu_ns - old.cpu_ns).to_f64() / (new.system_ns - old.system_ns).to_f64()
-    (share * new.cpus.to_f64() * 100.0).to_f32()
+    std.num.min((share * 100.0).to_f32(), 100.0)
 }
 
 pub fn read_logs(body: [u8], raw_stream: bool) -> Vec<str> {
@@ -340,6 +338,10 @@ pub fn size_text(bytes: u64) -> str {
 }
 
 pub fn cpu_text(percent: f32) -> str {
+    if percent < 1.0 {
+        let hundredths = (percent * 100.0 + 0.5).to_u64()
+        return "${hundredths / 100}.${hundredths / 10 % 10}${hundredths % 10} %"
+    }
     let tenths = (percent * 10.0 + 0.5).to_u64()
     if tenths >= 1000 { return "${tenths / 10} %" }
     "${tenths / 10}.${tenths % 10} %"
