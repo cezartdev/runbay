@@ -37,6 +37,7 @@ pub enum DockerStatus {
 pub enum Power { Start, Stop, Restart }
 
 pub const HISTORY_LEN: u64 = 60
+pub const SAMPLE_S: u64 = 2
 
 @derive(Copy, Eq, Show)
 pub enum Page { Containers, Images, Volumes, Builds, Settings }
@@ -47,7 +48,7 @@ pub const LIST_PAGES: [Page; 4] = [.Containers, .Images, .Volumes, .Builds]
 pub enum Tab { Logs, Inspect, Mounts, Stats }
 
 @derive(Copy, Eq, Show)
-pub enum SettingsTopic { General, Look, Language, Docker, Backups, About }
+pub enum SettingsTopic { General, Look, Language, Docker, Backups, Shortcuts, About }
 
 @derive(Copy, Eq, Show)
 pub enum UsageFilter { All, Used, Unused }
@@ -695,7 +696,7 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>, mut effects: 
             if s.docker_status != .Up { return }
             if s.prefs.check_updates && s.uses_own_engine() && s.setup_job.is_none() { if s.engine_check_in_s > 0 { s.engine_check_in_s -= 1 } else { find_engine_update(mut s, mut effects) } }
             if s.ticks % 10 == 0 { refresh_containers(mut s, mut effects) }
-            if s.ticks % 2 == 0 && !s.samples_requested {
+            if s.ticks % SAMPLE_S == 0 && !s.samples_requested {
                 let ids = [c.id.clone() for c in s.containers if c.is_active()]
                 if ids.is_empty() { record_usage(mut s) } else { s.samples_requested = true; effects.push(.Ask(.Samples(ids))) }
             }

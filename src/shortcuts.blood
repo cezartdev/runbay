@@ -1,0 +1,68 @@
+/// The "Shortcuts" topic of the settings: every key the window listens to, drawn as keys.
+///
+/// The keys themselves are set where they act: `view.blood`, `table.blood`, `logs.blood` and the dialogs of
+/// `theme.blood`. The tests press the ones that open a page and compare them with this list.
+namespace runbay
+
+const SHORTCUT_ROW: f32 = 44.0
+const KEY_H: f32 = 24.0
+const KEY_LEAST_W: f32 = 26.0
+
+pub struct Shortcut { pub keys: Vec<str>, pub what: str }
+
+pub fn page_shortcuts(s: State) -> Vec<Shortcut> {
+    let all: Vec<Shortcut> = []
+    for page in LIST_PAGES { all.push(Shortcut { keys: ["Ctrl", "${page_index(page) + 1}"], what: page_name(s, page) }) }
+    all.push(Shortcut { keys: ["Ctrl", ","], what: page_name(s, .Settings) })
+    all
+}
+
+pub fn action_shortcuts(s: State) -> Vec<Shortcut> {
+    let all: Vec<Shortcut> = []
+    all.push(Shortcut { keys: ["Ctrl", "F"], what: s.t("Buscar en la lista", "Search in the list") })
+    all.push(Shortcut { keys: ["F5"], what: s.t("Actualizar los datos", "Refresh the data") })
+    all.push(Shortcut { keys: ["Esc"], what: s.t("Cerrar el diálogo, volver a la lista o quitar la selección", "Close the dialog, go back to the list or clear the selection") })
+    all
+}
+
+pub fn scroll_shortcuts(s: State) -> Vec<Shortcut> {
+    let all: Vec<Shortcut> = []
+    all.push(Shortcut { keys: [s.t("Re Pág", "PgUp")], what: s.t("Una pantalla hacia arriba", "One screen up") })
+    all.push(Shortcut { keys: [s.t("Av Pág", "PgDn")], what: s.t("Una pantalla hacia abajo", "One screen down") })
+    all.push(Shortcut { keys: [s.t("Inicio", "Home")], what: s.t("Al principio", "To the start") })
+    all.push(Shortcut { keys: [s.t("Fin", "End")], what: s.t("Al final", "To the end") })
+    all
+}
+
+fn shortcuts_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    section_heading(mut v, "pages", s.t("Ir a", "Go to"), p)
+    shortcut_list(mut v, "page_keys", page_shortcuts(s), w, p)
+    section_gap(mut v, "after_pages")
+    section_heading(mut v, "actions", s.t("En la ventana", "In the window"), p)
+    shortcut_list(mut v, "action_keys", action_shortcuts(s), w, p)
+    section_gap(mut v, "after_actions")
+    section_heading(mut v, "scroll", s.t("En las tablas y los logs", "In tables and logs"), p)
+    shortcut_list(mut v, "scroll_keys", scroll_shortcuts(s), w, p)
+}
+
+priv fn shortcut_list(mut v: ui.View<Msg>, key: str, all: Vec<Shortcut>, w: f32, p: look.Palette) {
+    v.col(key, ui.Box { w: .Fixed(w), style: row_style(mut v, false, p), pad: ui.Insets.xy(16.0, 4.0) }) { mut v =>
+        for i in 0..all.len() {
+            if i > 0 { v.rect("rule$i", ui.Box { h: .Fixed(1.0), style: v.style(ui.Style { bg: .Some(p.line) }) }); v.decorative() }
+            v.row("row$i", ui.Box { h: .Fixed(SHORTCUT_ROW), gap: 4.0, align: .Center }) { mut v =>
+                look.fitted_text(mut v, "what", all[i].what, 13.0, ui.FACE_REGULAR, p.text, w - 200.0)
+                v.space()
+                for k in 0..all[i].keys.len() {
+                    if k > 0 { look.plain_text(mut v, "plus$k", "+", 12.0, ui.FACE_REGULAR, p.muted) }
+                    key_cap(mut v, "key$k", all[i].keys[k], p)
+                }
+            }
+        }
+    }
+}
+
+priv fn key_cap(mut v: ui.View<Msg>, key: str, text: str, p: look.Palette) {
+    let w = std.num.max(std.f32.ceil(v.measure_text(text, ui.Font.sized(12.0, ui.FACE_MEDIUM))) + 14.0, KEY_LEAST_W)
+    let st = ui.Style { bg: .Some(p.raised), radius: 6.0, border_w: 1.0, border: .Some(p.rim), shadow_blur: 0.0, shadow_dy: 1.0, shadow_alpha: if p.light { 0.18 } else { 0.5 } }
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(KEY_H), align: .Center, justify: .Center, style: v.style(st) }) { mut v => look.plain_text(mut v, "text", text, 12.0, ui.FACE_MEDIUM, p.text) }
+}

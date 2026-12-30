@@ -904,7 +904,7 @@ test "the buttons for several fit the smallest window in both languages" {
 
 test "every settings topic is drawn and its options respond" {
     for lang in [Lang.Es, .En] {
-        for topic in [SettingsTopic.General, .Look, .Language, .Docker, .Backups, .About] {
+        for topic in [SettingsTopic.General, .Look, .Language, .Docker, .Backups, .Shortcuts, .About] {
             for link in [DockerStatus.Up, .Down] {
                 let s = state()
                 s.page = .Settings
@@ -1288,14 +1288,10 @@ test "the icon menu offers what Docker allows, and each option does its job" {
     }
 }
 
-test "the mouse over a chart points at the nearest sample, and at nothing where there is none" {
+test "the mouse over a chart points at the nearest spot, whose time is known even before the first sample" {
     let r = ui.Rect.new(2.0, 60.0, 590.0, 100.0)
-    assert nearest_sample(0.0, r, HISTORY_LEN) == .Some(0)
-    assert nearest_sample(9999.0, r, HISTORY_LEN) == .Some(HISTORY_LEN - 1)
-    assert nearest_sample(2.0 + 13.0, r, HISTORY_LEN) == .Some(1)
-    assert nearest_sample(300.0, r, 3) == .None
-    assert nearest_sample(592.0, r, 3) == .Some(2)
-    assert nearest_sample(592.0, r, 0) == .None
+    assert nearest_spot(0.0, r) == 0 && nearest_spot(2.0 + 13.0, r) == 1 && nearest_spot(9999.0, r) == HISTORY_LEN - 1
+    assert seconds_before(100, 40) == 60 && seconds_before(10, 20) == 86390
     assert clock_text(23 * 3600 + 5 * 60 + 9) == "23:05:09"
 }
 
@@ -1317,6 +1313,36 @@ test "a chart bubble appears with the mouse and leaves with it" {
     redraw(mut w, s)
     assert s.chart_hover == .None
     assert w.rect_of(bubble) == .None
+}
+
+test "a chart that is not full yet also answers to the mouse at its start" {
+    let s = state()
+    s.prefs.charts = true
+    let card = page_id(.Containers).child("cards").child("cpu")
+    for n in [0u64, 1, 3, HISTORY_LEN] {
+        s.history = [TotalUsage { cpu: 1.5, mem: 2000000, at: 60 + i * SAMPLE_S } for i in 0..n]
+        s.chart_hover = .None
+        let w = scene(s, 1400.0, 840.0)
+        let .Some(r) = w.rect_of(card) else { assert false; return }
+        w.input_with(mut s, .Move { x: r.x + 4.0, y: r.y + 80.0 }, draw_main, on_msg)
+        redraw(mut w, s)
+        assert (w.rect_of(card.child("bubble").child("box")) is .Some(_)) == (n > 0)
+        assert (w.rect_of(card.child("blank")) is .Some(_)) == (n < HISTORY_LEN)
+    }
+}
+
+test "the keys that open a page are the ones on the list of shortcuts" {
+    let s = library()
+    let all = page_shortcuts(s)
+    let pages = [Page.Containers, .Images, .Volumes, .Builds, .Settings]
+    let typed: Vec<u32> = ['1', '2', '3', '4', ',']
+    assert all.len() == pages.len() && [x.keys[1].clone() for x in all] == ["1", "2", "3", "4", ","]
+    for i in 0..pages.len() {
+        s.page = if i == 0 { .Images } else { .Containers }
+        let w = scene(s, W, H)
+        w.input_with(mut s, .Key { key: .Char { ch: typed[i] }, mods: ui.Mods { cmd: true } }, draw_main, on_msg)
+        assert s.page == pages[i] && all[i].what == page_name(s, pages[i])
+    }
 }
 
 test "the logo takes the color of the tone and keeps its white and its edges" {
@@ -1767,6 +1793,8 @@ test "without WSL the button installs it, and the engine goes on after a restart
 
 priv fn dialog_button(name: str, button: str) -> ui.Id { ui.key("root").child(name).child("center").child("middle").child("panel").child("actions").child(button) }
 
+priv fn topic_dot(t: SettingsTopic) -> ui.Id { page_id(.Settings).child("body").child("topics").child(t.key()).child("mark").child("news").child("dot") }
+
 test "the engine's new packages are looked for, told and installed after asking" {
     let s = library_with_engine()
     s.page = .Settings
@@ -1784,6 +1812,8 @@ test "the engine's new packages are looked for, told and installed after asking"
     let _ = got(mut s, .EnginePackages(.Some([installer.Package { name: "runc", from: "1.4.5-r0", to: "1.6.1-r0" }])))
     assert s.can_update_engine() && engine_update_text(s).contains("runc 1.4.5 → 1.6.1")
     let w = scene(s, 1300.0, 2000.0)
+    assert w.rect_of(topic_dot(.Docker)) is .Some(_) && w.rect_of(topic_dot(.General)) is .None
+    assert w.rect_of(form_id(.Docker).child("packages").child("dot")) is .Some(_)
     assert click(mut w, mut s, form_id(.Docker).child("packages_row").child("update"))
     assert s.confirming_engine_update && s.setup_job is .None
     redraw(mut w, s)
@@ -1794,6 +1824,7 @@ test "the engine's new packages are looked for, told and installed after asking"
     let _ = send(mut s, .UpdateEngine)
     let _ = got(mut s, .Done { job: .UpgradeEngine, setup_error: .None })
     assert s.engine_update is .Current && !last_news(s).is_empty() && s.docker_status is .Starting
+    assert scene(s, 1300.0, 2000.0).rect_of(topic_dot(.Docker)) is .None
 }
 
 test "cleaning up deletes only what was ticked and offers to compact" {
