@@ -180,10 +180,12 @@ fn sidebar(s: State, w: f32, open: f32, p: look.Palette, mut v: ui.View<Msg>) {
                 v.decorative()
             }
             nav_item(mut v, "settings", look.ICON_SETTINGS, page_name(s, .Settings), here, open, p, .ShowPage(.Settings))
-            if s.can_update_engine() { v.col("news", ui.Box { w: .Hug, pad: ui.Insets { left: 25.0, top: 8.0 } }) { mut v => look.dot(mut v, "dot", NEWS_DOT, p.accent) } }
+            if s.can_update_engine() { v.col("news", ui.Box { w: .Hug, pad: ui.Insets { left: 25.0, top: 8.0 } }) { mut v => news_dot(mut v, p) } }
         }
     }
 }
+
+fn news_dot(mut v: ui.View<Msg>, p: look.Palette) { look.dot(mut v, "dot", NEWS_DOT, p.accent) }
 
 fn nav_item(mut v: ui.View<Msg>, key: str, icon: str, label: str, on: bool, open: f32, p: look.Palette, move msg: Msg) {
     let st = v.style(ui.Style { bg: .Some(p.side.with_alpha(0.0)), hover_bg: .Some(look.faded(p.hover, if on { 0.0 } else { 1.0 })), radius: 10.0, transition: .Snap })
@@ -239,7 +241,7 @@ fn nav_tip(s: State, p: look.Palette, mut v: ui.View<Msg>) {
         if v.is_hovered(side.child("pages").child("items").child(page.key())) { name = page_name(s, page); keys = "Ctrl ${page_index(page) + 1}"; y = TITLE_BAR_H + NAV_TOP + page_index(page).to_f32() * NAV_STEP }
     }
     let low = v.vp().h - STATUS_BAR_H - NAV_PAD - NAV_ROW
-    if v.is_hovered(side.child("last").child("settings")) { name = page_name(s, .Settings); keys = "Ctrl ,"; y = low }
+    if v.is_hovered(side.child("last").child("settings")) { name = if s.can_update_engine() { s.t("Configuración: hay una actualización del motor", "Settings: there is an engine update") } else { page_name(s, .Settings) }; keys = "Ctrl ,"; y = low }
     if name.is_empty() { return }
     let st = v.style(ui.Style { overlay: true, blocks_input: false })
     v.col("tip", ui.Box { w: .Hug, pad: ui.Insets { left: SIDEBAR_THIN_W + 4.0, top: y + (NAV_ROW - look.TOOLTIP_H) / 2.0 }, style: st }) { mut v =>

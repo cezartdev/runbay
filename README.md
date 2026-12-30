@@ -72,7 +72,7 @@ The engine is a separate process (`runbay-engine.exe`) and it stops when you qui
 
 ## Keeping the engine up to date
 
-The Docker and the Linux of Runbay's engine have their own updates, apart from the app's. While the engine is running, Runbay looks once a day for new packages in Alpine Linux and, when there are some, puts a dot on "Settings". "Settings › Docker" lists them, and "Update the engine…" installs them after asking. Docker is stopped for less than a minute, and the containers that were running have to be started again afterwards.
+The Docker and the Linux of Runbay's engine have their own updates, apart from the app's. While the engine is running, Runbay looks once a day for new packages in Alpine Linux and, when there are some, puts a dot on "Settings", on its "Docker" topic and next to "Engine updates". There they are listed, and "Update the engine…" installs them after asking. Docker is stopped for less than a minute, and the containers that were running have to be started again afterwards.
 
 Before touching anything, a copy of the engine's programs is kept. If the update does not finish, or Docker does not start with it or does not show the same containers as before, the copy is put back and Docker starts with the version it had. Images, containers and volumes are not part of what is updated.
 
@@ -125,11 +125,14 @@ When the window or the panel is closed, the app stays open with an icon next to 
 | Language | Same as Windows, Spanish or English. English if Windows is not in Spanish |
 | Docker | Choose the engine; start, restart or stop it; stop it when it is not used; update it; tune WSL; compact its disk; bring what Docker Desktop has, uninstall it, or use it without its interface |
 | Backups | Back up the volumes on a schedule: how often, when, how many copies, where and which volumes; back up now or restore |
+| Shortcuts | The keys that Runbay listens to |
 | About | Version, whether to tell you when there is a new one, author, links to the code and to the releases, the log, and the license |
 
 Changes apply at once and are saved in `%APPDATA%\Runbay\settings.json`, along with whether the sidebar is folded, the charts are expanded and the panel is pinned, the panel's position, and the order and widths of the tables. Opening on sign-in is registered in `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, and opening once after the restart that WSL needs, in `RunOnce`, beside it.
 
 ## Shortcuts
+
+They are also listed in "Settings › Shortcuts".
 
 | Key | Action |
 | --- | --- |
@@ -187,6 +190,7 @@ Each file starts with a comment about what it does and why; there are no others.
 | `src/engine_update.blood`, `src/cleanup.blood` | Updating the engine, or going back if it does not start; and deleting unused images and the build cache |
 | `src/journal.blood` | The log |
 | `src/backup.blood` | Exporting and restoring volumes, and compacting the engine's disk |
+| `src/shortcuts.blood` | The list of keyboard shortcuts |
 | `src/schedule.blood` | When a scheduled backup is due, and its settings |
 | `src/native.blood` | Windows' file and folder dialogs, its request for an administrator and its virtual disks |
 | `src/farewell.blood` | Compares Docker Desktop with Runbay's engine and uninstalls it |

@@ -3,6 +3,8 @@
 /// - The curve goes through every sample without inventing peaks between them: slopes follow Fritsch and
 ///   Butland, zero wherever the direction changes.
 /// - `min_peak` is the smallest top of the axis, so the noise of an idle container does not look like a spike.
+/// - Samples come in from the right. Until they fill the chart, what is left of the first one is a faint line,
+///   and the mouse over it tells the time and that nothing was measured then.
 /// - The UI engine allows 128 triangles and 256 strokes per canvas and cuts edges almost hard. That is why
 ///   the curve is split over several canvases and drawn as stacked strokes, from the widest and faintest to
 ///   the narrowest. Only `ROUND_CAPPED_STROKE` has round caps; on the others they would show where they overlap.
@@ -19,17 +21,18 @@ fn load_card(s: State, mut v: ui.View<Msg>, key: str, label: str, value: str, of
     let left = std.f32.floor(w * 0.46 * (1.0 - grow) + 2.0 * grow)
     let top = std.f32.floor(14.0 + 46.0 * grow)
     let r = ui.Rect.new(left, top, w - left - 2.0, std.f32.floor(h) - top - 7.0)
-    let seen: Option<u64> = if s.chart_hover is .Some(q) && q.mem == mem { nearest_sample(q.x, r, points.len()) } else { .None }
+    let blank = HISTORY_LEN - std.num.min(points.len(), HISTORY_LEN)
+    let seen: Option<u64> = if s.chart_hover is .Some(q) && q.mem == mem && !points.is_empty() { .Some(nearest_spot(q.x, r)) } else { .None }
     v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(h), style: st }) { mut v =>
         let dots = draw_curve(mut v, line, min_peak, ui.Size { w, h }, r, ink, wash, p.light)
         v.describe_image("$label: $value $of")
         let (title, text, tail) = (label.clone(), value.clone(), of.clone())
         if seen is .Some(i) {
-            let one = points[i]
-            let dot = dots[HISTORY_LEN - points.len() + i]
-            let was = if mem { size_text(one.mem) } else { cpu_text(one.cpu) }
-            hover_marker(mut v, dot, ui.Size { w, h }, r, ink, p)
-            if grow > 0.5 { hover_bubble(mut v, dot, w, clock_text(one.at), was, ink, p) } else { title = clock_text(one.at); text = was; tail = "" }
+            let was = if i < blank { s.t("Sin datos", "No data") } else if mem { size_text(points[i - blank].mem) } else { cpu_text(points[i - blank].cpu) }
+            let time = clock_text(if i < blank { seconds_before(points[0].at, (blank - i) * SAMPLE_S) } else { points[i - blank].at })
+            let color = if i < blank { p.muted } else { ink }
+            hover_marker(mut v, dots[i], ui.Size { w, h }, r, color, p)
+            if grow > 0.5 { hover_bubble(mut v, dots[i], w, time, was, color, p) } else { title = time; text = was; tail = "" }
         }
         v.col("text", ui.Box { gap: 1.0, pad: ui.Insets.xy(16.0, 11.0) }) { mut v =>
             look.plain_text(mut v, "label", title, 12.0, ui.FACE_REGULAR, p.muted)
@@ -46,12 +49,14 @@ fn load_card(s: State, mut v: ui.View<Msg>, key: str, label: str, value: str, of
     } }
 }
 
-pub fn nearest_sample(x: f32, r: ui.Rect, n: u64) -> Option<u64> {
-    let blank = HISTORY_LEN - std.num.min(n, HISTORY_LEN)
+pub fn nearest_spot(x: f32, r: ui.Rect) -> u64 {
     let last = (HISTORY_LEN - 1).to_f32()
-    let i = std.f32.floor(std.num.max(std.num.min((x - r.x) / r.w * last, last), 0.0) + 0.5).to_u64()
-    if n == 0 || i < blank { .None } else { .Some(i - blank) }
+    std.f32.floor(std.num.max(std.num.min((x - r.x) / r.w * last, last), 0.0) + 0.5).to_u64()
 }
+
+pub fn seconds_before(at: u64, ago: u64) -> u64 { (at + DAY_S - ago % DAY_S) % DAY_S }
+
+const DAY_S: u64 = 86400
 
 pub fn clock_text(at: u64) -> str {
     "${two_digits(at / 3600)}:${two_digits(at / 60 % 60)}:${two_digits(at % 60)}"
@@ -97,6 +102,8 @@ const GAPS_PER_CANVAS: u64 = 16
 const STROKES_ON_DARK: [(f32, f32); 4] = [(3.4, 0.07), (2.5, 0.28), (1.0, 1.0), (1.7, 1.0)]
 const STROKES_ON_LIGHT: [(f32, f32); 4] = [(3.6, 0.18), (2.9, 0.5), (1.4, 1.0), (2.1, 1.0)]
 const ROUND_CAPPED_STROKE: u64 = 2
+const BLANK_STROKE: f32 = 1.5
+const BLANK_OPACITY: f32 = 0.14
 
 fn draw_curve(mut v: ui.View<Msg>, line: Vec<f32>, min_peak: f32, size: ui.Size, r: ui.Rect, ink: ui.Color, wash: ui.Color, light: bool) -> Vec<ui.canvas.Pt> {
     let top = min_peak
@@ -105,12 +112,17 @@ fn draw_curve(mut v: ui.View<Msg>, line: Vec<f32>, min_peak: f32, size: ui.Size,
     let base = r.y + r.h
     let blank = HISTORY_LEN - std.num.min(line.len(), HISTORY_LEN)
     let dots = [ui.canvas.Pt { x: r.x + i.to_f32() * step, y: if i < blank { base } else { base - std.f32.floor(line[i - blank] / top * r.h + 0.5) } } for i in 0..HISTORY_LEN]
-    let slopes = slopes_of([d.y for d in dots])
+    let slopes = slopes_of([if i < blank && blank < HISTORY_LEN { dots[blank].y } else { dots[i].y } for i in 0..HISTORY_LEN])
+    if blank > 0 {
+        let end = ui.canvas.Pt { x: dots[std.num.min(blank, HISTORY_LEN - 1)].x, y: base }
+        v.canvas_static("blank", size) { mut c => c.line(dots[0], end, ui.canvas.StrokeStyle { width: BLANK_STROKE, ink: ink.with_alpha(BLANK_OPACITY) }) }
+        v.decorative()
+    }
     let from: u64 = 0
     while from + 1 < HISTORY_LEN {
         let to = std.num.min(from + GAPS_PER_CANVAS, HISTORY_LEN - 1)
-        if to >= blank {
-            v.canvas_static("fill$from", size) { mut c => for i in from..to { fill_under_curve(mut c, dots[i], dots[i + 1], slopes[i], slopes[i + 1], base, r.h, wash) } }
+        if to > blank {
+            v.canvas_static("fill$from", size) { mut c => for i in std.num.max(from, blank)..to { fill_under_curve(mut c, dots[i], dots[i + 1], slopes[i], slopes[i + 1], base, r.h, wash) } }
             v.decorative()
         }
         from = to
@@ -121,8 +133,9 @@ fn draw_curve(mut v: ui.View<Msg>, line: Vec<f32>, min_peak: f32, size: ui.Size,
         let from: u64 = 0
         while from + 1 < HISTORY_LEN {
             let to = std.num.min(from + GAPS_PER_CANVAS, HISTORY_LEN - 1)
+            if to <= blank { from = to; continue }
             v.canvas_static("line${k}_$from", size) { mut c =>
-                for i in from..to {
+                for i in std.num.max(from, blank)..to {
                     let (a, b) = (dots[i], dots[i + 1])
                     let third = step / 3.0
                     c.cubic_bezier(a, ui.canvas.Pt { x: a.x + third, y: a.y + slopes[i] / 3.0 }, ui.canvas.Pt { x: b.x - third, y: b.y - slopes[i + 1] / 3.0 }, b, st)

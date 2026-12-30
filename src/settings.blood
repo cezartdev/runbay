@@ -7,7 +7,7 @@ const FORM_PAD: f32 = 24.0
 const FORM_MAX: f32 = 760.0
 const FORM_GAP: f32 = 12.0
 
-pub fn SettingsTopic.key(t: SettingsTopic) -> str { match t { .General => "general", .Look => "look", .Language => "language", .Docker => "docker", .Backups => "backups", .About => "about" } }
+pub fn SettingsTopic.key(t: SettingsTopic) -> str { match t { .General => "general", .Look => "look", .Language => "language", .Docker => "docker", .Backups => "backups", .Shortcuts => "shortcuts", .About => "about" } }
 
 fn topic_name(s: State, t: SettingsTopic) -> str {
     match t {
@@ -16,28 +16,34 @@ fn topic_name(s: State, t: SettingsTopic) -> str {
         .Language => s.t("Idioma", "Language")
         .Docker => "Docker"
         .Backups => s.t("Copias", "Backups")
+        .Shortcuts => s.t("Atajos", "Shortcuts")
         .About => s.t("Acerca de", "About")
     }
 }
 
-fn topic_icon(t: SettingsTopic) -> str { match t { .General => look.ICON_GENERAL, .Look => look.ICON_COLORS, .Language => look.ICON_LANGUAGE, .Docker => look.ICON_ENGINE, .Backups => look.ICON_BACKUPS, .About => look.ICON_ABOUT } }
+fn topic_icon(t: SettingsTopic) -> str { match t { .General => look.ICON_GENERAL, .Look => look.ICON_COLORS, .Language => look.ICON_LANGUAGE, .Docker => look.ICON_ENGINE, .Backups => look.ICON_BACKUPS, .Shortcuts => look.ICON_SHORTCUTS, .About => look.ICON_ABOUT } }
+
+priv fn State.has_news(s: State, t: SettingsTopic) -> bool { t is .Docker && s.can_update_engine() }
 
 fn settings_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
     page_head(mut v, page_name(s, .Settings), "", p) { mut v => v.spacer("none", .Fixed(1.0), .Fixed(1.0)) }
     v.row("body", ui.Box { h: .Fixed(h - PAGE_HEAD_H - GAP), gap: GAP }) { mut v =>
         v.col("topics", ui.Box { w: .Fixed(TOPICS_W), h: .Fill, gap: 4.0 }) { mut v =>
-            for t in [SettingsTopic.General, .Look, .Language, .Docker, .Backups, .About] {
+            for t in [SettingsTopic.General, .Look, .Language, .Docker, .Backups, .Shortcuts, .About] {
                 let on = s.topic == t
                 let fill = if p.light { p.line } else { p.raised }
                 let bg = if on { fill } else { p.bg.with_alpha(0.0) }
                 let st = v.style(ui.Style { bg: .Some(bg), hover_bg: .Some(if on { fill } else { p.hover }), radius: 10.0, transition: .Snap })
                 v.row(t.key(), ui.Box { h: .Fixed(36.0), gap: 10.0, align: .Center, pad: ui.Insets { left: 10.0 }, style: st }) { mut v =>
-                    look.glyph(mut v, "icon", topic_icon(t), 20.0, if on { p.accent } else { p.muted })
+                    v.stack("mark", ui.Box { w: .Fixed(20.0), h: .Fixed(20.0) }) { mut v =>
+                        look.glyph(mut v, "icon", topic_icon(t), 20.0, if on { p.accent } else { p.muted })
+                        if s.has_news(t) { v.col("news", ui.Box { w: .Hug, pad: ui.Insets { left: 14.0 } }) { mut v => news_dot(mut v, p) } }
+                    }
                     look.fitted_text(mut v, "label", topic_name(s, t), 13.5, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }, if on { p.text } else { p.muted }, TOPICS_W - 50.0)
                 }
                 v.on_click(.ShowTopic(t))
                 v.describe(if on { ui.SELECTED } else { 0 }, "")
-                v.describe_click_label(topic_name(s, t))
+                v.describe_click_label(if s.has_news(t) { s.t("${topic_name(s, t)}, hay una actualización", "${topic_name(s, t)}, there is an update") } else { topic_name(s, t) })
             }
         }
         let card_w = w - TOPICS_W - GAP
@@ -51,6 +57,7 @@ fn settings_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>)
                         .Language => language_form(s, form_w, p, mut v)
                         .Docker => docker_form(s, form_w, p, mut v)
                         .Backups => backups_form(s, form_w, p, mut v)
+                        .Shortcuts => shortcuts_form(s, form_w, p, mut v)
                         .About => about_form(s, form_w, p, mut v)
                     }
                 }
@@ -111,6 +118,17 @@ fn docker_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
         v.row("wsl", ui.Box { h: .Fixed(TOOLBAR_H), align: .Center }) { mut v => wsl_button(s, why is .OldWsl, p, mut v) }
     } else if !s.setup_message.is_empty() && !(own && s.setup.installed) { help_note(mut v, "news", s.setup_message, w, p) }
     section_gap(mut v, "after_engine")
+    if own && s.setup.installed {
+        v.row("packages", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            section_heading(mut v, "title", s.t("Actualización del motor", "Engine updates"), p)
+            if s.can_update_engine() { news_dot(mut v, p) }
+        }
+        help_note(mut v, "packages_text", engine_update_text(s), w, p)
+        if s.setup_job.is_none() { v.row("packages_row", ui.Box { h: .Fixed(TOOLBAR_H), align: .Center }) { mut v =>
+            if s.can_update_engine() { look.button(mut v, "update", s.t("Actualizar motor…", "Update the engine…"), .Primary, p, .ConfirmEngineUpdate) } else { look.button(mut v, "find", s.t("Buscar ahora", "Check now"), .Plain, p, .FindEngineUpdate) }
+        } }
+        section_gap(mut v, "after_packages")
+    }
     section_heading(mut v, "now", s.t("Estado", "Status"), p)
     let up = s.docker_status is .Up
     v.col("facts", ui.Box { w: .Fixed(w), style: row_style(mut v, false, p), pad: ui.Insets.xy(16.0, 8.0) }) { mut v =>
@@ -130,12 +148,6 @@ fn docker_form(s: State, w: f32, p: look.Palette, mut v: ui.View<Msg>) {
     } }
     section_gap(mut v, "after_state")
     if own && s.setup.installed {
-        section_heading(mut v, "packages", s.t("Actualización del motor", "Engine updates"), p)
-        help_note(mut v, "packages_text", engine_update_text(s), w, p)
-        if s.setup_job.is_none() { v.row("packages_row", ui.Box { h: .Fixed(TOOLBAR_H), align: .Center }) { mut v =>
-            if s.can_update_engine() { look.button(mut v, "update", s.t("Actualizar motor…", "Update the engine…"), .Primary, p, .ConfirmEngineUpdate) } else { look.button(mut v, "find", s.t("Buscar ahora", "Check now"), .Plain, p, .FindEngineUpdate) }
-        } }
-        section_gap(mut v, "after_packages")
         section_heading(mut v, "memory", s.t("Memoria", "Memory"), p)
         switch_row(
             mut v, "rest", s.t("Parar el motor cuando no se usa", "Stop the engine when it is not used")
