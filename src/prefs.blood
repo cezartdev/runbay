@@ -25,6 +25,7 @@ pub enum Source { Runbay, Desktop }
 pub struct Prefs {
     pub scheme: Scheme = .System
     pub tone: look.Tone = .Forest
+    pub glass: bool = false
     pub speech: Speech = .System
     pub open_panel: bool = false
     pub start_docker: bool = false
@@ -39,6 +40,7 @@ pub struct Prefs {
     pub pinned: bool = true
     pub panel_at: Option<sys.ScreenPoint> = .None
     pub deleted_builds: Vec<str> = []
+    pub backups: BackupPlan = BackupPlan {}
     pub grids: Vec<TableLayout> = [TableLayout {}, TableLayout { sort_by: .Age, down: true }, TableLayout {}, TableLayout { sort_by: .Age, down: true }]
 }
 
@@ -57,6 +59,7 @@ priv struct RawGrid {
 priv struct RawPrefs {
     scheme: Option<str>
     tone: Option<str>
+    glass: Option<bool>
     language: Option<str>
     open_panel: Option<bool>
     start_docker: Option<bool>
@@ -73,6 +76,7 @@ priv struct RawPrefs {
     panel_y: Option<i32>
     tables: Option<Vec<RawGrid>>
     deleted_builds: Option<Vec<str>>
+    backups: Option<RawBackups>
 }
 
 const DELETED_BUILDS_KEPT: u64 = 200
@@ -92,11 +96,11 @@ pub fn Prefs.to_json(p: Prefs) -> str {
         tables.push(RawGrid { page: page.key(), sort: .Some(g.sort_by.key()), down: .Some(g.down), widths: .Some([RawWide { column: x.col.key(), width: x.w.to_f64() } for x in g.widths]) })
     }
     std.json.encode(RawPrefs {
-        scheme: .Some(scheme.clone()), tone: .Some(p.tone.key()), language: .Some(language.clone())
+        scheme: .Some(scheme.clone()), tone: .Some(p.tone.key()), glass: .Some(p.glass), language: .Some(language.clone())
         open_panel: .Some(p.open_panel), start_docker: .Some(p.start_docker), without_desktop: .Some(p.hide_desktop_ui), engine: .Some(if p.engine is .Runbay { "runbay" } else { "desktop" }), rest: .Some(p.stop_when_idle), stop_on_quit: .Some(p.stop_on_quit), background: .Some(p.background)
         side_open: .Some(p.side_open), charts: .Some(p.charts), check_updates: .Some(p.check_updates), pinned: .Some(p.pinned)
         panel_x: if p.panel_at is .Some(at) { .Some(at.x) } else { .None }, panel_y: if p.panel_at is .Some(at) { .Some(at.y) } else { .None }
-        tables: .Some(tables), deleted_builds: .Some(p.deleted_builds.clone())
+        tables: .Some(tables), deleted_builds: .Some(p.deleted_builds.clone()), backups: .Some(p.backups.raw())
     })
 }
 
@@ -122,11 +126,11 @@ pub fn read_prefs(text: str) -> Prefs {
     Prefs {
         scheme: if scheme == "light" { .Light } else if scheme == "dark" { .Dark } else { .System }
         speech: if language == "es" { .Es } else if language == "en" { .En } else { .System }
-        tone
+        tone, glass: raw.glass ?? base.glass
         open_panel: raw.open_panel ?? base.open_panel, start_docker: raw.start_docker ?? base.start_docker, hide_desktop_ui: raw.without_desktop ?? base.hide_desktop_ui, engine: if (raw.engine.clone() ?? "") == "runbay" { .Runbay } else { .Desktop }, stop_when_idle: raw.rest ?? base.stop_when_idle, stop_on_quit: raw.stop_on_quit ?? base.stop_on_quit, background: raw.background ?? base.background
         side_open: raw.side_open ?? base.side_open, charts: raw.charts ?? base.charts, check_updates: raw.check_updates ?? base.check_updates, pinned: raw.pinned ?? base.pinned
         panel_at: if raw.panel_x is .Some(x) && raw.panel_y is .Some(y) { .Some(sys.ScreenPoint { x, y }) } else { .None }
-        deleted_builds: raw.deleted_builds.clone() ?? [], grids
+        deleted_builds: raw.deleted_builds.clone() ?? [], grids, backups: if raw.backups is .Some(b) { read_backup_plan(b) } else { BackupPlan {} }
     }
 }
 

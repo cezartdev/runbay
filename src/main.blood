@@ -123,8 +123,7 @@ priv fn is_any_window_visible(handles: Handles) -> bool needs { sys.Win32 } {
 }
 
 priv fn paint(hwnd: u64, s: State) needs { sys.Win32 } {
-    let (caption, border) = look.window_frame_colors(s.light, s.prefs.tone)
-    sys.paint_frame(hwnd, caption, border)
+    sys.paint_frame(hwnd, look.window_border(s.light, s.prefs.tone))
 }
 
 priv struct Badge { hwnd: u64 = 0, tone: look.Tone = .Forest, small: u64 = 0, big: u64 = 0 }
@@ -157,7 +156,7 @@ const SWAP_WARMUP_FRAMES: u64 = 3
 priv fn window(
     desk: DockerSession, corner: tray.TrayIcon, ui_closer: desktop.UiCloser, queries: std.sync.Channel<Query>, actions: std.sync.Channel<Action>, outcomes: std.sync.Channel<Outcome>, asks: std.sync.Channel<tray.TrayRequest>, chores: std.sync.Channel<installer.Job>, commands: std.sync.Channel<CliJob>
 ) -> u8 needs { ui.WindowHost, sys.Win32, tray.Shell, morph.Dwm, desktop.Kernel, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let s = State { prefs: load_prefs(), system_light: sys.is_light_theme(), system_lang: if sys.is_windows_in_spanish() { .Es } else { .En }, autostart: sys.autostart(), docker_host_forced: desk.docker_host_forced }
+    let s = State { prefs: load_prefs(), system_light: sys.is_light_theme(), system_lang: if sys.is_windows_in_spanish() { .Es } else { .En }, autostart: sys.autostart(), docker_host_forced: desk.docker_host_forced, home: std.sys.Env.var("USERPROFILE") ?? "", minute: sys.local_minute() }
     s.apply_prefs()
     s.panel_mode = s.prefs.open_panel
     let effects: Vec<Effect> = []
@@ -173,10 +172,11 @@ priv fn window(
     let logo_tone: Option<look.Tone> = .None
     let (main_badge, mini_badge) = (Badge {}, Badge {})
     let swap_frames: u64 = 0
-    let frame_colors = look.window_frame_colors(s.light, s.prefs.tone)
+    let border = look.window_border(s.light, s.prefs.tone)
     let edge_drag: Option<sys.EdgeDrag> = .None
     let main_just_opened = false
     let arrows = false
+    let had_glass = false
     let needs_front = false
     let menu_at = sys.ScreenPoint { x: 0, y: 0 }
     let menu_h: f32 = 0.0
@@ -191,7 +191,7 @@ priv fn window(
         let theme: ui.tokens.Theme = if s.light { .Light } else { .Dark }
         if s.has_main() {
             shell.window_with(Win.Main, sys.TITLE, ui.app.WindowSpec {
-                kind: .Standard { initial_size: ui.app.Size { w: 1400.0, h: 840.0 }, min: .Some(ui.app.Size { w: 980.0, h: 596.0 }), toolbar: .Unified {}, visible: s.swapping_windows || (s.shows_main() && handles.main.load(.Relaxed) != 0) }
+                kind: .Standard { initial_size: ui.Size { w: 1400.0, h: 840.0 }, min: .Some(ui.Size { w: 980.0, h: 596.0 }), toolbar: .Unified {}, visible: s.swapping_windows || (s.shows_main() && handles.main.load(.Relaxed) != 0) }
                 theme
                 capacity: 512
             })
@@ -200,7 +200,7 @@ priv fn window(
         }
         if s.has_mini() {
             shell.window_with(Win.Mini, sys.MINI_TITLE, ui.app.WindowSpec {
-                kind: .FloatingPanel { size: ui.app.Size { w: MINI_W, h: mini_height(s) }, focus: .Activating, visible: s.swapping_windows || (s.shows_mini() && handles.mini.load(.Relaxed) != 0) }
+                kind: .FloatingPanel { size: ui.Size { w: MINI_W, h: mini_height(s) }, focus: .Activating, visible: s.swapping_windows || (s.shows_mini() && handles.mini.load(.Relaxed) != 0) }
                 theme
                 capacity: 256
             })
@@ -208,7 +208,7 @@ priv fn window(
         }
         if s.has_menu() {
             shell.window_with(Win.Menu, sys.MENU_TITLE, ui.app.WindowSpec {
-                kind: .FloatingPanel { size: ui.app.Size { w: MENU_W, h: menu_height(s) }, focus: .Activating, visible: s.shows_menu() && handles.menu.load(.Relaxed) != 0 }
+                kind: .FloatingPanel { size: ui.Size { w: MENU_W, h: menu_height(s) }, focus: .Activating, visible: s.shows_menu() && handles.menu.load(.Relaxed) != 0 }
                 theme
                 capacity: 128
             })
@@ -250,7 +250,7 @@ priv fn window(
     }, { mut s, move msg, mut cmds =>
         if msg is .Tick {
             keep_unseen_windows(mut s, 1)
-            if (s.hidden || !is_any_window_visible(handles)) && !s.menu_open { return }
+            if (s.hidden || !is_any_window_visible(handles)) && !s.menu_open { watch_backups(mut s, mut effects); return }
             s.system_light = sys.is_light_theme()
             s.apply_prefs()
         }
@@ -261,6 +261,7 @@ priv fn window(
     }) {
         let changed = false
         s.clock = sys.time_of_day()
+        s.minute = sys.local_minute()
         ui_closer.enabled.store(if s.prefs.hide_desktop_ui && (!s.uses_own_engine() || (s.setup_job is .Some(job) && job is .Import { .. } | .CompareDesktop)) { 1 } else { 0 }, .Release)
         desk.switch_engine(s.uses_own_engine())
         while outcomes.try_recv() is .Ok(got) {
@@ -299,6 +300,18 @@ priv fn window(
             } else if sys.Win32.is_visible(popup) != 0 { sys.bring_to_front(popup) }
         }
         let shown = handles.main.load(.Relaxed)
+        if s.prefs.glass || had_glass {
+            had_glass = s.prefs.glass
+            let is_backed = true
+            let off = ui.GlassKnobs.off()
+            let knobs = if s.prefs.glass { ui.GlassKnobs { glass_opacity: 1.0, appearance: if s.light { .Light } else { .Dark }, ..off } } else { off }
+            for (win, hwnd) in [(Win.Main, shown), (Win.Mini, handles.mini.load(.Relaxed)), (Win.Menu, popup)] {
+                if hwnd == 0 { continue }
+                if !sys.set_glass(hwnd, s.prefs.glass, !(win is .Main)) { is_backed = false }
+                let _ = runner.with_window(win) { mut w => { let _ = w.set_glass(knobs) } }
+            }
+            if s.is_glass_backed != is_backed { s.is_glass_backed = is_backed; runner.invalidate_all() }
+        }
         if main_just_opened {
             main_just_opened = false
             if !s.swapping_windows && main_placement is .Some(place) { sys.restore(shown, place) }
@@ -339,9 +352,9 @@ priv fn window(
             runner.invalidate_all()
         }
         let mini = handles.mini.load(.Relaxed)
-        let wanted = look.window_frame_colors(s.light, s.prefs.tone)
-        if frame_colors != wanted {
-            frame_colors = wanted
+        let wanted = look.window_border(s.light, s.prefs.tone)
+        if border != wanted {
+            border = wanted
             if mini != 0 { paint(mini, s) }
             if popup != 0 { paint(popup, s) }
         }
@@ -364,7 +377,7 @@ priv fn window(
             if swap_frames > SWAP_WARMUP_FRAMES {
                 swap_frames = 0
                 if s.panel_mode { main_placement = sys.placement(big) }
-                morph.swap_windows(old, next, wanted.1)
+                morph.swap_windows(old, next, wanted, s.prefs.glass && s.is_glass_backed)
                 s.swapping_windows = false
             }
             runner.invalidate_all()

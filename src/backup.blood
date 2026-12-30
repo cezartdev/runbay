@@ -7,6 +7,11 @@
 ///   every `KEEP_AWAKE_POLLS` so that it goes on.
 /// - The disk of a WSL distro grows but never shrinks. To compact it the engine is stopped and WSL shut down,
 ///   which would close any other distro, so it is not done while there is one open.
+/// - Scheduled copies have a folder for each volume and carry the date and the time. Only files named that way,
+///   for that same volume, are ever deleted to make room for newer ones, and only after one has been saved. What
+///   is left of a copy that was cut short goes too.
+/// - Windows does not tell capitals apart, so of two volumes that only differ in them the second is not saved
+///   by a scheduled copy, which says so, instead of taking the place of the first.
 /// - The date in the name of a file is left out of the name proposed when restoring it.
 namespace runbay.installer
 
@@ -35,6 +40,14 @@ fn is_date(text: str) -> bool {
     true
 }
 
+const DATED: u64 = 16
+
+fn is_stamp(text: str) -> bool {
+    if text.len() != DATED || !is_date(text[0..10]) || text.byte(10) != ' ' || text.byte(13) != '.' { return false }
+    for i in [11u64, 12, 14, 15] { if text.byte(i) < '0' || text.byte(i) > '9' { return false } }
+    true
+}
+
 fn file_name(path: str) -> str {
     let parts = path.split("\\")
     parts[parts.len() - 1].clone()
@@ -42,14 +55,15 @@ fn file_name(path: str) -> str {
 
 fn volume_name_in(path: str) -> str {
     let name = without_ending(file_name(path))
+    if name.len() > DATED + 1 && name.byte(name.len() - DATED - 1) == ' ' && is_stamp(name[name.len() - DATED..]) { return name[0..name.len() - DATED - 1].clone() }
     if name.len() > 11 && name.byte(name.len() - 11) == ' ' && is_date(name[name.len() - 10..]) { return name[0..name.len() - 11].clone() }
     name
 }
 
 fn quoted(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
 
-fn volume_script(action: str, name: str, path: str, replace: bool) -> str {
-    "ACTION=$action\nVOLUME=${quoted(name)}\nFILE=${quoted(runbay.requests.linux_path(path))}\nREPLACE=${if replace { "1" } else { "0" }}\n${runbay.payload.VOLUMES}"
+fn volume_script(action: str, name: str, path: str, replace: bool, pause: bool) -> str {
+    "ACTION=$action\nVOLUME=${quoted(name)}\nFILE=${quoted(runbay.requests.linux_path(path))}\nREPLACE=${if replace { "1" } else { "0" }}\nPAUSE=${if pause { "1" } else { "0" }}\n${runbay.payload.VOLUMES}"
 }
 
 priv fn run_volume_script(folders: Folders, script: str) -> u32 needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } {
@@ -83,6 +97,12 @@ priv fn today() -> str needs { runbay.sys.Win32 } {
     "${t[0]}-${two_digits(t[1])}-${two_digits(t[3])}"
 }
 
+priv fn stamp() -> str needs { runbay.sys.Win32 } {
+    let t: Vec<u16> = [0, 0, 0, 0, 0, 0, 0, 0]
+    runbay.sys.Win32.local_time(mut t)
+    "${t[0]}-${two_digits(t[1])}-${two_digits(t[3])} ${two_digits(t[4])}.${two_digits(t[5])}"
+}
+
 priv fn two_digits(n: u16) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 priv fn owner() -> u64 needs { runbay.sys.Win32 } { runbay.sys.own_window(runbay.sys.TITLE) }
@@ -104,7 +124,7 @@ fn export_volumes(session: runbay.DockerSession, outcomes: std.sync.Channel<runb
         let name = names[i].clone()
         report_step(session, outcomes, .Saving { at: i + 1, of: names.len(), name: name.clone() })
         let path = if single { with_ending(chosen) } else { "$place\\$name.tar.gz" }
-        let code = run_volume_script(folders, volume_script("export", name, path, false))
+        let code = run_volume_script(folders, volume_script("export", name, path, false, false))
         if code != 0 { why = volume_error(code, name, .NotSaved(name.clone())); failed.push(name) }
     }
     if single && !failed.is_empty() { fail SetupFailed { why } }
@@ -112,17 +132,67 @@ fn export_volumes(session: runbay.DockerSession, outcomes: std.sync.Channel<runb
     runbay.report(session, outcomes, .VolumesSaved { place, count: names.len() })
 }
 
-fn pick_archive(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, l: runbay.Lang) needs { runbay.native.Native, runbay.sys.Win32 } {
+fn pick_archive(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folder: str, l: runbay.Lang) needs { runbay.native.Native, runbay.sys.Win32 } {
     report_step(session, outcomes, .Choosing)
-    let .Some(file) = runbay.native.ask_what_to_open(owner(), l.t("Elegir la copia de un volumen", "Choose a volume backup"), l.t("Copias de volúmenes", "Volume backups"), "*.tar.gz;*.tgz;*.tar") else { return }
+    let .Some(file) = runbay.native.ask_what_to_open(owner(), l.t("Elegir la copia de un volumen", "Choose a volume backup"), l.t("Copias de volúmenes", "Volume backups"), "*.tar.gz;*.tgz;*.tar", folder) else { return }
     let name = volume_name_in(file)
     runbay.report(session, outcomes, .ArchivePicked { file, name })
+}
+
+fn pick_backup_folder(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, l: runbay.Lang) needs { runbay.native.Native, runbay.sys.Win32 } fails { SetupFailed } {
+    report_step(session, outcomes, .Choosing)
+    if runbay.native.ask_for_folder(owner(), l.t("Carpeta para las copias de los volúmenes", "Folder for the volume backups")) is .Some(folder) { if folder.len() < 2 || folder.byte(1) != ':' { fail SetupFailed { why: .NoPlace } }; runbay.report(session, outcomes, .BackupFolderPicked(folder)) }
+}
+
+priv fn volumes_to_save(left_out: Vec<str>) -> Vec<str> needs { runbay.sys.Win32 } fails { SetupFailed } {
+    let reply = try { runbay.pipe.call([runbay.engine.PIPE], "GET", "/volumes")? } catch { runbay.pipe.Unreachable { .. } => fail SetupFailed { why: .NoStart } }
+    let all = try { runbay.read_volumes(reply.body, 0)? } catch { std.json.Bad { .. } => fail SetupFailed { why: .NoStart } }
+    [x.name.clone() for x in all if x.can_be_saved() && !left_out.contains(x.name)]
+}
+
+fn copies_to_drop(files: Vec<str>, name: str, keep: u64) -> Vec<str> {
+    let from = name.len() + 1
+    let dated = [x.clone() for x in files if x.len() > from + DATED && x.starts_with("$name ") && is_stamp(x[from..from + DATED])]
+    let whole = [x.clone() for x in dated if x[from + DATED..] == ".tar.gz"]
+    whole.sort_by { (a: str, b: str) -> Ordering => b.cmp(a) }
+    let drop = [x.clone() for x in dated if x[from + DATED..] == ".tar.gz.part" || x[from + DATED..] == ".tar.gz.raw"]
+    if whole.len() > keep { for i in keep..whole.len() { drop.push(whole[i].clone()) } }
+    drop
+}
+
+priv fn drop_old_copies(dir: str, name: str, keep: u64) needs { std.sys.Fs } {
+    let files = try { [x.name.clone() for x in std.sys.Fs.list(dir)?] } catch { std.sys.IoError { .. } => return }
+    for old in copies_to_drop(files, name, keep) { delete_file("$dir\\$old") }
+}
+
+priv fn make_folder(path: str) -> bool needs { std.sys.Fs } { try { std.sys.Fs.make_dir_all(path)?; true } catch { std.sys.IoError { .. } => false } }
+
+fn back_up_volumes(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, folder: str, left_out: Vec<str>, keep: u64, pause: bool) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs, std.sys.Stdio } fails { SetupFailed } {
+    if !make_folder(folder) { fail SetupFailed { why: .NoBackupFolder(folder.clone()) } }
+    start_engine(session, outcomes, folders)?
+    let names = volumes_to_save(left_out)?
+    let (saved, in_use, failed): (u64, Vec<str>, Vec<str>) = (0, [], [])
+    for i in 0..names.len() {
+        let name = names[i].clone()
+        report_step(session, outcomes, .Volume { at: i + 1, of: names.len(), name: name.clone() })
+        let dir = "${if folder.ends_with("\\") { folder[0..folder.len() - 1] } else { folder }}\\$name"
+        let taken = [x.clone() for x in names[0..i] if x.lower() == name.lower()]
+        if !taken.is_empty() || !make_folder(dir) { failed.push(name); continue }
+        let code = run_volume_script(folders, volume_script("export", name, "$dir\\$name ${stamp()}.tar.gz", false, pause))
+        if code == 0 { saved += 1; drop_old_copies(dir, name, keep); continue }
+        runbay.journal.note("back up $name: exit code $code")
+        if code == VOLUME_IN_USE && !pause { in_use.push(name); continue }
+        if code == VOLUME_NO_PLACE { fail SetupFailed { why: .NoBackupFolder(folder.clone()) } }
+        if code == VOLUME_NO_ROOM { fail SetupFailed { why: .NoRoom } }
+        failed.push(name)
+    }
+    runbay.report(session, outcomes, .BackupsDone { folder: folder.clone(), count: saved, in_use, failed })
 }
 
 fn restore_volume(session: runbay.DockerSession, outcomes: std.sync.Channel<runbay.Outcome>, folders: Folders, file: str, name: str, replace: bool) needs { runbay.proc.Proc, runbay.sys.Win32, std.sys.Fs } fails { SetupFailed } {
     start_engine(session, outcomes, folders)?
     report_step(session, outcomes, .Restoring(name.clone()))
-    let code = run_volume_script(folders, volume_script("restore", name, file, replace))
+    let code = run_volume_script(folders, volume_script("restore", name, file, replace, false))
     if code != 0 { fail SetupFailed { why: volume_error(code, name, .NotRestored(name.clone())) } }
     runbay.report(session, outcomes, .VolumeRestored(name.clone()))
 }

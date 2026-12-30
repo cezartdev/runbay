@@ -187,7 +187,7 @@ priv fn row_links(s: State, line: str, r: LogRow, char_w: f32, follow: bool, p: 
         for k in 0..links.len() {
             let (from, to) = (std.num.max(links[k].from, at), std.num.min(links[k].to, r.to))
             if from > at { v.spacer("t$k", .Fixed(char_count(line[at..from]).to_f32() * char_w), .Fixed(1.0)) }
-            let ink = ui.Style { font: ui.Font.sized(LOG_SIZE, ui.FACE_MONO), color: .Some(p.accent), bg: .Some(p.panel.with_alpha(0.0)), hover_bg: .Some(p.raised), pressed_bg: .Some(p.line), radius: 4.0, pad: ui.Insets.zero(), transition: .Snap }
+            let ink = ui.Style { font: ui.Font.sized(LOG_SIZE, ui.FACE_MONO), color: .Some(p.accent), bg: .Some(p.panel.with_alpha(0.0)), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 4.0, pad: ui.Insets.zero(), transition: .Snap }
             let url = reachable_link(line[links[k].from..links[k].to].clone(), ports_of(s, r.line, follow))
             v.button_box("l$k", line[from..to], .Fixed((to - from).to_f32() * char_w), .Fixed(LOG_ROW), v.style(ink), .OpenUrl(url))
             at = to

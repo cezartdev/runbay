@@ -10,6 +10,11 @@
 /// - The other tones color the same grays. `Blood` has its own, warm ones, after the demos
 ///   of the Blood language.
 /// - `stop` is darker than `bad`, which is lighter in the dark theme so that text can be read.
+/// - What the mouse is over turns a soft gray, whatever the tone: the accent is for what is chosen. Only the
+///   buttons of a notice take its ink, because gray looks dirty over its color.
+/// - `Clear` has no color of its own: it is glass that takes what is behind the window.
+/// - `solid` and `deep` are always opaque, for what is cut out of another color. `floating` is the surface of
+///   what covers something else, and `notice` the ink of good news, which must not look like an error.
 namespace runbay.look
 
 pub const ICONS: u8 = ui.FACE_USER
@@ -49,14 +54,17 @@ pub const ICON_TERMINAL: str = "\u{E756}"
 pub const ICON_COPY: str = "\u{E8C8}"
 pub const ICON_DONE: str = "\u{E73E}"
 pub const ICON_EXPORT: str = "\u{EDE1}"
+pub const ICON_BACKUPS: str = "\u{E81C}"
+pub const ICON_MINUS: str = "\u{E738}"
+pub const ICON_PLUS: str = "\u{E710}"
 
 @derive(Copy, Eq, Show)
-pub enum Tone { Forest, Ocean, Iris, Ember, Cherry, Graphite, Blood }
+pub enum Tone { Forest, Ocean, Iris, Ember, Cherry, Graphite, Blood, Clear }
 
-pub fn tones() -> Vec<Tone> { [.Forest, .Ocean, .Iris, .Ember, .Cherry, .Graphite, .Blood] }
+pub fn tones() -> Vec<Tone> { [.Forest, .Ocean, .Iris, .Ember, .Cherry, .Graphite, .Blood, .Clear] }
 
 pub fn Tone.key(t: Tone) -> str {
-    match t { .Forest => "forest", .Ocean => "ocean", .Iris => "iris", .Ember => "ember", .Cherry => "cherry", .Graphite => "graphite", .Blood => "blood" }
+    match t { .Forest => "forest", .Ocean => "ocean", .Iris => "iris", .Ember => "ember", .Cherry => "cherry", .Graphite => "graphite", .Blood => "blood", .Clear => "clear" }
 }
 
 priv fn Tone.inks(t: Tone, light: bool) -> (u32, u32) {
@@ -67,12 +75,13 @@ priv fn Tone.inks(t: Tone, light: bool) -> (u32, u32) {
         .Ember => if light { (0xa84a08, 0x7d6200) } else { (0xff9f62, 0xe8cd5c) }
         .Cherry => if light { (0xbd1f5e, 0x6a48c4) } else { (0xff7dab, 0xb39dff) }
         .Graphite => if light { (0x3f3f46, 0x5a6b80) } else { (0xd0d0d8, 0x8fa3bd) }
+        .Clear => if light { (0x2f3338, 0x56616e) } else { (0xeceff3, 0xa9b7c6) }
         .Blood => if light { (0xc0142e, 0x7d5f3c) } else { (0xf5405a, 0xdcc6a8) }
     }
 }
 
 priv fn Tone.porthole(t: Tone) -> u32 {
-    match t { .Forest => 0x23b877, .Ocean => 0x2f86e8, .Iris => 0x8263ea, .Ember => 0xe37a2c, .Cherry => 0xe64a86, .Graphite => 0x74747f, .Blood => 0xe0213c }
+    match t { .Forest => 0x23b877, .Ocean => 0x2f86e8, .Iris => 0x8263ea, .Ember => 0xe37a2c, .Cherry => 0xe64a86, .Graphite => 0x74747f, .Blood => 0xe0213c, .Clear => 0x7d8794 }
 }
 
 pub fn recolor_logo(mut rgba: Vec<u8>, side: u64, tone: Tone) {
@@ -117,6 +126,15 @@ pub struct Palette {
     pub nav: ui.Color
     pub nav_text: ui.Color
     pub nav_icon: ui.Color
+    pub notice: ui.Color
+    pub hover: ui.Color
+    pub pressed: ui.Color
+    pub solid: ui.Color
+    pub deep: ui.Color
+    pub floating: ui.Color
+    pub rim: ui.Color
+    pub glass: bool = false
+    pub is_clear: bool = false
 }
 
 fn opaque(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
@@ -131,23 +149,33 @@ priv fn blend(a: u32, b: u32, percent: u32) -> u32 {
 }
 
 priv fn tinted(hex: u32, light: bool, tone: Tone) -> u32 {
-    if tone is .Forest | .Graphite { return hex }
+    if tone is .Forest | .Graphite | .Clear { return hex }
     let (ink, _) = tone.inks(light)
     blend(hex, ink, if light { 5 } else { 4 })
 }
 
-pub fn window_frame_colors(light: bool, tone: Tone) -> (u32, u32) {
-    if tone is .Blood { return if light { (0xefebe5, 0xd5cec5) } else { (0x100f0e, 0x3b3631) } }
-    if light { (tinted(0xededf0, light, tone), 0xd0d0d6) } else { (tinted(0x070708, light, tone), 0x34343a) }
+pub fn window_border(light: bool, tone: Tone) -> u32 {
+    if tone is .Blood { return if light { 0xd5cec5 } else { 0x3b3631 } }
+    if light { 0xd0d0d6 } else { 0x34343a }
 }
 
 priv fn tinted_color(hex: u32, light: bool, tone: Tone) -> ui.Color { opaque(tinted(hex, light, tone)) }
 
 pub fn palette(light: bool, tone: Tone) -> Palette {
+    let p = tone_palette(light, tone)
+    let over: f32 = if light { 0.09 } else { 0.018 }
+    Palette {
+        notice: if tone is .Blood | .Cherry { p.second } else { p.accent }, hover: p.text.with_alpha(over), pressed: p.text.with_alpha(over * 1.7)
+        solid: p.panel, deep: p.bg, floating: p.panel, rim: p.line, is_clear: tone is .Clear, ..p
+    }
+}
+
+priv fn tone_palette(light: bool, tone: Tone) -> Palette {
     let (accent, second) = tone.inks(light)
     let (vivid, vivid_second) = tone.inks(false)
-    if tone is .Blood { return blood_palette(light, palette(light, .Cherry)) }
+    if tone is .Blood { return blood_palette(light, tone_palette(light, .Cherry)) }
     let nav = ui.Color.over_srgb(tinted_color(if light { 0xededf0 } else { 0x070708 }, light, tone), opaque(accent), 0.2)
+    let later = opaque(accent)
     if light {
         return Palette {
             light
@@ -155,6 +183,7 @@ pub fn palette(light: bool, tone: Tone) -> Palette {
             text: opaque(0x18181b), muted: opaque(0x5b5b64), accent: opaque(accent), second: opaque(second), accent_wash: opaque(vivid), second_wash: opaque(vivid_second)
             primary: opaque(0x18181b), primary_ink: opaque(0xffffff)
             good: opaque(0x0a7a4c), warn: opaque(0x9a5b00), bad: opaque(0xc22f30), stop: opaque(0xd92d2e), neutral: opaque(0xb4b4bd), nav, nav_text: opaque(0x18181b), nav_icon: opaque(accent)
+            notice: later, hover: later, pressed: later, solid: later, deep: later, floating: later, rim: later
         }
     }
     Palette {
@@ -163,6 +192,7 @@ pub fn palette(light: bool, tone: Tone) -> Palette {
         text: opaque(0xf4f4f5), muted: opaque(0xa1a1aa), accent: opaque(accent), second: opaque(second), accent_wash: opaque(vivid), second_wash: opaque(vivid_second)
         primary: opaque(0xf4f4f5), primary_ink: opaque(0x111113)
         good: opaque(0x3ecf8e), warn: opaque(0xfbb315), bad: opaque(0xff7b7c), stop: opaque(0xf0444a), neutral: opaque(0x5d5d68), nav, nav_text: opaque(0xf4f4f5), nav_icon: opaque(accent)
+        notice: later, hover: later, pressed: later, solid: later, deep: later, floating: later, rim: later
     }
 }
 
@@ -182,7 +212,6 @@ priv fn blood_palette(light: bool, base: Palette) -> Palette {
     }
 }
 
-pub fn Palette.theme(p: Palette) -> ui.tokens.Theme { if p.light { .Light } else { .Dark } }
 
 pub fn style(size: f32, face: u8, color: ui.Color) -> ui.Style {
     ui.Style { font: ui.Font.sized(size, face), color: .Some(color) }
@@ -263,9 +292,7 @@ pub fn dot<Msg>(mut v: ui.View<Msg>, key: str, side: f32, color: ui.Color) {
     v.decorative()
 }
 
-pub fn panel_style(p: Palette) -> ui.Style {
-    ui.Style { bg: .Some(p.panel), radius: 16.0, border_w: 1.0, border: .Some(p.line) }
-}
+pub fn panel_style(p: Palette) -> ui.Style { glazed(ui.Style { bg: .Some(p.panel), radius: 16.0, border_w: 1.0, border: .Some(p.rim) }, p) }
 
 fn label_pad<Msg>(mut v: ui.View<Msg>, label: str, size: f32, face: u8, w: ui.Sizing, h: f32, side: f32) -> ui.Insets {
     let top = std.num.max((h - size * 1.33) / 2.0, 0.0)
@@ -285,28 +312,52 @@ pub fn button<Msg>(mut v: ui.View<Msg>, key: str, label: str, look: ButtonKind, 
 
 pub fn button_sized<Msg>(mut v: ui.View<Msg>, key: str, label: str, look: ButtonKind, p: Palette, w: ui.Sizing, h: f32, move msg: Msg) {
     let (bg, ink, line) = match look {
-        .Primary => (p.primary, p.primary_ink, p.primary)
-        .Plain => (p.raised, p.text, p.line)
+        .Primary => (p.primary, p.primary_ink, if p.glass { p.rim } else { p.primary })
+        .Plain => (p.raised, p.text, p.rim)
         .Ghost => (p.panel.with_alpha(0.0), p.muted, p.panel.with_alpha(0.0))
-        .Danger => (p.panel.with_alpha(0.0), p.bad, p.line)
+        .Danger => (p.panel.with_alpha(0.0), p.bad, p.rim)
     }
-    let over = match look { .Ghost => p.raised, .Danger => p.raised, _ => ui.Color.over_srgb(bg, ink, 0.10) }
+    let is_glass = p.glass && (look is .Primary | .Plain)
+    let (over, down) = match look {
+        .Primary => (washed(bg, if p.glass { p.text } else { ink }, 0.10), washed(bg, if p.glass { p.text } else { ink }, 0.18))
+        .Plain => (washed(bg, ink, 0.08), washed(bg, ink, 0.14))
+        .Ghost | .Danger => (p.hover, p.pressed)
+    }
     let st = ui.Style {
+        glass: if is_glass { .Pill } else { .Flat }, glass_rim: if is_glass { .Some(GLASS_PILL) } else { .None }
         font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ink), bg: .Some(bg)
-        hover_bg: .Some(over), pressed_bg: .Some(over), border_w: 1.0, border: .Some(line)
+        hover_bg: .Some(over), pressed_bg: .Some(down), border_w: 1.0, border: .Some(line)
         corners: .Capsule, pad: label_pad(mut v, label, 13.0, ui.FACE_SEMIBOLD, w, h, 15.0)
     }
     v.button_box(key, label, w, .Fixed(h), v.style(st), move msg)
 }
 
-priv fn hover_fills(ink: ui.Color, p: Palette) -> (ui.Color, ui.Color) {
-    let part: f32 = if p.light { 0.12 } else { 0.035 }
-    (ink.with_alpha(part), ink.with_alpha(part * 1.7))
+pub fn inked_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, ink: ui.Color, h: f32, p: Palette, move msg: Msg) {
+    let over: f32 = if p.light { 0.13 } else { 0.07 }
+    let st = ui.Style {
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(ink), hover_color: .Some(ui.Color.over_srgb(ink, p.text, 0.35))
+        bg: .Some(ink.with_alpha(0.0)), hover_bg: .Some(ink.with_alpha(over)), pressed_bg: .Some(ink.with_alpha(over * 1.7))
+        corners: .Capsule, pad: label_pad(mut v, label, 13.0, ui.FACE_SEMIBOLD, .Hug, h, 16.0)
+    }
+    v.button_box(key, label, .Hug, .Fixed(h), v.style(st), move msg)
 }
+
+pub fn washed(base: ui.Color, ink: ui.Color, part: f32) -> ui.Color {
+    if base.a >= 1.0 { return ui.Color.over_srgb(base, ink, part) }
+    let far = part * CLEAR_WASH
+    let a = base.a + far * (1.0 - base.a)
+    if a <= 0.0 { return ink.with_alpha(0.0) }
+    let k = far / a
+    ui.Color { r: base.r + (ink.r - base.r) * k, g: base.g + (ink.g - base.g) * k, b: base.b + (ink.b - base.b) * k, a }
+}
+
+const CLEAR_WASH: f32 = 0.55
+
+pub fn faded(c: ui.Color, part: f32) -> ui.Color { c.with_alpha(c.a * part) }
 
 pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, icon: str, side: f32, ink: ui.Color, p: Palette, move msg: Msg) {
     v.stack(key, ui.Box { w: .Fixed(side), h: .Fixed(side) }) { mut v =>
-        let (over, down) = hover_fills(p.text, p)
+        let (over, down) = (p.hover, p.pressed)
         let st = ui.Style {
             font: ui.Font.sized(0.0, 0), bg: .Some(p.panel.with_alpha(0.0)), hover_bg: .Some(over), pressed_bg: .Some(down)
             corners: .Circle, pad: ui.Insets.zero(), focus_for: v.scope_id().child("action")
@@ -316,6 +367,23 @@ pub fn icon_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, icon: str, si
     }
 }
 
+pub fn tooltip<Msg>(mut v: ui.View<Msg>, key: str, text: str, keys: str, p: Palette) {
+    let bg = if p.light || p.glass { p.floating } else { ui.Color.over_srgb(p.raised, p.text, 0.04) }
+    let st = glazed(ui.Style {
+        overlay: true, blocks_input: false, bg: .Some(bg), radius: 9.0, border_w: 1.0, border: .Some(if p.light || p.glass { p.rim } else { ui.Color.over_srgb(bg, p.text, 0.10) })
+        shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: if p.light { 0.14 } else { 0.45 }, fade_enter: true
+    }, p)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(TOOLTIP_H), gap: 10.0, align: .Center, pad: ui.Insets { left: 11.0, right: if keys.is_empty() { 11.0 } else { 6.0 } }, style: v.style(st) }) { mut v =>
+        plain_text(mut v, "label", text, 12.5, ui.FACE_MEDIUM, p.text)
+        if keys.is_empty() { return }
+        let cap = ui.Style { bg: .Some(ui.Color.over_srgb(bg, p.text, 0.07)), radius: 5.0 }
+        v.row("keys", ui.Box { w: .Hug, h: .Fixed(TOOLTIP_H - 12.0), align: .Center, pad: ui.Insets.xy(6.0, 0.0), style: v.style(cap) }) { mut v => plain_text(mut v, "text", keys, 11.0, ui.FACE_REGULAR, p.muted) }
+        v.decorative()
+    }
+}
+
+pub const TOOLTIP_H: f32 = 32.0
+
 pub const COPY_W: f32 = 24.0
 pub const COPY_GAP: f32 = 6.0
 
@@ -323,10 +391,10 @@ pub fn copy_button<Msg>(mut v: ui.View<Msg>, key: str, label: str, done: bool, o
     v.stack(key, ui.Box { w: .Fixed(COPY_W), h: .Fixed(COPY_W) }) { mut v =>
         let clear = p.panel.with_alpha(0.0)
         if on_row is .Some(row) {
-            v.rect("back", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if done { row } else { clear }), hover_bg: .Some(row), inherit_hover: true, transition: .Snap }) })
+            v.rect("back", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if done { row } else { clear }), hover_bg: .Some(row), radius: if p.glass { 6.0 } else { 0.0 }, inherit_hover: true, transition: .Snap }) })
             v.decorative()
         }
-        let (over, down) = hover_fills(p.text, p)
+        let (over, down) = (p.hover, p.pressed)
         let st = ui.Style {
             font: ui.Font.sized(0.0, 0), bg: .Some(clear), hover_bg: .Some(over), pressed_bg: .Some(down)
             radius: 6.0, pad: ui.Insets.zero(), focus_for: v.scope_id().child("action")
@@ -351,12 +419,12 @@ pub fn link<Msg>(mut v: ui.View<Msg>, key: str, label: str, size: f32, face: u8,
 
 pub fn chip<Msg>(mut v: ui.View<Msg>, key: str, label: str, on: bool, w: ui.Sizing, p: Palette, move msg: Msg) {
     let face = if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR }
-    let bg = if on { ui.Color.over_srgb(p.panel, p.accent, 0.32) } else { p.panel.with_alpha(0.0) }
+    let bg = if on { if p.glass { p.nav } else { washed(p.panel, p.accent, 0.32) } } else { p.panel.with_alpha(0.0) }
     let st = ui.Style {
         font: ui.Font.sized(12.0, face)
         color: .Some(if on { p.text } else { p.muted })
-        bg: .Some(bg), hover_bg: .Some(if on { bg } else { p.raised })
-        border_w: 1.0, border: .Some(if on { bg } else { p.line })
+        bg: .Some(bg), hover_bg: .Some(if on { bg } else { p.hover }), pressed_bg: .Some(if on { bg } else { p.pressed })
+        border_w: 1.0, border: .Some(if on && !p.glass { bg } else { p.rim })
         corners: .Capsule, pad: label_pad(mut v, label, 12.0, face, w, 28.0, 12.0)
     }
     v.button_box(key, label, w, .Fixed(28.0), v.style(st), move msg)
@@ -372,7 +440,7 @@ pub fn field_style(id: ui.Id, value: str, p: Palette) -> ui.Style {
     ui.Style {
         pad: ui.Insets.xy(12.0, 8.0), radius: 10.0, focus_for: id, font: ui.Font.sized(13.5, ui.FACE_REGULAR)
         bg: .Some(if p.light { p.panel } else { p.bg }), color: .Some(if value.is_empty() { p.muted } else { p.text })
-        border_w: 1.0, border: .Some(p.neutral.with_alpha(0.6))
+        border_w: 1.0, border: .Some(faded(p.neutral, 0.6))
     }
 }
 
@@ -405,7 +473,7 @@ pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: CheckStat
     let clear = p.panel.with_alpha(0.0)
     v.stack(key, ui.Box { w: .Fixed(CHECKBOX_W), h: .Fixed(CHECKBOX_W) }) { mut v =>
         if !(state is .Locked) {
-            let (over, down) = hover_fills(if on { p.accent } else { p.text }, p)
+            let (over, down) = (p.hover, p.pressed)
             let st = ui.Style {
                 font: ui.Font.sized(0.0, 0), bg: .Some(clear), hover_bg: .Some(over), pressed_bg: .Some(down)
                 corners: .Circle, pad: ui.Insets.zero(), focus_for: v.scope_id().child("action")
@@ -420,12 +488,34 @@ pub fn checkbox<Msg>(mut v: ui.View<Msg>, key: str, label: str, state: CheckStat
         }
         if on {
             v.canvas_static("mark", ui.Size { w: CHECKBOX_W, h: CHECKBOX_W }) { mut c =>
-                let st = ui.canvas.StrokeStyle { width: 2.0, ink: if p.light { p.panel } else { p.bg }, caps: ui.CAP_ROUND }
+                let st = ui.canvas.StrokeStyle { width: 2.0, ink: if p.light { p.solid } else { p.deep }, caps: ui.CAP_ROUND }
                 if state is .Some { c.line(ui.canvas.Pt.new(12.0, 16.0), ui.canvas.Pt.new(20.0, 16.0), st); return }
                 c.line(ui.canvas.Pt.new(11.8, 16.4), ui.canvas.Pt.new(14.7, 19.3), st)
                 c.line(ui.canvas.Pt.new(14.7, 19.3), ui.canvas.Pt.new(20.2, 13.0), st)
             }
             v.decorative()
+        }
+    }
+}
+
+pub const DIALOG_W: f32 = 420.0
+
+pub fn dialog<Msg: std.Clone>(mut v: ui.View<Msg>, key: str, title: str, p: Palette, move on_close: Msg, body: |mut ui.View<Msg>| -> ()) {
+    let shade = ui.Color.srgb(0u8, 0u8, 0u8, if p.light { 0.36 } else { 0.56 })
+    v.stack(key, ui.Box { h: .Fill, style: v.style(ui.Style { overlay: true, bg: .Some(shade) }) }) { mut v =>
+        v.rect("backdrop", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(shade.with_alpha(0.0)), pad: ui.Insets.zero() }) })
+        v.on_click(on_close.clone())
+        v.decorative()
+        v.col("center", ui.Box { h: .Fill, justify: .Center }) { mut v =>
+            v.row("middle", ui.Box { justify: .Center }) { mut v =>
+                let st = glazed(ui.Style { overlay: true, bg: .Some(p.floating), border_w: 1.0, border: .Some(p.rim), radius: 16.0, pad: ui.Insets.all(20.0) }, p)
+                v.col("panel", ui.Box { w: .Fixed(DIALOG_W), gap: 14.0, style: v.style(st) }) { mut v =>
+                    v.describe_dialog()
+                    v.key(.Escape, ui.Mods {}, on_close.clone())
+                    if !title.is_empty() { v.text("title", title, v.style(style(16.0, ui.FACE_SEMIBOLD, p.text))) }
+                    body(mut v)
+                }
+            }
         }
     }
 }

@@ -67,15 +67,16 @@ test "a file of a release is only taken with its size and its SHA-256" {
 
 test "a backup's file name gives the name of its volume" {
     assert volume_name_in("C:\\a b\\shop_data 2026-12-29.tar.gz") == "shop_data"
+    assert volume_name_in("shop_data 2026-12-29 13.05.tar.gz") == "shop_data" && volume_name_in("a 2026-12-29 1305.tar") == "a 2026-12-29 1305"
     assert volume_name_in("shop_data.TGZ") == "shop_data" && volume_name_in("D:\\x.tar") == "x"
     assert volume_name_in("shop 2026-13.tar.gz") == "shop 2026-13" && volume_name_in(" 2026-12-29.tar.gz") == " 2026-12-29"
     assert with_ending("C:\\a") == "C:\\a.tar.gz" && with_ending("C:\\a.tar.gz") == "C:\\a.tar.gz" && with_ending("C:\\a.TGZ") == "C:\\a.TGZ"
 }
 
 test "names and paths reach Linux as they are" {
-    let script = volume_script("restore", "shop_data", "D:\\it's $$HOME\\a.tar.gz", true)
-    assert script.starts_with("ACTION=restore\nVOLUME='shop_data'\nFILE='/mnt/d/it'\\''s $$HOME/a.tar.gz'\nREPLACE=1\n#!/bin/sh")
-    assert volume_script("export", "a", "C:\\a", false).contains("\nREPLACE=0\n")
+    let script = volume_script("restore", "shop_data", "D:\\it's $$HOME\\a.tar.gz", true, false)
+    assert script.starts_with("ACTION=restore\nVOLUME='shop_data'\nFILE='/mnt/d/it'\\''s $$HOME/a.tar.gz'\nREPLACE=1\nPAUSE=0\n#!/bin/sh")
+    assert volume_script("export", "a", "C:\\a", false, true).contains("\nREPLACE=0\nPAUSE=1\n")
 }
 
 test "a machine that cannot start virtual machines is told apart from other failures" {

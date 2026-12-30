@@ -24,23 +24,26 @@ pub fn menu_height(s: State) -> f32 {
 }
 
 pub fn draw_menu(s: State, mut v: ui.View<Msg>) {
-    let p = look.palette(s.light, s.prefs.tone)
-    v.col("root", ui.Box { h: .Fill, pad: ui.Insets.all(MENU_PAD), style: v.style(ui.Style { bg: .Some(p.panel) }) }) { mut v =>
-        v.key(.Escape, ui.Mods {}, .CloseMenu)
-        v.row("state", ui.Box { h: .Fixed(MENU_HEAD), gap: 14.0, align: .Center, pad: ui.Insets { left: 15.0, right: 10.0 } }) { mut v =>
-            status_dot(mut v, .Some(match s.docker_status { .Up => p.good, .Down => p.bad, _ => p.warn }), p)
-            v.col("text", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
-                look.plain_text(mut v, "link", docker_status_text(s), 13.5, ui.FACE_SEMIBOLD, p.text)
-                if s.docker_status is .Up { look.plain_text(mut v, "count", running_text(s), 12.0, ui.FACE_REGULAR, p.muted) }
+    let p = s.palette()
+    v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(if p.glass { p.bg } else { p.panel }) }) }) { mut v =>
+        look.lights(mut v, ui.Size { w: v.vp().w, h: v.vp().h }, p)
+        v.col("items", ui.Box { h: .Fill, pad: ui.Insets.all(MENU_PAD) }) { mut v =>
+            v.key(.Escape, ui.Mods {}, .CloseMenu)
+            v.row("state", ui.Box { h: .Fixed(MENU_HEAD), gap: 14.0, align: .Center, pad: ui.Insets { left: 15.0, right: 10.0 } }) { mut v =>
+                status_dot(mut v, .Some(match s.docker_status { .Up => p.good, .Down => p.bad, _ => p.warn }), p)
+                v.col("text", ui.Box { h: .Hug, gap: 1.0 }) { mut v =>
+                    look.plain_text(mut v, "link", docker_status_text(s), 13.5, ui.FACE_SEMIBOLD, p.text)
+                    if s.docker_status is .Up { look.plain_text(mut v, "count", running_text(s), 12.0, ui.FACE_REGULAR, p.muted) }
+                }
             }
+            menu_rule(mut v, "a", p)
+            for c in [MenuChoice.Open, .Panel, .Settings] { menu_item(s, c, p, mut v) }
+            menu_rule(mut v, "b", p)
+            let some = docker_choices(s)
+            for c in some { menu_item(s, c, p, mut v) }
+            if !some.is_empty() { menu_rule(mut v, "c", p) }
+            for c in exit_choices(s) { menu_item(s, c, p, mut v) }
         }
-        menu_rule(mut v, "a", p)
-        for c in [MenuChoice.Open, .Panel, .Settings] { menu_item(s, c, p, mut v) }
-        menu_rule(mut v, "b", p)
-        let some = docker_choices(s)
-        for c in some { menu_item(s, c, p, mut v) }
-        if !some.is_empty() { menu_rule(mut v, "c", p) }
-        for c in exit_choices(s) { menu_item(s, c, p, mut v) }
     }
 }
 
@@ -67,8 +70,7 @@ priv fn menu_item(s: State, c: MenuChoice, p: look.Palette, mut v: ui.View<Msg>)
         .QuitAndStop => ("quit_and_stop", look.ICON_STOP, if s.containers.any({ c => c.is_active() }) { s.t("Salir y detener Docker…", "Quit and stop Docker…") } else { s.t("Salir y detener Docker", "Quit and stop Docker") })
         .Quit => ("quit", look.ICON_POWER, s.t("Salir de Runbay", "Quit Runbay"))
     }
-    let over = ui.Color.over_srgb(p.panel, p.accent, 0.16)
-    let st = v.style(ui.Style { bg: .Some(p.panel), hover_bg: .Some(over), pressed_bg: .Some(ui.Color.over_srgb(p.panel, p.accent, 0.26)), radius: 7.0 })
+    let st = v.style(ui.Style { bg: .Some(p.text.with_alpha(0.0)), hover_bg: .Some(p.hover), pressed_bg: .Some(p.pressed), radius: 7.0 })
     v.row(key, ui.Box { h: .Fixed(MENU_ROW), gap: 12.0, align: .Center, pad: ui.Insets { left: 10.0, right: 10.0 }, style: st }) { mut v =>
         look.glyph(mut v, "icon", icon, 18.0, match c { .Start => p.good, .Stop | .QuitAndStop => p.stop, _ => p.muted })
         look.plain_text(mut v, "label", label, 13.0, ui.FACE_REGULAR, p.text)

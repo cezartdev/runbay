@@ -104,14 +104,14 @@ fn update_tip(s: State, p: look.Palette, mut v: ui.View<Msg>) {
     let .Some(version) = s.newer_version() else { return }
     if !v.is_hovered(ui.key("root").child("shell").child("title").child("update").child("action")) { return }
     v.row("update_tip", ui.Box { justify: .End, pad: ui.Insets { top: TITLE_BAR_H + 2.0, right: sys.CAPTION_BUTTONS + TITLE_BUTTON_W }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
-        ui.kit.tooltip_with(mut v, "tip", true, update_name(s, version), p.theme(), ui.kit.TooltipConfig { side: .Bottom })
+        look.tooltip(mut v, "tip", update_name(s, version), "", p)
     }
 }
 
 fn update_dialog(s: State, p: look.Palette, mut v: ui.View<Msg>) {
     if !s.update_open { return }
     let .Some(version) = s.newer_version() else { return }
-    ui.kit.dialog(mut v, "update", true, "", p.theme(), .Cancel) { mut v =>
+    look.dialog(mut v, "update", "", p, .Cancel) { mut v =>
         v.col("news", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
             halftone.anchor(mut v, "anchor", UPDATE_ANCHOR, p)
             v.spacer("under", .Fixed(1.0), .Fixed(4.0))

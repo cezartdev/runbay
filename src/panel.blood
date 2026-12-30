@@ -18,16 +18,20 @@ pub const MINI_FEWEST_ROWS: u64 = 4
 const MINI_ROWS: u64 = 7
 const MINI_WAITING: f32 = 184.0
 const MINI_STOPPED: f32 = 178.0
+const MINI_MISSING: f32 = 286.0
+const MINI_INSTALLING: f32 = 204.0
 
 pub fn mini_height(s: State) -> f32 {
+    if s.misses_engine() { return MINI_HEAD + (if s.engine_is_busy() { MINI_INSTALLING } else { MINI_MISSING }) }
     if !(s.docker_status is .Up) { return MINI_HEAD + (if s.is_waiting() { MINI_WAITING } else { MINI_STOPPED }) }
     let rows = std.num.max(std.num.min(s.containers.len(), MINI_ROWS), MINI_FEWEST_ROWS)
     MINI_HEAD + MINI_PAD + MINI_TABS + MINI_CARDS + MINI_PAD * 2.0 + rows.to_f32() * MINI_ROW + 6.0
 }
 
 pub fn draw_mini(s: State, mut v: ui.View<Msg>) {
-    let p = look.palette(s.light, s.prefs.tone)
+    let p = s.palette()
     v.stack("root", ui.Box { h: .Fill, style: v.style(ui.Style { bg: .Some(p.bg) }) }) { mut v =>
+        look.lights(mut v, ui.Size { w: v.vp().w, h: v.vp().h }, p)
         v.col("body", ui.Box { h: .Fill }) { mut v => mini_body(s, p, mut v) }
         toasts(s, MINI_PAD, MINI_PAD, p, mut v)
     }
@@ -130,7 +134,7 @@ fn mini_cards(s: State, p: look.Palette, mut v: ui.View<Msg>) {
         }
         _ => {
             let now = s.total_usage()
-            load_card(s, mut v, "cpu", "CPU", cpu_text(now.cpu), "", s.history, 5.0, p.accent, p.accent_wash, half, MINI_CARDS, 0.0, p)
+            load_card(s, mut v, "cpu", "CPU", cpu_text(now.cpu), "", s.history, CPU_LEAST_PEAK, p.accent, p.accent_wash, half, MINI_CARDS, 0.0, p)
             load_card(s, mut v, "mem", s.t("Memoria", "Memory"), size_text(now.mem), "", s.history, 64.0, p.second, p.second_wash, half, MINI_CARDS, 0.0, p)
         }
     }
@@ -179,9 +183,9 @@ fn mini_head(s: State, p: look.Palette, mut v: ui.View<Msg>) {
 priv fn mini_title(s: State) -> str {
     if !(s.docker_status is .Up) { return "Docker" }
     match s.panel_page {
-        .Images => if s.images_feed.ready { s.t("${s.images.len()} imágenes", "${s.images.len()} images") } else { page_name(s, .Images) }
-        .Volumes => if s.volumes_feed.ready { s.t("${s.volumes.len()} volúmenes", "${s.volumes.len()} volumes") } else { page_name(s, .Volumes) }
-        .Builds => if s.builds_feed.ready { s.t("${s.builds.len()} compilaciones", "${s.builds.len()} builds") } else { page_name(s, .Builds) }
+        .Images => if s.images_feed.ready { count_text(s.images.len(), s.t("imagen", "image"), s.t("imágenes", "images")) } else { page_name(s, .Images) }
+        .Volumes => if s.volumes_feed.ready { count_text(s.volumes.len(), s.t("volumen", "volume"), s.t("volúmenes", "volumes")) } else { page_name(s, .Volumes) }
+        .Builds => if s.builds_feed.ready { count_text(s.builds.len(), s.t("compilación", "build"), s.t("compilaciones", "builds")) } else { page_name(s, .Builds) }
         _ => {
             let up: u64 = 0
             for c in s.containers { if c.is_active() { up += 1 } }
@@ -189,6 +193,8 @@ priv fn mini_title(s: State) -> str {
         }
     }
 }
+
+priv fn count_text(n: u64, one: str, many: str) -> str { if n == 1 { "1 $one" } else { "$n $many" } }
 
 fn image_line(s: State, i: Image, used: bool, p: look.Palette, mut v: ui.View<Msg>) {
     mini_line(mut v, "i_${i.handle}", image_name(s, i), if i.tag.is_empty() { s.t("Sin etiqueta", "No tag") } else { i.tag.clone() }, disk_text(i.size), p) { mut v => status_dot(mut v, if used { .Some(p.good) } else { .None }, p) }
@@ -208,7 +214,7 @@ const MINI_TAIL: f32 = 72.0
 
 fn mini_line(mut v: ui.View<Msg>, key: str, name: str, note: str, tail: str, p: look.Palette, mark: (mut ui.View<Msg>) -> ()) {
     let room = MINI_W - 14.0 * 2.0 - MINI_MARK - MINI_TAIL - 8.0 * 2.0
-    v.row(key, ui.Box { h: .Fixed(MINI_ROW), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(p.raised.with_alpha(0.6)) }) }) { mut v =>
+    v.row(key, ui.Box { h: .Fixed(MINI_ROW), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { bg: .Some(p.text.with_alpha(0.0)), hover_bg: .Some(library_row_colors(false, p).hovered) }) }) { mut v =>
         v.row("mark", ui.Box { w: .Fixed(MINI_MARK), align: .Center, justify: .Center }) { mut v => mark(mut v) }
         v.col("body", ui.Box { w: .Fixed(room), gap: 0.0 }) { mut v =>
             look.fitted_text(mut v, "name", name, 12.5, ui.FACE_MEDIUM, p.text, room)
@@ -224,7 +230,7 @@ fn mini_row(s: State, c: Container, p: look.Palette, mut v: ui.View<Msg>) {
     let use = s.usage_of(c.id)
     let doing = s.busy_with(c.id).is_some()
     let name_w = MINI_W - 14.0 * 2.0 - 8.0 - 58.0 - 58.0 - 28.0 - 8.0 * 4.0
-    v.row("m_${c.id}", ui.Box { h: .Fixed(MINI_ROW), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { bg: .Some(p.bg), hover_bg: .Some(p.raised.with_alpha(0.6)) }) }) { mut v =>
+    v.row("m_${c.id}", ui.Box { h: .Fixed(MINI_ROW), gap: 8.0, align: .Center, pad: ui.Insets.xy(14.0, 0.0), style: v.style(ui.Style { bg: .Some(p.text.with_alpha(0.0)), hover_bg: .Some(library_row_colors(false, p).hovered) }) }) { mut v =>
         status_dot(mut v, if c.needs_attention() { .Some(p.bad) } else if on { .Some(p.good) } else { .None }, p)
         v.col("body", ui.Box { w: .Fixed(name_w), gap: 0.0 }) { mut v =>
             look.fitted_text(mut v, "name", c.service, 12.5, ui.FACE_MEDIUM, if on { p.text } else { p.muted }, name_w)

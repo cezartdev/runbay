@@ -146,13 +146,15 @@ fn toasts(s: State, side: f32, low: f32, p: look.Palette, mut v: ui.View<Msg>) {
     }
 }
 
+priv fn toast_ink(t: Toast, p: look.Palette) -> ui.Color { if t.is_error { p.bad } else { p.notice } }
+
 priv fn toast_card(s: State, t: Toast, shape: ToastShape, w: f32, inset: f32, h: f32, is_read: bool, p: look.Palette, mut v: ui.View<Msg>) {
-    let ink = if t.is_error { p.bad } else { p.good }
-    let bg = ui.Color.over_srgb(p.panel, ink, 0.12)
-    let st = ui.Style {
+    let ink = toast_ink(t, p)
+    let bg = ui.Color.over_srgb(p.floating, ink, 0.12)
+    let st = look.glazed(ui.Style {
         bg: .Some(bg), radius: 12.0, border_w: 1.0, border: .Some(ui.Color.over_srgb(bg, ink, 0.4)), clip_children: true, snap_children: true
         shadow_blur: 18.0, shadow_dy: 6.0, shadow_alpha: if p.light { 0.16 } else { 0.45 }
-    }
+    }, p)
     v.col("card", ui.Box { w: .Fixed(w - inset * 2.0), h: .Fixed(h), style: v.style(st) }) { mut v =>
         if !is_read { return }
         let top = if shape.beside { (h - TOAST_LINE) / 2.0 } else { TOAST_PAD }
@@ -178,6 +180,6 @@ priv fn toast_card(s: State, t: Toast, shape: ToastShape, w: f32, inset: f32, h:
 
 priv fn toast_actions(s: State, t: Toast, p: look.Palette, mut v: ui.View<Msg>) {
     v.row("actions", ui.Box { w: .Hug, h: .Fixed(TOAST_BUTTON), gap: TOAST_BUTTONS_GAP }) { mut v =>
-        for b in toast_buttons(s, t) { look.button(mut v, b.key, b.label, .Ghost, p, b.msg.clone()) }
+        for b in toast_buttons(s, t) { look.inked_button(mut v, b.key, b.label, toast_ink(t, p), TOAST_BUTTON, p, b.msg.clone()) }
     }
 }

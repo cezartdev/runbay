@@ -1,0 +1,72 @@
+/// Tests for the colors: contrast, what the mouse lights up and the liquid glass.
+namespace runbay
+
+priv fn luminance(c: ui.Color) -> f32 { 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b }
+
+priv fn contrast(a: ui.Color, b: ui.Color) -> f32 {
+    let (x, y) = (luminance(a) + 0.05, luminance(b) + 0.05)
+    if x > y { x / y } else { y / x }
+}
+
+priv fn laid_over(top: ui.Color, under: ui.Color) -> ui.Color {
+    ui.Color { r: top.r * top.a + under.r * (1.0 - top.a), g: top.g * top.a + under.g * (1.0 - top.a), b: top.b * top.a + under.b * (1.0 - top.a), a: 1.0 }
+}
+
+test "text reads on every surface, solid or glass, in every tone" {
+    for tone in look.tones() {
+        for light in [false, true] {
+            let p = look.palette(light, tone)
+            for surface in [p.bg, p.side, p.panel, p.floating] { assert contrast(p.text, surface) >= 7.0 && contrast(p.muted, surface) >= 4.5 }
+            let g = look.glassy(p, false)
+            let lit = if p.is_clear { g.bg } else { laid_over(p.accent_wash.with_alpha(if light { 0.38 } else { 0.11 }), g.bg) }
+            for surface in [laid_over(g.panel, lit), laid_over(g.side, lit), g.floating] {
+                assert contrast(g.text, surface) >= 7.0 && contrast(g.muted, surface) >= 4.5
+            }
+            assert contrast(g.primary_ink, laid_over(g.primary, g.bg)) >= 4.5
+        }
+    }
+}
+
+test "glass is only see-through where Windows blurs what is behind" {
+    for light in [false, true] {
+        let p = look.palette(light, .Ocean)
+        assert !p.glass && p.panel.a == 1.0
+        let (backed, alone) = (look.glassy(p, true), look.glassy(p, false))
+        assert backed.glass && backed.bg.a < 1.0 && alone.bg.a == 1.0
+        for q in [backed, alone] {
+            assert q.panel.a < 1.0 && q.raised.a < 1.0
+            assert q.floating.a == 1.0 && q.solid.a == 1.0 && q.deep.a == 1.0
+        }
+    }
+}
+
+test "good news never looks like an error, and what the mouse lights up stays grey" {
+    for tone in look.tones() {
+        for light in [false, true] {
+            let p = look.palette(light, tone)
+            let (red, other) = (p.notice.r - p.notice.g, p.notice.r - p.notice.b)
+            if p.bad.r - p.bad.g > 0.2 { assert !(red > 0.2 && other > 0.35 && tone is .Blood | .Cherry) }
+            assert (p.hover.r, p.hover.g, p.hover.b) == (p.text.r, p.text.g, p.text.b) && p.hover.a < p.pressed.a
+        }
+    }
+}
+
+test "the clear tone lets more of what is behind through than any other" {
+    for light in [false, true] {
+        let clear = look.glassy(look.palette(light, .Clear), true)
+        assert clear.is_clear
+        for tone in look.tones() {
+            let other = look.glassy(look.palette(light, tone), true)
+            assert tone is .Clear || !other.is_clear && clear.bg.a < other.bg.a
+        }
+    }
+}
+
+test "a wash over a clear surface leaves it as clear as it can be" {
+    let ink = ui.Color.srgb(0u8, 128u8, 255u8, 1.0)
+    let clear = ui.Color.srgb(255u8, 255u8, 255u8, 0.0)
+    let washed = look.washed(clear, ink, 0.2)
+    assert washed.a > 0.0 && washed.a <= 0.2 && (washed.b - ink.b).abs() < 0.001 && (washed.r - ink.r).abs() < 0.001
+    assert look.washed(clear, ink, 0.0).a == 0.0
+    assert look.washed(ui.Color.srgb(255u8, 255u8, 255u8, 1.0), ink, 0.2).a == 1.0
+}
