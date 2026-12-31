@@ -22,17 +22,18 @@ namespace runbay
 pub fn main() -> u8 {
     let code: u8 = 0
     provide { ui.WindowHost, sys.Win32, tray.Shell, desktop.Kernel, proc.Proc, native.Native, journal.Output, morph.Dwm, engine.Io, std.tasks.PoolTasks, std.sys.Host } {
-        proc.ensure_min_threads()
         proc.force_wsl_utf8()
         let args = std.os.args()
         if args.contains("--quit") { sys.Win32.exit_process(if tray.quit_running_instance() { 0 } else { 1 }) }
         if args.contains("--uninstall") { sys.Win32.exit_process(if tray.quit_running_instance() && uninstall(args.contains("--delete-engine")) { 0 } else { 1 }) }
         let _ = sys.Win32.set_working_dir(sys.utf16z(data_dir()))
         if args.contains("--engine") {
+            proc.ensure_min_threads("4")
             journal.open("${data_dir()}\\${journal.ENGINE_LOG}")
             run_engine()
             sys.Win32.exit_process(0)
         }
+        proc.ensure_min_threads("12")
         if args.contains(installer.AFTER_UPDATE) { installer.finish_update() }
         if tray.reveal_running_instance() { sys.Win32.exit_process(0) }
         journal.open("${data_dir()}\\${journal.APP_LOG}")
@@ -150,18 +151,24 @@ priv fn wear_logo(mut b: Badge, hwnd: u64, tone: look.Tone) needs { sys.Win32 } 
     b = Badge { hwnd, tone, small, big }
 }
 
-const FRAME_MS: i64 = 16
+@derive(Copy, Eq)
+priv struct GlassState { on: bool = false, light: bool = false, main: u64 = 0, mini: u64 = 0, menu: u64 = 0 }
+
+const FRAME_MS: i64 = 33
 const SWAP_WARMUP_FRAMES: u64 = 3
+const SETTLE_TRIM_S: u64 = 3
 
 priv fn window(
     desk: DockerSession, corner: tray.TrayIcon, ui_closer: desktop.UiCloser, queries: std.sync.Channel<Query>, actions: std.sync.Channel<Action>, outcomes: std.sync.Channel<Outcome>, asks: std.sync.Channel<tray.TrayRequest>, chores: std.sync.Channel<installer.Job>, commands: std.sync.Channel<CliJob>
 ) -> u8 needs { ui.WindowHost, sys.Win32, tray.Shell, morph.Dwm, desktop.Kernel, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
-    let s = State { prefs: load_prefs(), system_light: sys.is_light_theme(), system_lang: if sys.is_windows_in_spanish() { .Es } else { .En }, autostart: sys.autostart(), docker_host_forced: desk.docker_host_forced, home: std.sys.Env.var("USERPROFILE") ?? "", minute: sys.local_minute() }
+    let s = State { prefs: load_prefs(), system_light: sys.is_light_theme(), system_lang: if sys.is_windows_in_spanish() { .Es } else { .En }, autostart: sys.autostart(), docker_host_forced: desk.docker_host_forced, home: std.sys.Env.var("USERPROFILE") ?? "", clock: sys.time_of_day(), minute: sys.local_minute() }
     s.apply_prefs()
     s.panel_mode = s.prefs.open_panel
     let effects: Vec<Effect> = []
     let opened = false
     let was_showing_main = false
+    let was_hidden = false
+    let trim_in_s: u64 = SETTLE_TRIM_S
     let handles = Handles { main: std.sync.Atomic.new<u64>(0), mini: std.sync.Atomic.new<u64>(0), menu: std.sync.Atomic.new<u64>(0) }
     let mini_at = sys.ScreenPoint { x: 0, y: 0 }
     let moved = false
@@ -175,8 +182,9 @@ priv fn window(
     let border = look.window_border(s.light, s.prefs.tone)
     let edge_drag: Option<sys.EdgeDrag> = .None
     let main_just_opened = false
+    let mini_just_opened = false
     let arrows = false
-    let had_glass = false
+    let glass_sig = GlassState {}
     let needs_front = false
     let menu_at = sys.ScreenPoint { x: 0, y: 0 }
     let menu_h: f32 = 0.0
@@ -235,7 +243,7 @@ priv fn window(
             .Mini => {
                 if handles.mini.load(.Relaxed) == 0 {
                     let hwnd = sys.own_window(sys.MINI_TITLE)
-                    if hwnd != 0 { if s.swapping_windows { sys.make_transparent(hwnd) }; paint(hwnd, s); mini_at = sys.set_up_mini(hwnd, s.prefs.pinned, s.prefs.panel_at); handles.mini.store(hwnd, .Relaxed) }
+                    if hwnd != 0 { if s.swapping_windows { sys.make_transparent(hwnd) }; paint(hwnd, s); mini_at = sys.set_up_mini(hwnd, s.prefs.pinned, s.prefs.panel_at); handles.mini.store(hwnd, .Relaxed); mini_just_opened = true }
                 }
                 draw_mini(s, mut v)
             }
@@ -249,10 +257,18 @@ priv fn window(
         }
     }, { mut s, move msg, mut cmds =>
         if msg is .Tick {
+            s.clock = sys.time_of_day()
+            s.minute = sys.local_minute()
+            if trim_in_s > 0 {
+                trim_in_s -= 1
+                if trim_in_s == 0 { s.trim_requested = true }
+            }
             keep_unseen_windows(mut s, 1)
             if (s.hidden || !is_any_window_visible(handles)) && !s.menu_open { watch_backups(mut s, mut effects); return }
-            s.system_light = sys.is_light_theme()
-            s.apply_prefs()
+            if s.prefs.scheme is .System {
+                s.system_light = sys.is_light_theme()
+                s.apply_prefs()
+            }
         }
         let showed_main = s.shows_main() && !s.swapping_windows
         update(mut s, move msg, mut cmds, mut effects)
@@ -260,8 +276,6 @@ priv fn window(
         if showed_main && !s.shows_main() { main_placement = sys.placement(handles.main.load(.Relaxed)) }
     }) {
         let changed = false
-        s.clock = sys.time_of_day()
-        s.minute = sys.local_minute()
         ui_closer.enabled.store(if s.prefs.hide_desktop_ui && (!s.uses_own_engine() || (s.setup_job is .Some(job) && job is .Import { .. } | .CompareDesktop)) { 1 } else { 0 }, .Release)
         desk.switch_engine(s.uses_own_engine())
         while outcomes.try_recv() is .Ok(got) {
@@ -270,7 +284,7 @@ priv fn window(
         }
         while asks.try_recv() is .Ok(ask) {
             let msg: Msg = match ask { .Open => .Reveal(.Last), .Menu(_) => .OpenMenu, .Quit => .Quit }
-            if ask is .Menu(at) { menu_at = at; menu_h = 0.0; menu_ahead = false; s.system_light = sys.is_light_theme(); s.apply_prefs() }
+            if ask is .Menu(at) { menu_at = at; menu_h = 0.0; menu_ahead = false; if s.prefs.scheme is .System { s.system_light = sys.is_light_theme(); s.apply_prefs() } }
             let cmds = ui.Cmds.new<Msg>()
             update(mut s, move msg, mut cmds, mut effects)
             changed = true
@@ -280,9 +294,13 @@ priv fn window(
         keep_unseen_windows(mut s, 0)
         if s.shows_main() && !was_showing_main { main_just_opened = handles.main.load(.Relaxed) != 0 }
         was_showing_main = s.shows_main()
-        if !s.has_main() { handles.main.store(0, .Relaxed) }
-        if !s.has_mini() { handles.mini.store(0, .Relaxed) }
-        if !s.has_menu() { handles.menu.store(0, .Relaxed) }
+        let dropped_window = false
+        if !s.has_main() { if handles.main.load(.Relaxed) != 0 { dropped_window = true }; handles.main.store(0, .Relaxed) }
+        if !s.has_mini() { if handles.mini.load(.Relaxed) != 0 { dropped_window = true }; handles.mini.store(0, .Relaxed) }
+        if !s.has_menu() { if handles.menu.load(.Relaxed) != 0 { dropped_window = true }; handles.menu.store(0, .Relaxed) }
+        if dropped_window { trim_in_s = 1 }
+        if s.hidden && !was_hidden { s.trim_requested = true }
+        was_hidden = s.hidden
         let popup = handles.menu.load(.Relaxed)
         if menu_announced != (s.menu_open && popup != 0) {
             menu_announced = !menu_announced
@@ -300,12 +318,14 @@ priv fn window(
             } else if sys.Win32.is_visible(popup) != 0 { sys.bring_to_front(popup) }
         }
         let shown = handles.main.load(.Relaxed)
-        if s.prefs.glass || had_glass {
-            had_glass = s.prefs.glass
+        let mini = handles.mini.load(.Relaxed)
+        let want_glass_sig = GlassState { on: s.prefs.glass, light: s.light, main: shown, mini, menu: popup }
+        if want_glass_sig != glass_sig && (s.prefs.glass || glass_sig.on) {
+            glass_sig = want_glass_sig
             let is_backed = true
             let off = ui.GlassKnobs.off()
             let knobs = if s.prefs.glass { ui.GlassKnobs { glass_opacity: 1.0, appearance: if s.light { .Light } else { .Dark }, ..off } } else { off }
-            for (win, hwnd) in [(Win.Main, shown), (Win.Mini, handles.mini.load(.Relaxed)), (Win.Menu, popup)] {
+            for (win, hwnd) in [(Win.Main, shown), (Win.Mini, mini), (Win.Menu, popup)] {
                 if hwnd == 0 { continue }
                 if !sys.set_glass(hwnd, s.prefs.glass, !(win is .Main)) { is_backed = false }
                 let _ = runner.with_window(win) { mut w => { let _ = w.set_glass(knobs) } }
@@ -314,7 +334,12 @@ priv fn window(
         }
         if main_just_opened {
             main_just_opened = false
+            trim_in_s = SETTLE_TRIM_S
             if !s.swapping_windows && main_placement is .Some(place) { sys.restore(shown, place) }
+        }
+        if mini_just_opened {
+            mini_just_opened = false
+            trim_in_s = SETTLE_TRIM_S
         }
         if shown == 0 { edge_drag = .None } else {
             if edge_drag is .None { edge_drag = sys.started_edge_drag(shown) }
@@ -331,8 +356,8 @@ priv fn window(
             let small = tray.icon_side()
             tray.change_icon(corner, sys.icon_from_pixels(logo_pixels(small, tone), small))
         }
-        wear_logo(mut main_badge, handles.main.load(.Relaxed), tone)
-        wear_logo(mut mini_badge, handles.mini.load(.Relaxed), tone)
+        wear_logo(mut main_badge, shown, tone)
+        wear_logo(mut mini_badge, mini, tone)
         if side != logo_side || logo_tone != .Some(tone) {
             let same = side == logo_side
             let before = (if same { s.logo ?? ui.ImageId.none() } else { ui.ImageId.none() }, if same { s.about_logo ?? ui.ImageId.none() } else { ui.ImageId.none() })
@@ -351,7 +376,6 @@ priv fn window(
             }
             runner.invalidate_all()
         }
-        let mini = handles.mini.load(.Relaxed)
         let wanted = look.window_border(s.light, s.prefs.tone)
         if border != wanted {
             border = wanted
@@ -366,8 +390,8 @@ priv fn window(
             s.prefs.panel_at = .Some(mini_at)
             effects.push(.Save)
         }
-        if s.swapping_windows && handles.main.load(.Relaxed) != 0 && mini != 0 {
-            let big = handles.main.load(.Relaxed)
+        if s.swapping_windows && shown != 0 && mini != 0 {
+            let big = shown
             let (old, next) = if s.panel_mode { (big, mini) } else { (mini, big) }
             if swap_frames == 0 {
                 if sys.Win32.is_visible(next) == 0 { sys.show_transparent(next) }
@@ -379,11 +403,16 @@ priv fn window(
                 if s.panel_mode { main_placement = sys.placement(big) }
                 morph.swap_windows(old, next, wanted, s.prefs.glass && s.is_glass_backed)
                 s.swapping_windows = false
+                glass_sig = GlassState {}
             }
             runner.invalidate_all()
             runner.wake_now()
         }
-        let main = handles.main.load(.Relaxed)
+        if s.trim_requested {
+            s.trim_requested = false
+            sys.trim_memory()
+        }
+        let main = shown
         runner.set_quit_policy(if s.hidden && !s.closed { .Explicit } else { .LastWindowClosed })
         for e in move std.mem.take(mut effects) {
             match move e {

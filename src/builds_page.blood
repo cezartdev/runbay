@@ -17,8 +17,11 @@ fn builds_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
         else { s.t("Ninguna compilación coincide con el filtro.", "No build matches the filter.") }
     let cols = Page.Builds.columns()
     let n = RowSummary { shown: shown.len(), all: s.builds.len(), total: shown.len().to_f32() * LIBRARY_ROW, empty }
-    table(s, mut v, w, std.num.max(h - PAGE_HEAD_H - TOOLBAR_H - GAP * 2.0, 120.0), n, ROW_BUTTON, p) { mut v, g, _ =>
-        for b in shown {
+    table(s, mut v, w, std.num.max(h - PAGE_HEAD_H - TOOLBAR_H - GAP * 2.0, 120.0), n, ROW_BUTTON, p) { mut v, g, r =>
+        let (first, last) = visible_slice(r.y, r.view_h, LIBRARY_ROW, shown.len())
+        if first > 0 { v.spacer("before", .Fill, .Fixed(first.to_f32() * LIBRARY_ROW)) }
+        for idx in first..last {
+            let b = shown[idx]
             let ids: Vec<str> = [b.id.clone()]
             let state = s.checkbox_of(ids)
             let name = build_name(s, b)

@@ -139,6 +139,16 @@ pub shareable extern service Win32 {
     fn ui_language() -> u16 = "GetUserDefaultUILanguage";
     fn monitor_at(point: i64, flags: u32) -> u64 = "MonitorFromPoint";
     fn set_titlebar(hwnd: u64, height: f32, flags: u32, @ptr free: [f32], count: u32) -> u32 = "blood_win_set_titlebar";
+    fn current_process() -> u64 = "GetCurrentProcess";
+    fn set_working_set(proc: u64, min_sz: u64, max_sz: u64) -> i32 = "SetProcessWorkingSetSize";
+    fn process_heap() -> u64 = "GetProcessHeap";
+    fn heap_compact(heap: u64, flags: u32) -> u64 = "HeapCompact";
+}
+
+/// Compacts the process heap and asks Windows to trim cold and freed pages from the working set.
+pub fn trim_memory() needs { Win32 } {
+    let _ = Win32.heap_compact(Win32.process_heap(), 0)
+    let _ = Win32.set_working_set(Win32.current_process(), 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF)
 }
 
 pub fn utf16z(text: str) -> Vec<u16> {

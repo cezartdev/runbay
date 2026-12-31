@@ -5,9 +5,7 @@
 /// - `min_peak` is the smallest top of the axis, so the noise of an idle container does not look like a spike.
 /// - Samples come in from the right. Until they fill the chart, what is left of the first one is a faint line,
 ///   and the mouse over it tells the time and that nothing was measured then.
-/// - The UI engine allows 128 triangles and 256 strokes per canvas and cuts edges almost hard. That is why
-///   the curve is split over several canvases and drawn as stacked strokes, from the widest and faintest to
-///   the narrowest. Only `ROUND_CAPPED_STROKE` has round caps; on the others they would show where they overlap.
+/// - Fill and curve are emitted in a single triangle mesh (`v.tris`), avoiding per-chunk canvas overhead.
 /// - Fill triangles sit on whole pixels, and `DIAGONAL_OFFSET` keeps their diagonal off pixel centers, so no
 ///   column is painted twice or left empty.
 namespace runbay
@@ -65,14 +63,66 @@ pub fn clock_text(at: u64) -> str {
 priv fn two_digits(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
 
 fn hover_marker(mut v: ui.View<Msg>, at: ui.canvas.Pt, size: ui.Size, r: ui.Rect, ink: ui.Color, p: look.Palette) {
-    let x = std.f32.floor(at.x) + 0.5
-    v.canvas_static("mark", size) { mut c =>
-        c.line(ui.canvas.Pt { x, y: r.y }, ui.canvas.Pt { x, y: r.y + r.h }, ui.canvas.StrokeStyle { width: 1.0, ink: p.text.with_alpha(0.16) })
-        for (width, color) in [(11.0f32, p.solid), (7.5, ink)] {
-            c.line(at, ui.canvas.Pt { x: at.x + 0.01, y: at.y }, ui.canvas.StrokeStyle { width, ink: color, caps: ui.CAP_ROUND })
-        }
+    let x = std.f32.floor(at.x)
+    let tris = Vec.with_capacity<ui.engine.TriInst>(26)
+    push_quad(mut tris, (x, r.y), (x + 1.0, r.y), (x + 1.0, r.y + r.h), (x, r.y + r.h), p.text.with_alpha(0.16), ALL_SHARP)
+    push_disc(mut tris, at.x, at.y, 5.5, p.solid)
+    push_disc(mut tris, at.x, at.y, 3.75, ink)
+    v.tris(tris)
+}
+
+const DISC_DIRS: [(f32, f32); 12] = [
+    (1.0, 0.0), (0.8660254, 0.5), (0.5, 0.8660254), (0.0, 1.0), (-0.5, 0.8660254), (-0.8660254, 0.5)
+    (-1.0, 0.0), (-0.8660254, -0.5), (-0.5, -0.8660254), (0.0, -1.0), (0.5, -0.8660254), (0.8660254, -0.5)
+]
+
+priv fn push_disc(mut tris: Vec<ui.engine.TriInst>, cx: f32, cy: f32, r: f32, ink: ui.Color) {
+    let (x0, y0) = (cx + r, cy)
+    let (ax, ay) = (cx + r * DISC_DIRS[1].0, cy + r * DISC_DIRS[1].1)
+    for i in 2..12u64 {
+        let (bx, by) = (cx + r * DISC_DIRS[i].0, cy + r * DISC_DIRS[i].1)
+        let sharp = (if i > 2 { ui.engine.TRI_SHARP_AB } else { 0u32 }) | (if i < 11 { ui.engine.TRI_SHARP_CA } else { 0u32 })
+        tris.push(ui.engine.tri_solid(x0, y0, ax, ay, bx, by, ink, 1.0, ui.engine.NO_CLIP, sharp))
+        ax = bx
+        ay = by
     }
-    v.decorative()
+}
+
+const ALL_SHARP: u32 = 15
+const ENDS_SHARP: u32 = 10
+
+priv fn push_quad(mut tris: Vec<ui.engine.TriInst>, a: (f32, f32), b: (f32, f32), c: (f32, f32), d: (f32, f32), ink: ui.Color, sharp: u32) {
+    let (ab, bc, cd, da) = (sharp & 1, sharp & 2, sharp & 4, sharp & 8)
+    let one = ui.engine.TRI_SHARP_CA | (if ab != 0 { ui.engine.TRI_SHARP_AB } else { 0u32 }) | (if bc != 0 { ui.engine.TRI_SHARP_BC } else { 0u32 })
+    let two = ui.engine.TRI_SHARP_AB | (if cd != 0 { ui.engine.TRI_SHARP_BC } else { 0u32 }) | (if da != 0 { ui.engine.TRI_SHARP_CA } else { 0u32 })
+    tris.push(ui.engine.tri_solid(a.0, a.1, b.0, b.1, c.0, c.1, ink, 1.0, ui.engine.NO_CLIP, one))
+    tris.push(ui.engine.tri_solid(a.0, a.1, c.0, c.1, d.0, d.1, ink, 1.0, ui.engine.NO_CLIP, two))
+}
+
+priv fn across_vec(a: (f32, f32), b: (f32, f32)) -> (f32, f32) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1)
+    let d = std.f32.sqrt(dx * dx + dy * dy)
+    if d < 0.0001 { (0.0, 1.0) } else { ((a.1 - b.1) / d, (b.0 - a.0) / d) }
+}
+
+priv fn join_offset(own: (f32, f32), next: (f32, f32), half: f32) -> (f32, f32) {
+    let (x, y) = (own.0 + next.0, own.1 + next.1)
+    let size = std.f32.sqrt(x * x + y * y)
+    let cosine = if size < 0.001 { 0.0 } else { (x * own.0 + y * own.1) / size }
+    if cosine < 0.65 { (own.0 * half, own.1 * half) } else { (x / size * half / cosine, y / size * half / cosine) }
+}
+
+priv fn push_ribbon(mut tris: Vec<ui.engine.TriInst>, pts: Vec<(f32, f32)>, width: f32, ink: ui.Color) {
+    let n = pts.len()
+    if n < 2 { return }
+    let half = width * 0.5
+    for i in 1..n {
+        let (p, q) = (pts[i - 1], pts[i])
+        let own = across_vec(p, q)
+        let a = join_offset(own, if i > 1 { across_vec(pts[i - 2], p) } else { own }, half)
+        let b = join_offset(own, if i + 1 < n { across_vec(q, pts[i + 1]) } else { own }, half)
+        push_quad(mut tris, (p.0 + a.0, p.1 + a.1), (q.0 + b.0, q.1 + b.1), (q.0 - b.0, q.1 - b.1), (p.0 - a.0, p.1 - a.1), ink, ENDS_SHARP)
+    }
 }
 
 const BUBBLE_W: f32 = 96.0
@@ -97,11 +147,6 @@ fn hover_bubble(mut v: ui.View<Msg>, at: ui.canvas.Pt, w: f32, time: str, value:
 }
 
 const SEGMENTS_PER_GAP: u64 = 4
-const GAPS_PER_CANVAS: u64 = 16
-
-const STROKES_ON_DARK: [(f32, f32); 4] = [(3.4, 0.07), (2.5, 0.28), (1.0, 1.0), (1.7, 1.0)]
-const STROKES_ON_LIGHT: [(f32, f32); 4] = [(3.6, 0.18), (2.9, 0.5), (1.4, 1.0), (2.1, 1.0)]
-const ROUND_CAPPED_STROKE: u64 = 2
 const BLANK_STROKE: f32 = 1.5
 const BLANK_OPACITY: f32 = 0.14
 
@@ -113,43 +158,51 @@ fn draw_curve(mut v: ui.View<Msg>, line: Vec<f32>, min_peak: f32, size: ui.Size,
     let blank = HISTORY_LEN - std.num.min(line.len(), HISTORY_LEN)
     let dots = [ui.canvas.Pt { x: r.x + i.to_f32() * step, y: if i < blank { base } else { base - std.f32.floor(line[i - blank] / top * r.h + 0.5) } } for i in 0..HISTORY_LEN]
     let slopes = slopes_of([if i < blank && blank < HISTORY_LEN { dots[blank].y } else { dots[i].y } for i in 0..HISTORY_LEN])
+    let active_gaps = if HISTORY_LEN > blank + 1 { HISTORY_LEN - 1 - blank } else { 0 }
+    let tris = Vec.with_capacity<ui.engine.TriInst>(active_gaps * SEGMENTS_PER_GAP * 6 + 4)
     if blank > 0 {
-        let end = ui.canvas.Pt { x: dots[std.num.min(blank, HISTORY_LEN - 1)].x, y: base }
-        v.canvas_static("blank", size) { mut c => c.line(dots[0], end, ui.canvas.StrokeStyle { width: BLANK_STROKE, ink: ink.with_alpha(BLANK_OPACITY) }) }
+        let end_x = dots[std.num.min(blank, HISTORY_LEN - 1)].x
+        let half = BLANK_STROKE * 0.5
+        let blank_tris = Vec.with_capacity<ui.engine.TriInst>(2)
+        push_quad(mut blank_tris, (dots[0].x, base - half), (end_x, base - half), (end_x, base + half), (dots[0].x, base + half), ink.with_alpha(BLANK_OPACITY), ENDS_SHARP)
+        v.stack("blank", ui.Box { w: .Fixed(size.w), h: .Fixed(size.h) }) { mut v => v.tris(blank_tris) }
         v.decorative()
     }
-    let from: u64 = 0
-    while from + 1 < HISTORY_LEN {
-        let to = std.num.min(from + GAPS_PER_CANVAS, HISTORY_LEN - 1)
-        if to > blank {
-            v.canvas_static("fill$from", size) { mut c => for i in std.num.max(from, blank)..to { fill_under_curve(mut c, dots[i], dots[i + 1], slopes[i], slopes[i + 1], base, r.h, wash) } }
-            v.decorative()
-        }
-        from = to
-    }
-    for k in 0..STROKES_ON_DARK.len() {
-        let (width, part) = if light { STROKES_ON_LIGHT[k] } else { STROKES_ON_DARK[k] }
-        let st = ui.canvas.StrokeStyle { width, ink: ink.with_alpha(part), caps: if k == ROUND_CAPPED_STROKE { ui.CAP_ROUND } else { 0 } }
-        let from: u64 = 0
-        while from + 1 < HISTORY_LEN {
-            let to = std.num.min(from + GAPS_PER_CANVAS, HISTORY_LEN - 1)
-            if to <= blank { from = to; continue }
-            v.canvas_static("line${k}_$from", size) { mut c =>
-                for i in std.num.max(from, blank)..to {
-                    let (a, b) = (dots[i], dots[i + 1])
-                    let third = step / 3.0
-                    c.cubic_bezier(a, ui.canvas.Pt { x: a.x + third, y: a.y + slopes[i] / 3.0 }, ui.canvas.Pt { x: b.x - third, y: b.y - slopes[i + 1] / 3.0 }, b, st)
-                }
+    if active_gaps > 0 {
+        let curve_pts = Vec.with_capacity<(f32, f32)>(active_gaps * SEGMENTS_PER_GAP + 1)
+        curve_pts.push((dots[blank].x, dots[blank].y))
+        let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+        let none = wash.with_alpha(0.0)
+        let floor = base + DIAGONAL_OFFSET * 0.37
+        for i in blank..HISTORY_LEN - 1 {
+            let (a, b) = (dots[i], dots[i + 1])
+            let (sa, sb) = (slopes[i], slopes[i + 1])
+            let last_x = std.f32.floor(a.x + 0.5)
+            let last_y = a.y + DIAGONAL_OFFSET
+            for k in 1..=SEGMENTS_PER_GAP {
+                let t = k.to_f32() / SEGMENTS_PER_GAP.to_f32()
+                let px = a.x + (b.x - a.x) * t
+                let py = curve_at(a.y, b.y, sa, sb, t)
+                curve_pts.push((px, py))
+                let next_x = std.f32.floor(px + 0.5)
+                let next_y = py + DIAGONAL_OFFSET
+                let (ink_a, ink_b) = (wash.with_alpha((base - last_y) / r.h * FILL_OPACITY), wash.with_alpha((base - next_y) / r.h * FILL_OPACITY))
+                tris.push(ui.engine.tri_inst(last_x, last_y, next_x, next_y, next_x, floor, ink_a, ink_b, none, 1.0, ui.engine.NO_CLIP, sharp))
+                tris.push(ui.engine.tri_inst(last_x, last_y, next_x, floor, last_x, floor, ink_a, none, none, 1.0, ui.engine.NO_CLIP, sharp))
+                last_x = next_x
+                last_y = next_y
             }
-            v.decorative()
-            from = to
         }
+        let (glow_w, glow_a, core_w) = if light { (3.2f32, 0.22f32, 2.0f32) } else { (3.0f32, 0.14f32, 1.7f32) }
+        push_ribbon(mut tris, curve_pts, glow_w, ink.with_alpha(glow_a))
+        push_ribbon(mut tris, curve_pts, core_w, ink)
     }
+    v.tris(tris)
     dots
 }
 
 pub fn slopes_of(y: Vec<f32>) -> Vec<f32> {
-    let out: Vec<f32> = []
+    let out = Vec.with_capacity<f32>(y.len())
     for i in 0..y.len() {
         if i == 0 || i + 1 == y.len() { out.push(0.0); continue }
         let (a, b) = (y[i] - y[i - 1], y[i + 1] - y[i])
@@ -161,22 +214,6 @@ pub fn slopes_of(y: Vec<f32>) -> Vec<f32> {
 pub fn curve_at(a: f32, b: f32, slope_a: f32, slope_b: f32, t: f32) -> f32 {
     let (t2, t3) = (t * t, t * t * t)
     a * (2.0 * t3 - 3.0 * t2 + 1.0) + slope_a * (t3 - 2.0 * t2 + t) + b * (3.0 * t2 - 2.0 * t3) + slope_b * (t3 - t2)
-}
-
-priv fn fill_under_curve(mut c: ui.canvas.Ctx, a: ui.canvas.Pt, b: ui.canvas.Pt, slope_a: f32, slope_b: f32, base: f32, h: f32, ink: ui.Color) {
-    let sharp = ui.engine.TRI_SHARP_AB | ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
-    let none = ink.with_alpha(0.0)
-    let last = ui.canvas.Pt { x: std.f32.floor(a.x + 0.5), y: a.y + DIAGONAL_OFFSET }
-    let floor = base + DIAGONAL_OFFSET * 0.37
-    for k in 1..=SEGMENTS_PER_GAP {
-        let t = k.to_f32() / SEGMENTS_PER_GAP.to_f32()
-        let next = ui.canvas.Pt { x: std.f32.floor(a.x + (b.x - a.x) * t + 0.5), y: curve_at(a.y, b.y, slope_a, slope_b, t) + DIAGONAL_OFFSET }
-        let (ink_a, ink_b) = (ink.with_alpha((base - last.y) / h * FILL_OPACITY), ink.with_alpha((base - next.y) / h * FILL_OPACITY))
-        let (low_a, low_b) = (ui.canvas.Pt { x: last.x, y: floor }, ui.canvas.Pt { x: next.x, y: floor })
-        c.tri(last, next, low_b, ink_a, ink_b, none, sharp)
-        c.tri(last, low_b, low_a, ink_a, none, none, sharp)
-        last = next
-    }
 }
 
 const DIAGONAL_OFFSET: f32 = 0.0173

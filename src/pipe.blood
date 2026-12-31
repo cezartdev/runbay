@@ -7,7 +7,7 @@ namespace runbay.pipe
 const GENERIC_READ_WRITE: u32 = 0xC0000000
 const OPEN_EXISTING: u32 = 3
 const INVALID_HANDLE: u64 = 0xFFFFFFFFFFFFFFFF
-const CHUNK: u64 = 65536
+const CHUNK: u64 = 16384
 const MAX_BODY: u64 = 32 * 1024 * 1024
 
 @derive(Copy, Eq, Show)
@@ -89,7 +89,7 @@ pub fn parse(all: [u8]) -> Option<Reply> {
     if words.len() < 2 || !words[0].starts_with("HTTP/") { return .None }
     let status = std.num.parse_u64(words[1]) ?? 0
     if status == 0 { return .None }
-    let body = std.bytes.Bytes.new()
+    let body = std.bytes.Bytes.with_capacity(all.len() - end - 4)
     body.push_bytes(all[end + 4..])
     .Some(Reply { status, raw_stream: head.contains("application/vnd.docker.raw-stream"), body: std.bytes.Bytes.into_vec(move body) })
 }
