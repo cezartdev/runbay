@@ -9,9 +9,17 @@ const LIBRARY_ROW: f32 = 44.0
 const USED_BAR: f32 = 180.0
 
 fn images_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
+    let used_ids = std.Set.new<str>()
+    for c in s.containers { if !c.image_id.is_empty() { used_ids.insert(c.image_id.clone()) } }
     page_head(mut v, page_name(s, .Images), if s.images_feed.ready { s.t("${s.images.len()} en total", "${s.images.len()} total") } else { "" }, p) { mut v =>
         if s.images_size > 0 {
-            let used = s.used_images_size()
+            let used: u64 = 0
+            let seen = std.Set.new<str>()
+            for i in s.images {
+                if !used_ids.contains(i.id) || seen.contains(i.id) { continue }
+                seen.insert(i.id.clone())
+                used += i.size
+            }
             look.plain_text(mut v, "used", s.t("${disk_text(used)} en uso de ${disk_text(s.images_size)}", "${disk_text(used)} in use of ${disk_text(s.images_size)}"), 12.5, ui.FACE_REGULAR, p.muted)
             let part = v.spring("part", std.num.min(used.to_f32() / s.images_size.to_f32(), 1.0), motion.DRIFT)
             look.proportion_bar(mut v, "bar", part, USED_BAR, 6.0, p.accent, p)
@@ -28,8 +36,11 @@ fn images_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) {
     let cols = Page.Images.columns()
     let n = RowSummary { shown: shown.len(), all: s.images.len(), total: shown.len().to_f32() * LIBRARY_ROW, empty }
     table(s, mut v, w, std.num.max(h - PAGE_HEAD_H - TOOLBAR_H - GAP * 2.0, 120.0), n, ROW_BUTTON, p) { mut v, g, r =>
-        for i in shown {
-            let used = !s.image_users(i).is_empty()
+        let (first, last) = visible_slice(r.y, r.view_h, LIBRARY_ROW, shown.len())
+        if first > 0 { v.spacer("before", .Fill, .Fixed(first.to_f32() * LIBRARY_ROW)) }
+        for idx in first..last {
+            let i = shown[idx]
+            let used = used_ids.contains(i.id)
             let name = image_name(s, i)
             let back = library_row_colors(s.selected.contains(i.handle), p)
             table_row(mut v, "i_${i.handle}", LIBRARY_ROW, back) { mut v =>
@@ -62,7 +73,10 @@ fn volumes_page(s: State, w: f32, h: f32, p: look.Palette, mut v: ui.View<Msg>) 
     let cols = Page.Volumes.columns()
     let n = RowSummary { shown: shown.len(), all: s.volumes.len(), total: shown.len().to_f32() * LIBRARY_ROW, empty }
     table(s, mut v, w, std.num.max(h - PAGE_HEAD_H - TOOLBAR_H - GAP * 2.0, 120.0), n, if s.can_back_up() { ROW_BUTTON * 2.0 } else { ROW_BUTTON }, p) { mut v, g, r =>
-        for x in shown {
+        let (first, last) = visible_slice(r.y, r.view_h, LIBRARY_ROW, shown.len())
+        if first > 0 { v.spacer("before", .Fill, .Fixed(first.to_f32() * LIBRARY_ROW)) }
+        for idx in first..last {
+            let x = shown[idx]
             let users = s.volume_users(x)
             let back = library_row_colors(s.selected.contains(x.name), p)
             table_row(mut v, "v_${x.name}", LIBRARY_ROW, back) { mut v =>

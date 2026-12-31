@@ -73,7 +73,17 @@ fn scrollbar(s: State, mut v: ui.View<Msg>, key: str, across: bool, at: f32, vie
 }
 
 @derive(Copy)
-struct ScrollArea { x: f32, y: f32, wide: f32, most: f32 }
+struct ScrollArea { x: f32, y: f32, wide: f32, most: f32, view_h: f32 }
+
+const ROW_OVERSCAN: u64 = 2
+
+pub fn visible_slice(y: f32, view_h: f32, row_h: f32, count: u64) -> (u64, u64) {
+    if count == 0 || row_h <= 0.0 { return (0, 0) }
+    let top = std.num.min(std.f32.floor(std.num.max(y, 0.0) / row_h).to_u64(), count)
+    let first = if top > ROW_OVERSCAN { top - ROW_OVERSCAN } else { 0 }
+    let last = std.num.min(std.f32.ceil(std.num.max(y + view_h, 0.0) / row_h).to_u64() + 1 + ROW_OVERSCAN, count)
+    (first, std.num.max(first, last))
+}
 
 fn ScrollArea.on_wheel(r: ScrollArea, e: ui.InputEvent) -> ui.Reply<Msg> {
     let shift = e.mods.shift
@@ -88,7 +98,7 @@ fn ScrollArea.on_wheel(r: ScrollArea, e: ui.InputEvent) -> ui.Reply<Msg> {
 
 priv fn scrolling_rows(s: State, mut v: ui.View<Msg>, h: f32, total: f32, wide: f32, p: look.Palette, rows: (mut ui.View<Msg>, ScrollArea) -> ()) {
     let most = std.num.max(total - h, 0.0)
-    let r = ScrollArea { x: clamp_scroll(s.scroll_x, wide), y: clamp_scroll(s.scroll_y, most), wide, most }
+    let r = ScrollArea { x: clamp_scroll(s.scroll_x, wide), y: clamp_scroll(s.scroll_y, most), wide, most, view_h: h }
     v.stack("rows", ui.Box { h: .Fixed(h), style: v.style(ui.Style { clip_children: true }) }) { mut v =>
         v.col("all", ui.Box { h: .Fixed(total - r.y), justify: .End }) { mut v =>
             v.col("body", ui.Box { h: .Fixed(total) }) { mut v => rows(mut v, r) }

@@ -26,8 +26,8 @@ pub shareable extern service Proc {
     fn set_env(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW";
 }
 
-pub fn ensure_min_threads() needs { Proc, std.sys.Env } {
-    if std.sys.Env.var("BLOOD_THREADS") is .None { let _ = Proc.set_env(runbay.sys.utf16z("BLOOD_THREADS"), runbay.sys.utf16z("16")) }
+pub fn ensure_min_threads(min_threads: str) needs { Proc, std.sys.Env } {
+    if std.sys.Env.var("BLOOD_THREADS") is .None { let _ = Proc.set_env(runbay.sys.utf16z("BLOOD_THREADS"), runbay.sys.utf16z(min_threads)) }
 }
 
 pub fn force_wsl_utf8() needs { Proc } { let _ = Proc.set_env(runbay.sys.utf16z("WSL_UTF8"), runbay.sys.utf16z("1")) }

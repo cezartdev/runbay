@@ -158,7 +158,15 @@ pub fn State.groups(s: State) -> Vec<Group> {
 
 pub fn State.sorted_images(s: State) -> Vec<Image> {
     let grid = s.prefs.grids[page_index(.Images)].clone()
-    let shown = [i.clone() for i in s.images if s.shows_image(i)]
+    let used_ids = std.Set.new<str>()
+    for c in s.containers { if !c.image_id.is_empty() { used_ids.insert(c.image_id.clone()) } }
+    let q = s.search_text.trim().lower()
+    let shown: Vec<Image> = []
+    for i in s.images {
+        let used = used_ids.contains(i.id)
+        let fits = match s.usage_filter { .All => true, .Used => used, .Unused => !used }
+        if fits && (q.is_empty() || "${i.repo}:${i.tag} ${i.id}".lower().contains(q)) { shown.push(i.clone()) }
+    }
     let ranks: Vec<SortValue> = []
     for i in shown {
         ranks.push(match grid.sort_by {

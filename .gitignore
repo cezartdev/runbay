@@ -8,3 +8,4 @@ build/
 *.o
 *.obj
 __pycache__/
+example_code/

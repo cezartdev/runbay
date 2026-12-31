@@ -1958,3 +1958,24 @@ test "the mouse over the notices spreads them out, also between one and the next
     w.input_with(mut s, .Move { x: 400.0, y: 300.0 }, draw_main, on_msg)
     assert !s.over_toasts
 }
+
+test "virtualized table slices cover only visible rows plus overscan" {
+    assert visible_slice(0.0, 220.0, 44.0, 100) == (0, 8)
+    assert visible_slice(220.0, 220.0, 44.0, 100) == (3, 13)
+    assert visible_slice(4200.0, 220.0, 44.0, 100) == (93, 100)
+    assert visible_slice(0.0, 220.0, 44.0, 0) == (0, 0)
+    assert visible_slice(200.0, 220.0, 44.0, 2) == (0, 2)
+}
+
+test "releasing docker state or long logs asks to trim memory" {
+    let s = state()
+    s.trim_requested = false
+    let _ = send(mut s, .OpenContainer("1"))
+    let _ = got(mut s, .Logs { key: "c:1", lines: ["a", "b"], who: [], names: [] })
+    assert !s.trim_requested
+    let _ = send(mut s, .Back)
+    assert s.trim_requested
+    s.trim_requested = false
+    let _ = got(mut s, .Down)
+    assert s.trim_requested
+}

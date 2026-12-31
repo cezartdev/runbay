@@ -224,6 +224,7 @@ pub struct State {
     samples_requested: bool = false
     logs_requested: bool = false
     inspect_requested: bool = false
+    pub trim_requested: bool = false
 }
 
 pub enum Msg {
@@ -412,11 +413,13 @@ pub fn State.total_usage(s: State) -> TotalUsage {
 pub fn State.image_users(s: State, i: Image) -> Vec<str> { [c.name.clone() for c in s.containers if c.image_id == i.id] }
 
 pub fn State.used_images_size(s: State) -> u64 {
+    let used_ids = std.Set.new<str>()
+    for c in s.containers { if !c.image_id.is_empty() { used_ids.insert(c.image_id.clone()) } }
     let used: u64 = 0
-    let seen: Vec<str> = []
+    let seen = std.Set.new<str>()
     for i in s.images {
-        if seen.contains(i.id) || s.image_users(i).is_empty() { continue }
-        seen.push(i.id.clone())
+        if !used_ids.contains(i.id) || seen.contains(i.id) { continue }
+        seen.insert(i.id.clone())
         used += i.size
     }
     used
@@ -595,6 +598,7 @@ priv fn read_open(mut s: State, mut effects: Vec<Effect>) {
 }
 
 priv fn clear_pane(mut s: State) {
+    if !s.logs.is_empty() || !s.inspected.is_empty() { s.trim_requested = true }
     s.tab = .Logs
     s.pane_top = .None
     s.logs = []
@@ -1211,6 +1215,7 @@ pub fn receive(mut s: State, move got: Outcome, mut effects: Vec<Effect>) {
 }
 
 priv fn forget_docker(mut s: State) {
+    if !s.containers.is_empty() || !s.images.is_empty() || !s.volumes.is_empty() || !s.builds.is_empty() || !s.logs.is_empty() || !s.inspected.is_empty() { s.trim_requested = true }
     s.list_requested = false
     s.is_stale = false
     s.samples_requested = false

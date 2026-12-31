@@ -233,6 +233,7 @@ priv fn drop_connections(mut host: Host, gateway: HostGateway) needs { Io, runba
     gateway.listener.store(0, .Release)
     if listener != 0 { let _ = Io.close_socket(listener) }
     for i in 0..host.connections.len() { if host.connections[i].stage is .Relaying { hang_up(mut host, i) } }
+    runbay.sys.trim_memory()
 }
 
 priv fn stop_if_idle(mut host: Host, gateway: HostGateway, now: u64) needs { Io, runbay.proc.Proc, runbay.sys.Win32 } {
